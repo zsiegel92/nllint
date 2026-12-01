@@ -10,7 +10,8 @@ from pydantic import Field, StringConstraints, model_validator
 
 from .auth import Principal, operator
 from .contracts import LineRange, Strict, source_lines
-from .review import ReviewServices, decode_identity
+from .review import decode_identity
+from .services import ReviewServices, principal_for, services_for
 from .trace_search import RULE_VERSION_ID
 
 router = APIRouter(prefix="/api", dependencies=[Depends(operator)])
@@ -369,8 +370,8 @@ async def eval_examples(
 ):
     return await get_examples(
         set_id,
-        request.state.principal,
-        request.app.state.review_services,
+        principal_for(request),
+        services_for(request.app),
         offset,
         limit,
     )
@@ -433,27 +434,25 @@ async def dataset_records(set_id: int, principal: Principal, services: ReviewSer
 
 @router.get("/eval-sets")
 async def eval_sets(request: Request):
-    return await list_sets(request.state.principal, request.app.state.review_services)
+    return await list_sets(principal_for(request), services_for(request.app))
 
 
 @router.post("/eval-sets", status_code=201)
 async def add_eval_set(body: NewEvalSet, request: Request):
-    return await create_set(
-        body, request.state.principal, request.app.state.review_services
-    )
+    return await create_set(body, principal_for(request), services_for(request.app))
 
 
 @router.post("/eval-sets/{set_id}/score")
 async def evaluate(set_id: int, body: Evaluation, request: Request):
     return await score_set(
-        set_id, body, request.state.principal, request.app.state.review_services
+        set_id, body, principal_for(request), services_for(request.app)
     )
 
 
 @router.get("/eval-sets/{set_id}/export")
 async def export_set(set_id: int, request: Request):
-    principal = request.state.principal
-    services = request.app.state.review_services
+    principal = principal_for(request)
+    services = services_for(request.app)
     async with services.db.tenant(principal.user_id, readonly=True) as conn:
         if not await conn.fetchval(
             "SELECT EXISTS (SELECT 1 FROM eval_sets WHERE id=$1)", set_id

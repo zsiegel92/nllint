@@ -8,9 +8,9 @@ from urllib.parse import parse_qs, urlsplit
 import httpx
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from pydantic import SecretStr
-
 from nllint_gateway.auth import CALLBACK, session_router
+from nllint_gateway.services import ReviewServices
+from pydantic import SecretStr
 
 
 class DevSessionTest(TestCase):
@@ -19,7 +19,7 @@ class DevSessionTest(TestCase):
         app.include_router(session_router)
         hosted = "https://gateway.example.test"
         vite = "http://localhost:5175"
-        app.state.settings = SimpleNamespace(
+        settings = SimpleNamespace(
             oauth_enabled=True,
             nllint_app_url=hosted,
             nllint_dev_ui_url=None,
@@ -29,7 +29,9 @@ class DevSessionTest(TestCase):
             github_client_secret=SecretStr("mock"),
             allows=lambda user_id: user_id == 123,
         )
-        app.state.db = AsyncMock()
+        app.state.services = ReviewServices(
+            AsyncMock(), settings, AsyncMock(), AsyncMock()
+        )
         verifier = "a" * 43
         challenge = (
             urlsafe_b64encode(sha256(verifier.encode()).digest()).decode().rstrip("=")

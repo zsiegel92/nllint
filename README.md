@@ -100,7 +100,7 @@ Run `make help` for the complete command list. The most common configurations ar
 
 Vite defaults to [localhost:5175](http://localhost:5175) and FastAPI defaults to port 8080. Use `ENV_FILE`, `API_PORT`, and `WEB_PORT` to override those settings. If you change the local backend port, update `NLLINT_APP_URL` and the GitHub callback to match. For Vite against a hosted gateway, set `NLLINT_REMOTE_DEV_ORIGIN=http://localhost:5175` on the gateway to enable sign-in from that origin. Keep the GitHub callback registered at the gateway's HTTPS URL.
 
-- Local and Modal gateways use the Postgres queue for hosted requests. Set `NLLINT_AGENT_WORKER_SLOTS` for shared concurrency across instances. An API-only process with `NLLINT_WORKER_ENABLED=false` needs a separate worker.
+- Postgres stores jobs and results in both environments. Local workers wake on database notifications. Set `NLLINT_AGENT_WORKER_SLOTS` for local hosted-review concurrency. On Modal, the gateway submits committed job IDs to a separate worker function with `spawn_map`.
 - `make db-migrate` applies the schema using `DATABASE_MIGRATION_URL`. `make db-check` verifies the runtime connection from `DATABASE_URL`.
 - `make cli-build` and `make cli-release` compile the Rust CLI. `make cli-install` installs it. Use `make cli-run ARGS="--dry-run"` or `make cli-watch ARGS="--stream"` to pass flags through.
 - `make test` runs Rust, gateway, and extension tests. Set `NLLINT_TEST_DATABASE_URL` in your shell to include Postgres integration tests against a disposable database with the gateway schema. Use `make check` for Rust and Python static checks.

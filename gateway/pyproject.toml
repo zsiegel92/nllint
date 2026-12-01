@@ -17,5 +17,14 @@ dependencies = [
 
 [dependency-groups]
 dev = [
+    "asyncpg-stubs>=0.32.0",
     "modal>=1.1,<2",
+    "pyright>=1.1.414",
 ]
+
+[tool.pyright]
+include = ["nllint_gateway", "modal_app.py"]
+typeCheckingMode = "standard"
+strict = ["nllint_gateway/scheduler.py", "nllint_gateway/upstream.py", "nllint_gateway/dispatch.py", "nllint_gateway/services.py", "nllint_gateway/db.py", "nllint_gateway/main.py", "modal_app.py"]
+venvPath = "."
+venv = ".venv"

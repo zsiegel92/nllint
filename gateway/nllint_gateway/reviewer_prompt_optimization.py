@@ -9,8 +9,9 @@ from fastapi import APIRouter, HTTPException, Request
 from pydantic import AliasChoices, Field
 
 from . import agent_queue, agentic, alignment
+from .upstream import ChatResponse
 from .auth import Principal
-from .review import ReviewServices
+from .services import ReviewServices, principal_for, services_for
 
 router = APIRouter()
 MAX_FEEDBACK_EXAMPLES = 4
@@ -55,7 +56,7 @@ async def queue_reviewer_prompt_optimization(
 
 
 async def propose_reviewer_instructions(instructions, feedback, model, services):
-    await services.wait_for_range_capacity()
+    await services.wait_for_agent_capacity()
 
     try:
         async with httpx.AsyncClient(timeout=90) as http:
@@ -91,7 +92,11 @@ async def propose_reviewer_instructions(instructions, feedback, model, services)
                 },
             )
             response.raise_for_status()
-            candidate = response.json()["choices"][0]["message"]["content"].strip()
+            candidate = (
+                ChatResponse.model_validate_json(response.content)
+                .choices[0]
+                .message.content.strip()
+            )
             if not candidate or len(candidate) > 8000:
                 raise ValueError("Invalid reviewer instructions")
             return candidate
@@ -213,5 +218,5 @@ async def submit_reviewer_prompt_optimization(
     body: ReviewerPromptOptimization, request: Request
 ):
     return await queue_reviewer_prompt_optimization(
-        body, request.state.principal, request.app.state.review_services
+        body, principal_for(request), services_for(request.app)
     )

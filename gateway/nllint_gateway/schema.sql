@@ -303,9 +303,13 @@ CREATE TABLE IF NOT EXISTS api_key_directory (
     FOREIGN KEY (user_id,key_id) REFERENCES api_keys(user_id,id)
 );
 CREATE TABLE IF NOT EXISTS provider_budget (
-    provider text PRIMARY KEY CHECK (provider IN ('decision','ranges')),
+    provider text PRIMARY KEY,
     next_at timestamptz NOT NULL
 );
+ALTER TABLE provider_budget DROP CONSTRAINT IF EXISTS provider_budget_provider_check;
+ALTER TABLE provider_budget ADD CONSTRAINT provider_budget_provider_check
+    CHECK (provider IN ('decision','ranges','agent'));
+
 
 CREATE OR REPLACE FUNCTION nllint_index_key() RETURNS trigger
 LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog

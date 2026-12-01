@@ -1,13 +1,10 @@
-import asyncio
 import logging
-from collections.abc import Awaitable, Callable
-from contextlib import suppress
 from datetime import timedelta
 
 from httpx import HTTPStatusError
 
 from .contracts import source_lines
-from .db import notify_work
+from .db import claim_worker_slot, notify_work
 from .provider_audit import ProviderAudit
 
 LOG = logging.getLogger(__name__)
@@ -28,34 +25,6 @@ class RateLimited(Exception):
         self.seconds = seconds
 
 
-class QueueScheduler:
-    def __init__(self, db):
-        self.db = db
-        self.signal = asyncio.Event()
-
-    def wake(self, *_):
-        waiting, self.signal = self.signal, asyncio.Event()
-        waiting.set()
-
-    async def run(self, slot: int, process: Callable[[int, int], Awaitable[bool]]):
-        offset = slot
-        while True:
-            wake = self.signal
-            try:
-                users = await self.db.worker_users()
-                for index in range(len(users)):
-                    position = (offset + index) % len(users)
-                    if await process(slot, users[position]):
-                        offset = position + 1
-                        break
-                else:
-                    with suppress(TimeoutError):
-                        await asyncio.wait_for(wake.wait(), timeout=0.75)
-            except Exception:
-                LOG.exception("Queue worker failed")
-                await asyncio.sleep(0.75)
-
-
 class Worker:
     def __init__(self, db, providers, settings, routing):
         self.db = db
@@ -73,17 +42,21 @@ class Worker:
         if delay > 0:
             raise RateLimited(delay)
 
-    async def tick_for_user(self, slot: int, user_id: int) -> bool:
+    async def tick_for_user(
+        self, slot: int | None, user_id: int, run_id: int | None = None
+    ) -> bool:
         async with self.db.tenant(user_id) as conn:
-            if not await conn.fetchval(
-                "SELECT pg_try_advisory_xact_lock(160305, $1)", slot
-            ):
+            if not await claim_worker_slot(conn, "lint", slot):
                 return False
-            candidates = await conn.fetch("""
+            candidates = await conn.fetch(
+                """
                 SELECT id, stage, batch_id
                 FROM runs WHERE stage IN ('file','ranges','adjudication')
-                AND available_at <= now() ORDER BY available_at, id LIMIT 24
-            """)
+                AND available_at <= now() AND ($1::bigint IS NULL OR id=$1)
+                ORDER BY available_at, id LIMIT 24
+            """,
+                run_id,
+            )
             attempted = set()
             for candidate in candidates:
                 batch = candidate["batch_id"]
@@ -416,12 +389,4 @@ async def advance(conn, run_id, stage, available=None):
         available,
     )
     if stage in {"ranges", "adjudication"} and available is None:
-        await notify_work(conn)
-
-
-async def stop_workers(tasks):
-    for task in tasks:
-        task.cancel()
-    for task in tasks:
-        with suppress(asyncio.CancelledError):
-            await task
+        await notify_work(conn, "lint", [(run_id,)])

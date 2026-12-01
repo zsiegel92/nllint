@@ -10,8 +10,8 @@ from pydantic import Field, model_validator
 from . import agentic
 from .auth import Principal
 from .contracts import Strict
-from .db import notify_work
-from .review import ReviewServices
+from .db import claim_worker_slot, notify_work
+from .services import ReviewServices, principal_for, services_for
 from .trace_search import TraceSearch, search_rows
 
 router = APIRouter()
@@ -86,7 +86,7 @@ async def enqueue(conn, labeler, actor, ids, *, reviewer_prompt_job=None):
         [(request_id, position, run_id) for position, run_id in enumerate(ids)],
     )
     if ids:
-        await notify_work(conn)
+        await notify_work(conn, "agent", [(request_id, i) for i in range(len(ids))])
     return {
         "id": request_id,
         "run_ids": [run_id for run_id in ids if run_id is not None],
@@ -140,7 +140,7 @@ async def get_request(
 @router.post("/agent-requests", status_code=202)
 async def submit(body: AgentRequest, request: Request):
     return await create_request(
-        body, request.state.principal, request.app.state.review_services
+        body, principal_for(request), services_for(request.app)
     )
 
 
@@ -148,8 +148,8 @@ async def submit(body: AgentRequest, request: Request):
 async def status(request_id: int, request: Request, disagreements_only: bool = False):
     return await get_request(
         request_id,
-        request.state.principal,
-        request.app.state.review_services,
+        principal_for(request),
+        services_for(request.app),
         disagreements_only=disagreements_only,
     )
 
@@ -158,8 +158,8 @@ async def status(request_id: int, request: Request, disagreements_only: bool = F
 async def cancel(request_id: int, request: Request):
     return await get_request(
         request_id,
-        request.state.principal,
-        request.app.state.review_services,
+        principal_for(request),
+        services_for(request.app),
         cancel=True,
     )
 
@@ -168,19 +168,27 @@ class AgentWorker:
     def __init__(self, services: ReviewServices):
         self.services = services
 
-    async def tick_for_user(self, slot: int, user_id: int) -> bool:
+    async def tick_for_user(
+        self,
+        slot: int | None,
+        user_id: int,
+        request_id: int | None = None,
+        position: int = 0,
+    ) -> bool:
         async with self.services.db.tenant(user_id) as conn:
-            if not await conn.fetchval(
-                "SELECT pg_try_advisory_xact_lock(160309, $1)", slot
-            ):
+            if not await claim_worker_slot(conn, "agent", slot):
                 return False
-            job = await conn.fetchrow("""
+            job = await conn.fetchrow(
+                """
                 SELECT i.request_id,i.position,i.run_id,j.origin,j.key_id,j.labeler::text,
                        j.optimization::text AS reviewer_prompt_job
                 FROM agent_request_items i JOIN agent_requests j ON j.id=i.request_id
-                WHERE i.status='pending'
+                WHERE i.status='pending' AND ($1::bigint IS NULL OR (i.request_id=$1 AND i.position=$2))
                 ORDER BY i.request_id,i.position LIMIT 1 FOR UPDATE OF i SKIP LOCKED
-            """)
+            """,
+                request_id,
+                position,
+            )
             if job is None:
                 return False
             try:

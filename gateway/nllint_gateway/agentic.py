@@ -5,7 +5,6 @@ from typing import Annotated
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request
-
 from pydantic import Field, StringConstraints
 from pydantic_ai import Agent, ModelRetry, UsageLimits
 from pydantic_ai.models.openrouter import OpenRouterModel
@@ -13,7 +12,7 @@ from pydantic_ai.providers.openrouter import OpenRouterProvider
 
 from .auth import Principal, operator
 from .contracts import LineRange, Strict, source_lines
-from .review import ReviewServices
+from .services import ReviewServices, principal_for, services_for
 from .trace_search import TraceSearch, search_rows
 
 router = APIRouter(prefix="/api", dependencies=[Depends(operator)])
@@ -48,9 +47,7 @@ class AgentOutput(Strict):
 
 @router.get("/agentic-labelers")
 async def labelers(request: Request):
-    return await list_labelers(
-        request.state.principal, request.app.state.review_services
-    )
+    return await list_labelers(principal_for(request), services_for(request.app))
 
 
 async def list_labelers(principal: Principal, services: ReviewServices):
@@ -66,7 +63,7 @@ async def list_labelers(principal: Principal, services: ReviewServices):
 @router.post("/agentic-labelers", status_code=201)
 async def save_labeler(body: Labeler, request: Request):
     return await configure_labeler(
-        body, request.state.principal, request.app.state.review_services
+        body, principal_for(request), services_for(request.app)
     )
 
 
@@ -74,22 +71,22 @@ async def configure_labeler(
     body: Labeler, principal: Principal, services: ReviewServices
 ):
     async with services.db.tenant(principal.user_id) as conn:
-        return dict(
-            await conn.fetchrow(
-                """
+        row = await conn.fetchrow(
+            """
             INSERT INTO agentic_labelers(name,model,max_tool_calls,instructions,configured_via) VALUES ($1,$2,$3,$4,$5)
             ON CONFLICT (user_id,name) DO UPDATE
             SET model=EXCLUDED.model,max_tool_calls=EXCLUDED.max_tool_calls,
                 instructions=EXCLUDED.instructions,configured_via=EXCLUDED.configured_via
             RETURNING id,name,model,max_tool_calls,instructions,configured_via
         """,
-                body.name,
-                body.model,
-                body.max_tool_calls,
-                body.instructions,
-                principal.origin,
-            )
+            body.name,
+            body.model,
+            body.max_tool_calls,
+            body.instructions,
+            principal.origin,
         )
+        assert row is not None  # UPSERT ... RETURNING
+        return dict(row)
 
 
 @router.post("/runs/{run_id}/agentic-label")
@@ -97,8 +94,8 @@ async def label_run(run_id: int, body: Labeling, request: Request):
     return await run_labeler(
         run_id,
         body.labeler_id,
-        request.state.principal,
-        request.app.state.review_services,
+        principal_for(request),
+        services_for(request.app),
     )
 
 
@@ -137,7 +134,7 @@ async def evaluate_run(
         raise HTTPException(404, "Run not found")
 
     async def reserve(_):
-        await services.wait_for_range_capacity()
+        await services.wait_for_agent_capacity()
 
     try:
         async with (

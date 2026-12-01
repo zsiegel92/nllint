@@ -110,6 +110,7 @@ check: ## Check the Rust CLI and Python gateway
 	cargo fmt --all --check
 	cargo clippy --locked --workspace --all-targets -- -D warnings
 	uvx ruff check gateway tools
+	$(GATEWAY_PYTHON) pyright --project pyproject.toml
 
 test: ## Run Rust, gateway, and extension tests
 	cargo test --locked --workspace

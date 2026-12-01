@@ -6,7 +6,8 @@ from fastapi.responses import JSONResponse
 
 from .auth import client_key
 from .contracts import LintRequest, ProjectName
-from .db import identity, notify_work, request_db
+from .db import identity, notify_work
+from .services import request_db, services_for
 
 router = APIRouter(prefix="/v1", tags=["Lint clients"])
 
@@ -22,7 +23,7 @@ def digest(text: str) -> str:
     responses={202: {"description": "Lint work is pending"}},
 )
 async def lint(body: LintRequest, request: Request, key_id: int = Depends(client_key)):
-    routing = request.app.state.routing
+    routing = services_for(request.app).routing
     source_hash = digest(body.source)
     prompt_hash = digest(body.prompt)
     rules = sorted(
@@ -40,6 +41,7 @@ async def lint(body: LintRequest, request: Request, key_id: int = Depends(client
             project = await conn.fetchrow(
                 "SELECT id,routing FROM projects WHERE name=$1 FOR SHARE", body.project
             )
+        assert project is not None  # Project was selected or created above.
         project_id = project["id"]
         routes = routing.effective(project["routing"])
         version = routing.version(routes)
@@ -94,6 +96,7 @@ async def lint(body: LintRequest, request: Request, key_id: int = Depends(client
                     for hash_value, text in sorted(texts.items())
                 ],
             )
+            batch_run_id = None
             for rule_id, rule_path, rule_hash, _ in rules:
                 args = (
                     key_id,
@@ -139,6 +142,8 @@ async def lint(body: LintRequest, request: Request, key_id: int = Depends(client
                         pair_id,
                         version,
                     )
+                else:
+                    batch_run_id = run_id
                 await conn.execute(
                     """
                     INSERT INTO trace_runs(trace_id,run_id,rule_id) VALUES ($1,$2,$3)
@@ -147,7 +152,9 @@ async def lint(body: LintRequest, request: Request, key_id: int = Depends(client
                     run_id,
                     rule_id,
                 )
-            await notify_work(conn)
+            if batch_run_id is not None:
+                # File decisions for a newly submitted trace are claimed as one batch.
+                await notify_work(conn, "lint", [(batch_run_id,)])
         result = await read_result(conn, trace_id, key_id)
     return JSONResponse(
         result, status_code=202 if result["status"] == "pending" else 200
@@ -240,7 +247,7 @@ async def sync(
     key_id: int = Depends(client_key),
     cursor: int = Query(0, ge=0),
 ):
-    routing = request.app.state.routing
+    routing = services_for(request.app).routing
     async with request_db(request, readonly=True) as conn:
         row = await conn.fetchrow(
             """
@@ -261,7 +268,7 @@ async def sync(
                 row["project_id"],
                 cursor if cursor <= current else 0,
             )
-            if current
+            if row is not None and current
             else []
         )
         version = routing.version(routing.effective(row["routing"] if row else None))

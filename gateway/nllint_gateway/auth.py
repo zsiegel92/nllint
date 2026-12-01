@@ -1,12 +1,11 @@
 import json
 import re
 from base64 import urlsafe_b64decode, urlsafe_b64encode
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from hashlib import sha256
 from hmac import compare_digest, digest
 from secrets import token_urlsafe
 from time import time
-from typing import Literal
 from urllib.parse import urlencode, urlsplit
 
 import httpx
@@ -16,6 +15,9 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 
 from .db import Database
+from .services import Principal as Principal
+from .services import services_for
+from .upstream import GitHubToken, GitHubUser
 from .settings import Settings
 
 bearer = HTTPBearer(auto_error=False)
@@ -24,13 +26,6 @@ SESSION = "nllint_session"
 OAUTH_STATE = "nllint_github_state"
 CALLBACK = "/api/session/github/callback"
 SESSION_SECONDS = 12 * 60 * 60
-
-
-@dataclass(frozen=True)
-class Principal:
-    user_id: int
-    origin: Literal["api", "webapp", "ide", "mcp", "cli"]
-    key_id: int | None = None
 
 
 def digest_key(value: str) -> str:
@@ -54,7 +49,7 @@ async def authenticate_key(
 async def client_key(
     request: Request, auth: HTTPAuthorizationCredentials | None = Depends(bearer)
 ) -> int:
-    state = request.app.state
+    state = services_for(request.app)
     principal = await authenticate_key(
         state.db, state.settings, auth.credentials if auth else None
     )
@@ -72,7 +67,7 @@ def sign(value: str, audience: str, settings: Settings) -> str:
 
 def pack(claims, audience: str, request: Request) -> str:
     value = urlsafe_b64encode(json.dumps(claims).encode()).decode()
-    return f"{value}.{sign(value, audience, request.app.state.settings)}"
+    return f"{value}.{sign(value, audience, services_for(request.app).settings)}"
 
 
 def unpack(payload: str, audience: str, request: Request):
@@ -80,7 +75,7 @@ def unpack(payload: str, audience: str, request: Request):
         return None
     value, mac = payload.rsplit(".", 1)
     if not compare_digest(
-        mac.encode(), sign(value, audience, request.app.state.settings).encode()
+        mac.encode(), sign(value, audience, services_for(request.app).settings).encode()
     ):
         return None
     claims = json.loads(urlsafe_b64decode(value))
@@ -90,7 +85,7 @@ def unpack(payload: str, audience: str, request: Request):
 async def operator(
     request: Request, auth: HTTPAuthorizationCredentials | None = Depends(bearer)
 ):
-    settings = request.app.state.settings
+    settings = services_for(request.app).settings
     if (
         not settings.oauth_enabled
         and settings.nllint_admin_token
@@ -100,7 +95,7 @@ async def operator(
             settings.nllint_admin_token.get_secret_value().encode(),
         )
     ):
-        await request.app.state.db.register(0)
+        await services_for(request.app).db.register(0)
         request.state.principal = Principal(0, "api")
         return 0
     session = unpack(request.cookies.get(SESSION, ""), "session", request)
@@ -123,14 +118,14 @@ def cookie(response, request, name, value, max_age, path, *, secure=None):
         httponly=True,
         secure=secure
         if secure is not None
-        else request.app.state.settings.nllint_app_url.startswith("https://"),
+        else services_for(request.app).settings.nllint_app_url.startswith("https://"),
         samesite="lax",
         path=path,
     )
 
 
 async def issue_session(request, response, user_id, *, secure=None):
-    await request.app.state.db.register(user_id)
+    await services_for(request.app).db.register(user_id)
     claims = {"id": user_id, "exp": int(time()) + SESSION_SECONDS}
     cookie(
         response,
@@ -149,7 +144,7 @@ class Login(BaseModel):
 
 @session_router.get("/method")
 async def method(request: Request):
-    settings = request.app.state.settings
+    settings = services_for(request.app).settings
     return {
         "github": settings.oauth_enabled,
         "app_url": settings.nllint_app_url,
@@ -172,7 +167,7 @@ async def session_status(
 
 @session_router.post("", status_code=204)
 async def login(body: Login, request: Request, response: Response):
-    settings = request.app.state.settings
+    settings = services_for(request.app).settings
     if (
         settings.oauth_enabled
         or settings.nllint_admin_token is None
@@ -194,7 +189,7 @@ async def logout(request: Request, response: Response):
 
 @session_router.get("/github/start", include_in_schema=False)
 async def github_start(request: Request):
-    settings = request.app.state.settings
+    settings = services_for(request.app).settings
     if not settings.oauth_enabled:
         raise HTTPException(404, "GitHub sign-in is disabled")
     destination = request.query_params.get("next", "/")
@@ -260,7 +255,7 @@ async def github_start(request: Request):
 
 @session_router.get("/github/callback", include_in_schema=False)
 async def github_callback(request: Request, code: str = "", state: str = ""):
-    settings = request.app.state.settings
+    settings = services_for(request.app).settings
     if not settings.oauth_enabled:
         raise HTTPException(404, "GitHub sign-in is disabled")
     if not code or len(code) > 2048:
@@ -279,37 +274,30 @@ async def github_callback(request: Request, code: str = "", state: str = ""):
         )
     try:
         async with httpx.AsyncClient(timeout=10, trust_env=False) as http:
-            token = (
-                (
-                    await http.post(
-                        "https://github.com/login/oauth/access_token",
-                        data={
-                            "client_id": settings.github_client_id,
-                            "client_secret": settings.github_client_secret.get_secret_value(),
-                            "code": code,
-                            "redirect_uri": settings.nllint_app_url + CALLBACK,
-                            "code_verifier": claims["verifier"],
-                        },
-                        headers={"Accept": "application/json"},
-                    )
-                )
-                .raise_for_status()
-                .json()["access_token"]
+            token_response = await http.post(
+                "https://github.com/login/oauth/access_token",
+                data={
+                    "client_id": settings.github_client_id,
+                    "client_secret": settings.github_client_secret.get_secret_value(),
+                    "code": code,
+                    "redirect_uri": settings.nllint_app_url + CALLBACK,
+                    "code_verifier": claims["verifier"],
+                },
+                headers={"Accept": "application/json"},
             )
-            profile = (
-                (
-                    await http.get(
-                        "https://api.github.com/user",
-                        headers={
-                            "Authorization": f"Bearer {token}",
-                            "Accept": "application/vnd.github+json",
-                        },
-                    )
-                )
-                .raise_for_status()
-                .json()
+            token = GitHubToken.model_validate_json(
+                token_response.raise_for_status().content
+            ).access_token
+            profile_response = await http.get(
+                "https://api.github.com/user",
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    "Accept": "application/vnd.github+json",
+                },
             )
-            user_id = int(profile["id"])
+            user_id = GitHubUser.model_validate_json(
+                profile_response.raise_for_status().content
+            ).id
     except (httpx.HTTPError, KeyError, TypeError, ValueError) as error:
         raise HTTPException(502, "GitHub sign-in failed") from error
     if not settings.allows(user_id):
@@ -349,7 +337,7 @@ class DevExchange(BaseModel):
 
 @session_router.post("/dev/exchange", status_code=204)
 async def exchange_dev_session(body: DevExchange, request: Request, response: Response):
-    settings = request.app.state.settings
+    settings = services_for(request.app).settings
     origin = settings.nllint_remote_dev_origin
     if (
         not origin

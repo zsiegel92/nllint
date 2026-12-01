@@ -58,7 +58,7 @@ class ReviewerPromptOptimizationTest(unittest.IsolatedAsyncioTestCase):
             for number, split in enumerate(("train", "validation", "test"))
         }
         services = SimpleNamespace(
-            wait_for_range_capacity=AsyncMock(),
+            wait_for_agent_capacity=AsyncMock(),
             settings=SimpleNamespace(
                 openrouter_api_key=SimpleNamespace(get_secret_value=lambda: "mock"),
             ),

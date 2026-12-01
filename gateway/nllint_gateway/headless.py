@@ -16,8 +16,8 @@ from . import (
 )
 from .auth import client_key
 from .contracts import RangeAnnotation, Strict
-from .db import request_db
 from .lint import digest
+from .services import principal_for, request_db, services_for
 
 router = APIRouter(prefix="/v1", dependencies=[Depends(client_key)])
 
@@ -68,7 +68,7 @@ router.add_api_route(
     summary="List annotation changes",
 )
 
-JSONL_RESPONSE = {
+JSONL_RESPONSE: dict[int | str, dict[str, object]] = {
     200: {"description": "JSON Lines download", "content": {"application/x-ndjson": {}}}
 }
 router.add_api_route(
@@ -202,6 +202,6 @@ async def editor_range(
             decision=body.decision,
             labeler_type="HUMAN",
         ),
-        replace(request.state.principal, origin="ide"),
-        request.app.state.review_services,
+        replace(principal_for(request), origin="ide"),
+        services_for(request.app),
     )

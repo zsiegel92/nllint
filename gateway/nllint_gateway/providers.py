@@ -1,7 +1,6 @@
 import asyncio
 import json
 from contextlib import nullcontext
-from math import isfinite
 
 import httpx
 from langfuse import Langfuse
@@ -9,6 +8,7 @@ from langfuse import Langfuse
 from .contracts import NumberedRanges, source_lines
 from .provider_audit import ProviderAudit
 from .settings import Settings
+from .upstream import ChatResponse, DecisionResponse
 
 
 class Providers:
@@ -72,20 +72,14 @@ class Providers:
                 {"model": model, "state": state, "questions": questions},
                 audit,
             )
-            payload = response.raise_for_status().json()
-            model = str(payload.get("model") or model)
+            payload = DecisionResponse.model_validate_json(
+                response.raise_for_status().content
+            )
+            model = payload.model or model
             results = {}
             for key in instructions:
-                answer = payload["answers"][key]
-                choice = answer["choice"]
-                confidence = float(answer["confidence"])
-                if (
-                    choice not in {"yes", "no"}
-                    or not isfinite(confidence)
-                    or not 0 <= confidence <= 1
-                ):
-                    raise ValueError("invalid decision-provider answer")
-                results[key] = (choice == "yes", confidence, model)
+                answer = payload.answers[key]
+                results[key] = (answer.choice == "yes", answer.confidence, model)
             if observation:
                 observation.update(output=results, model=model)
             return results
@@ -155,11 +149,13 @@ class Providers:
             batch, "range-candidates", model, {"pair_id": pair["pair_id"]}
         ) as observation:
             response = await self.post(route, "chat/completions", body, audit)
-            payload = response.raise_for_status().json()
+            payload = ChatResponse.model_validate_json(
+                response.raise_for_status().content
+            )
             ranges = NumberedRanges.model_validate_json(
-                payload["choices"][0]["message"]["content"]
+                payload.choices[0].message.content
             ).checked(len(lines))
-            model = str(payload.get("model") or model)
+            model = payload.model or model
             if observation:
                 observation.update(
                     output=[region.model_dump() for region in ranges], model=model

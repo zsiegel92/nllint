@@ -1,27 +1,25 @@
-import asyncio
 import json
 from collections import defaultdict
-from dataclasses import dataclass
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from pydantic import Field
 from fastapi.responses import StreamingResponse
+from pydantic import Field
 
 from .auth import Principal, digest_key, mint_key, operator, sign
 from .contracts import (
     FileAnnotation,
-    Strict,
     Inheritance,
     KeyName,
     NewProject,
     RangeAnnotation,
+    Strict,
     source_lines,
 )
-from .db import Database, notify_work, request_db
+from .db import notify_work
 from .lint import result_ranges
-from .providers import Providers
-from .routing import Routing, RoutingEdit
+from .routing import RoutingEdit
+from .services import ReviewServices, principal_for, request_db, services_for
 from .settings import Settings
 from .trace_search import (
     ANNOTATION_FILTERS,
@@ -36,20 +34,6 @@ from .trace_search import (
 )
 
 router = APIRouter(prefix="/api", dependencies=[Depends(operator)])
-
-
-@dataclass(frozen=True)
-class ReviewServices:
-    db: Database
-    settings: Settings
-    routing: Routing
-    providers: Providers
-
-    async def wait_for_range_capacity(self):
-        while delay := await self.db.reserve(
-            "ranges", self.settings.nllint_range_requests_per_minute
-        ):
-            await asyncio.sleep(delay)
 
 
 CELL = f"""
@@ -88,6 +72,7 @@ async def create_key(body: KeyName, request: Request):
             digest_key(secret),
             secret[:14],
         )
+        assert row is not None  # INSERT ... RETURNING
         return {**dict(row), "secret": secret}
 
 
@@ -177,13 +162,13 @@ async def provider_routing(project_id: int, request: Request):
         )
         if project is None:
             raise HTTPException(404, "Project not found")
-    routing = request.app.state.routing
+    routing = services_for(request.app).routing
     return routing.view(project["routing"])
 
 
 @router.put("/projects/{project_id}/routing")
 async def update_routing(project_id: int, body: RoutingEdit, request: Request):
-    routing = request.app.state.routing
+    routing = services_for(request.app).routing
     async with request_db(request) as conn:
         project = await conn.fetchrow(
             "SELECT routing FROM projects WHERE id=$1 FOR UPDATE", project_id
@@ -324,9 +309,7 @@ async def traces(
 
 @router.post("/traces/search")
 async def search_traces(body: TraceSearch, request: Request):
-    return await find_traces(
-        body, request.state.principal, request.app.state.review_services
-    )
+    return await find_traces(body, principal_for(request), services_for(request.app))
 
 
 async def find_traces(
@@ -391,7 +374,7 @@ async def find_traces(
 @router.get("/traces/{trace_id}/source")
 async def trace_source(trace_id: str, request: Request):
     return await read_source(
-        trace_id, request.state.principal, request.app.state.review_services
+        trace_id, principal_for(request), services_for(request.app)
     )
 
 
@@ -444,9 +427,7 @@ async def review_ranges(conn, ids):
 
 @router.get("/runs/{run_id}")
 async def detail(run_id: int, request: Request):
-    return await read_run(
-        run_id, request.state.principal, request.app.state.review_services
-    )
+    return await read_run(run_id, principal_for(request), services_for(request.app))
 
 
 async def read_run(run_id: int, principal: Principal, services: ReviewServices):
@@ -467,6 +448,8 @@ async def read_run(run_id: int, principal: Principal, services: ReviewServices):
         """,
             row["pair_id"],
         )
+        if source is None:
+            raise HTTPException(404, "Stored source not found")
         ranges = (await review_ranges(conn, [run_id]))[run_id]
         labels = await agent_labels(conn, [run_id])
         effective = await result_ranges(conn, [run_id])
@@ -512,7 +495,7 @@ async def provider_requests(run_id: int, request: Request):
         """,
             run_id,
         )
-    settings = request.app.state.routing.decode(snapshot["routing"])
+    settings = services_for(request.app).routing.decode(snapshot["routing"])
     requests = [
         {
             **dict(row),
@@ -701,8 +684,8 @@ async def recent_annotations(
 ):
     return await annotation_history(
         pair_id,
-        request.state.principal,
-        request.app.state.review_services,
+        principal_for(request),
+        services_for(request.app),
         limit,
         offset,
     )
@@ -711,7 +694,7 @@ async def recent_annotations(
 @router.put("/pairs/{pair_id}/file")
 async def annotate_file(pair_id: int, body: FileAnnotation, request: Request):
     return await write_file_annotation(
-        pair_id, body, request.state.principal, request.app.state.review_services
+        pair_id, body, principal_for(request), services_for(request.app)
     )
 
 
@@ -841,7 +824,7 @@ async def write_file_annotation(
 
 async def schedule(conn, pair_id, version, delay):
     # The same row and transition serve debounced annotations and immediate review.
-    updated = await conn.execute(
+    updated = await conn.fetchval(
         """
         UPDATE runs r SET stage='ranges', attempts=0,
           available_at=LEAST(
@@ -849,14 +832,14 @@ async def schedule(conn, pair_id, version, delay):
             now()+make_interval(secs => $3)), error=NULL
         WHERE pair_id=$1 AND version=$2 AND stage IN ('ready','ranges','failed')
         AND EXISTS (SELECT 1 FROM questions q WHERE q.run_id=r.id AND q.stage='file' AND NOT q.decision)
-        AND NOT EXISTS (SELECT 1 FROM questions q WHERE q.run_id=r.id AND q.stage='ranges')
+        AND NOT EXISTS (SELECT 1 FROM questions q WHERE q.run_id=r.id AND q.stage='ranges') RETURNING r.id
     """,
         pair_id,
         version,
         delay,
     )
-    if updated != "UPDATE 0":
-        await notify_work(conn)
+    if updated is not None and not delay:
+        await notify_work(conn, "lint", [(updated,)])
 
 
 @router.post("/runs/{run_id}/find-ranges")
@@ -897,14 +880,14 @@ async def retry_run(conn, run_id):
         run_id,
     )
     if row is not None:
-        await notify_work(conn)
+        await notify_work(conn, "lint", [(run_id,)])
     return row is not None
 
 
 @router.put("/pairs/{pair_id}/range")
 async def annotate_range(pair_id: int, body: RangeAnnotation, request: Request):
     return await write_range_annotation(
-        pair_id, body, request.state.principal, request.app.state.review_services
+        pair_id, body, principal_for(request), services_for(request.app)
     )
 
 

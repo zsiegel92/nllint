@@ -9,7 +9,7 @@ from pydantic import Field
 
 from .auth import Principal
 from .contracts import Strict
-from .review import ReviewServices
+from .services import ReviewServices, principal_for, services_for
 from .trace_search import HOSTED_CONFIG_MATCH, SPLIT_SQL, EvalSplit
 
 router = APIRouter()
@@ -145,18 +145,17 @@ async def score_alignment(
                 "SELECT 1 FROM agentic_labelers WHERE id=$1", body.labeler_id
             ):
                 raise HTTPException(404, "Agent labeler not found")
-            hosted = dict(
-                await conn.fetch(
-                    f"""
-                SELECT a.run_id,jsonb_array_length(a.ranges)>0 FROM agentic_labels a
+            predictions = await conn.fetch(
+                f"""
+                SELECT a.run_id,jsonb_array_length(a.ranges)>0 AS violates FROM agentic_labels a
                 JOIN agentic_labelers l ON l.id=a.labeler_id
                 WHERE a.labeler_id=$1 AND a.run_id=ANY($2::bigint[])
                     AND ({HOSTED_CONFIG_MATCH})
                 """,
-                    body.labeler_id,
-                    [row["run_id"] for row in selected],
-                )
+                body.labeler_id,
+                [row["run_id"] for row in selected],
             )
+            hosted = {row["run_id"]: row["violates"] for row in predictions}
     models = ["pipeline_file", "pipeline_ranges", "agent_review"]
     if body.labeler_id is not None:
         models.append("hosted")
@@ -202,7 +201,7 @@ def freeze_examples(rows):
 async def alignment(body: Alignment, request: Request, measure: bool = True):
     return await score_alignment(
         body,
-        request.state.principal,
-        request.app.state.review_services,
+        principal_for(request),
+        services_for(request.app),
         measure=measure,
     )
