@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 import unittest
+from datetime import UTC, datetime
 from secrets import randbelow
 from time import monotonic, sleep
 from unittest.mock import AsyncMock, patch
@@ -793,18 +794,9 @@ class GatewayTest(unittest.TestCase):
                     },
                 )
                 self.assertEqual(request["run_ids"], [second["run_id"]])
-                deadline = monotonic() + 5
-                while True:
-                    status = self.json(
-                        client.get(
-                            f"/v1/agent-requests/{request['id']}?disagreements_only=true",
-                            headers=key,
-                        )
-                    )
-                    if status["done"]:
-                        break
-                    self.assertLess(monotonic(), deadline)
-                    sleep(0.05)
+                status = self.wait_for_request(
+                    client, key, request["id"], disagreements_only=True
+                )
                 self.assertEqual(status["counts"]["completed"], 1, status)
                 self.assertEqual(status["items"][0]["run_id"], second["run_id"])
                 self.assertTrue(status["items"][0]["result"]["pipeline_disagrees"])
@@ -812,6 +804,32 @@ class GatewayTest(unittest.TestCase):
                     status["items"][0]["result"]["labeler_identity"]["invoked_via"],
                     "mcp",
                 )
+            # Finish an older evaluation after the winning label has been committed.
+            winner = status["items"][0]["result"]
+            stale = {
+                "labeler_id": labeler["id"],
+                "ranges": [],
+                "violates": False,
+                "labeler_identity": {},
+            }
+            run_id = second["run_id"]
+            with patch(
+                "nllint_gateway.agentic.evaluate_run",
+                return_value=(stale, datetime(2000, 1, 1, tzinfo=UTC)),
+            ):
+                direct = mcp_tool(
+                    "label_run", {"run_id": run_id, "labeler_id": labeler["id"]}
+                )
+                queued = mcp_tool(
+                    "request_agent_annotations",
+                    {"request": {"run_ids": [run_id], "labeler_id": labeler["id"]}},
+                )
+                completed = self.wait_for_request(
+                    client, key, queued["id"], disagreements_only=True
+                )
+                self.assertEqual(completed["items"][0]["result"], winner)
+                for field in stale:
+                    self.assertEqual(direct[field], winner[field])
             already_labeled = mcp_tool(
                 "request_agent_annotations",
                 {
@@ -1034,20 +1052,27 @@ class GatewayTest(unittest.TestCase):
                 ),
                 202,
             )
-            deadline = monotonic() + 5
-            while True:
-                status = self.json(
-                    client.get(f"/v1/agent-requests/{request['id']}", headers=key)
-                )
-                if status["done"]:
-                    break
-                self.assertLess(monotonic(), deadline)
-                sleep(0.05)
+            status = self.wait_for_request(client, key, request["id"])
             self.assertEqual(status["items"][0]["result"]["instructions"], "candidate")
             examples = optimize.await_args.args[0]["examples"]
             self.assertEqual(
                 {split: len(items) for split, items in examples.items()}, counts
             )
+
+    def wait_for_request(self, client, key, request_id, *, disagreements_only=False):
+        deadline = monotonic() + 5
+        while True:
+            status = self.json(
+                client.get(
+                    f"/v1/agent-requests/{request_id}",
+                    headers=key,
+                    params={"disagreements_only": disagreements_only},
+                )
+            )
+            if status["done"]:
+                return status
+            self.assertLess(monotonic(), deadline)
+            sleep(0.05)
 
     def login(self, client, user):
         client.cookies.clear()

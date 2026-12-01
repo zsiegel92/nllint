@@ -219,7 +219,7 @@ class AgentWorker:
         result, started = await agentic.evaluate_run(
             run_id, labeler, actor, self.services
         )
-        await agentic.save_label(conn, run_id, result, started)
+        result = await agentic.save_label(conn, run_id, result, started)
         pipeline = await conn.fetchrow(
             """
             SELECT r.stage,r.batch_id,p.name AS project,q.decision,ARRAY(

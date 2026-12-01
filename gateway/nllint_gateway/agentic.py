@@ -113,21 +113,7 @@ async def run_labeler(
         raise HTTPException(404, "Agentic labeler not found")
     result, started_at = await evaluate_run(run_id, labeler, principal, services)
     async with services.db.tenant(principal.user_id) as conn:
-        if not await save_label(conn, run_id, result, started_at):
-            row = await conn.fetchrow(
-                """SELECT ranges::text,labeler_identity::text
-                FROM agentic_labels WHERE run_id=$1 AND labeler_id=$2""",
-                run_id,
-                labeler_id,
-            )
-            ranges = json.loads(row["ranges"])
-            return {
-                **result,
-                "ranges": ranges,
-                "violates": bool(ranges),
-                "labeler_identity": json.loads(row["labeler_identity"]),
-            }
-    return result
+        return await save_label(conn, run_id, result, started_at)
 
 
 async def evaluate_run(
@@ -207,7 +193,8 @@ async def evaluate_run(
 
 
 async def save_label(conn, run_id, result, started_at):
-    saved = await conn.execute(
+    """Return the authoritative label, including when a newer evaluation won the write."""
+    saved = await conn.fetchval(
         """
         INSERT INTO agentic_labels(run_id,labeler_id,ranges,labeler_identity,updated_at)
         VALUES ($1,$2,$3::jsonb,$4::jsonb,$5)
@@ -215,6 +202,7 @@ async def save_label(conn, run_id, result, started_at):
         SET ranges=EXCLUDED.ranges,labeler_identity=EXCLUDED.labeler_identity,
             updated_at=EXCLUDED.updated_at
         WHERE agentic_labels.updated_at <= EXCLUDED.updated_at
+        RETURNING true
         """,
         run_id,
         result["labeler_id"],
@@ -222,7 +210,21 @@ async def save_label(conn, run_id, result, started_at):
         json.dumps(result["labeler_identity"]),
         started_at,
     )
-    return saved != "INSERT 0 0"
+    if saved:
+        return result
+    row = await conn.fetchrow(
+        """SELECT ranges::text,labeler_identity::text
+        FROM agentic_labels WHERE run_id=$1 AND labeler_id=$2""",
+        run_id,
+        result["labeler_id"],
+    )
+    ranges = json.loads(row["ranges"])
+    return {
+        "labeler_id": result["labeler_id"],
+        "ranges": ranges,
+        "violates": bool(ranges),
+        "labeler_identity": json.loads(row["labeler_identity"]),
+    }
 
 
 async def run_agent(
