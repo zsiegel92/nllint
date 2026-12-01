@@ -137,7 +137,11 @@ pub(crate) fn is_cache_file(cache: &Path, path: &Path) -> bool {
             && path
                 .file_name()
                 .and_then(|name| name.to_str())
-                .is_some_and(|name| name == "cache.sqlite3" || name.starts_with("cache.sqlite3-")))
+                .is_some_and(|name| {
+                    name == crate::cache::CACHE_FILE
+                        || name == "cache.sqlite3"
+                        || name.starts_with("cache.sqlite3-")
+                }))
 }
 
 fn build_globs(patterns: &[String]) -> anyhow::Result<GlobSet> {

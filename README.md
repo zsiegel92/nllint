@@ -57,6 +57,8 @@ Repeat `--file` to check selected project-relative files. Project selectors and 
 
 `include_git_ignored` enables ignored files for a particular project. Configured glob exclusions still apply. `--force-fresh` bypasses the local cache for that invocation. The gateway can still return work from its own cache.
 
+The local cache is `cache.redb` in the configured cache directory. The first run after upgrading from SQLite repopulates it from the gateway.
+
 Build and install the [VS Code extension](ide-extension/README.md) with `make ide-install`. Install the [NLLint skill](skills/nllint/SKILL.md) with `./install-skill.sh`.
 
 ## Review results and tune rules
