@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use tokio::task::JoinSet;
 
 use crate::{
-    cache::Cache,
+    cache::{CACHE_FILE, Cache},
     config::Config,
     files,
     gateway::{Gateway, RuleAnswer, SyncState, VersionChanged},
@@ -162,8 +162,7 @@ impl Engine {
                 Err(error) => return Err(error.into()),
             };
         let prompt_hash = hash::bytes(&prompt);
-        let cache =
-            Cache::open(&self.root.join(&self.config.cache_dir).join("cache.sqlite3")).await?;
+        let cache = Cache::open(&self.root.join(&self.config.cache_dir).join(CACHE_FILE)).await?;
         let sync = self.provider.sync(&cache, interval, require_sync).await?;
         let context = Arc::new(FileContext {
             root: self.root.clone(),

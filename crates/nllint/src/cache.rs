@@ -1,16 +1,17 @@
-use std::{
-    path::Path,
-    sync::{Arc, Mutex},
-    time::Duration,
-};
+use std::{path::Path, sync::Arc};
 
 use anyhow::Context;
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use redb::{
+    ConcurrencyMode, Database, ReadableDatabase, ReadableTable, TableDefinition, TableError,
+};
 use serde::{Serialize, de::DeserializeOwned};
+
+pub(crate) const CACHE_FILE: &str = "cache.redb";
+const RESULTS: TableDefinition<&str, &[u8]> = TableDefinition::new("results");
 
 #[derive(Clone)]
 pub struct Cache {
-    database: Arc<Mutex<Connection>>,
+    database: Arc<Database>,
 }
 
 impl Cache {
@@ -19,17 +20,14 @@ impl Cache {
             tokio::fs::create_dir_all(parent).await?;
         }
         let path = path.to_owned();
-        let database = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
-            let connection = Connection::open(path)?;
-            connection.busy_timeout(Duration::from_secs(5))?;
-            connection.execute_batch(
-                "CREATE TABLE IF NOT EXISTS results (key TEXT PRIMARY KEY, value BLOB NOT NULL);",
-            )?;
-            Ok(connection)
+        let database = tokio::task::spawn_blocking(move || {
+            Database::builder()
+                .set_concurrency_mode(ConcurrencyMode::MultiWriter)
+                .create(path)
         })
         .await??;
         Ok(Self {
-            database: Arc::new(Mutex::new(database)),
+            database: Arc::new(database),
         })
     }
 
@@ -39,19 +37,27 @@ impl Cache {
     {
         let database = Arc::clone(&self.database);
         tokio::task::spawn_blocking(move || {
-            let connection = database
-                .lock()
-                .map_err(|_| anyhow::anyhow!("cache lock poisoned"))?;
-            let mut query = connection.prepare_cached("SELECT value FROM results WHERE key=?1")?;
-            keys.iter()
-                .map(|key| {
-                    let value: Option<Vec<u8>> =
-                        query.query_row([key], |row| row.get(0)).optional()?;
-                    value
-                        .map(|bytes| serde_json::from_slice(&bytes).context("invalid cached value"))
-                        .transpose()
-                })
-                .collect()
+            let transaction = database.begin_read()?;
+            let table = match transaction.open_table(RESULTS) {
+                Ok(table) => table,
+                Err(TableError::TableDoesNotExist(_)) => {
+                    return Ok(keys.into_iter().map(|_| None).collect());
+                }
+                Err(error) => return Err(error.into()),
+            };
+            let mut results = Vec::with_capacity(keys.len());
+            for key in keys {
+                let value = match table.get(key.as_str())? {
+                    Some(bytes) => {
+                        let decoded = serde_json::from_slice(bytes.value())
+                            .context("invalid cached value")?;
+                        Some(decoded)
+                    }
+                    None => None,
+                };
+                results.push(value);
+            }
+            Ok(results)
         })
         .await?
     }
@@ -68,22 +74,24 @@ impl Cache {
         let database = Arc::clone(&self.database);
         let key = key.to_owned();
         tokio::task::spawn_blocking(move || {
-            let mut connection = database.lock().map_err(|_| anyhow::anyhow!("cache lock poisoned"))?;
-            let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let stored: Option<Vec<u8>> = transaction.query_row(
-                "SELECT value FROM results WHERE key=?1", [&key], |row| row.get(0)
-            ).optional()?;
-            let current: T = stored.as_deref().map(serde_json::from_slice).transpose()?.unwrap_or_default();
+            let encoded = serde_json::to_vec(&next)?;
+            let transaction = database.begin_write()?;
+            let mut table = transaction.open_table(RESULTS)?;
+            let current: T = match table.get(key.as_str())? {
+                Some(bytes) => {
+                    serde_json::from_slice(bytes.value()).context("invalid cached value")?
+                }
+                None => T::default(),
+            };
             if current != previous {
                 return Ok(false);
             }
-            transaction.execute(
-                "INSERT INTO results(key,value) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                params![key, serde_json::to_vec(&next)?],
-            )?;
+            table.insert(key.as_str(), encoded.as_slice())?;
+            drop(table);
             transaction.commit()?;
             Ok(true)
-        }).await?
+        })
+        .await?
     }
 
     pub async fn put_many<T>(&self, values: Vec<(String, T)>) -> anyhow::Result<()>
@@ -92,21 +100,42 @@ impl Cache {
     {
         let database = Arc::clone(&self.database);
         tokio::task::spawn_blocking(move || {
-            let serialized = values.into_iter()
-                .map(|(key, value)| Ok((key, serde_json::to_vec(&value)?)))
-                .collect::<anyhow::Result<Vec<_>>>()?;
-            let mut connection = database.lock().map_err(|_| anyhow::anyhow!("cache lock poisoned"))?;
-            let transaction = connection.transaction()?;
-            {
-                let mut query = transaction.prepare_cached(
-                    "INSERT INTO results(key,value) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value"
-                )?;
-                for (key, value) in serialized {
-                    query.execute(params![key, value])?;
-                }
+            // Encode before taking the cross-process writer lock.
+            let mut entries = Vec::with_capacity(values.len());
+            for (key, value) in values {
+                entries.push((key, serde_json::to_vec(&value)?));
             }
+
+            let transaction = database.begin_write()?;
+            let mut table = transaction.open_table(RESULTS)?;
+            for (key, bytes) in entries {
+                table.insert(key.as_str(), bytes.as_slice())?;
+            }
+            drop(table);
             transaction.commit()?;
             Ok(())
-        }).await?
+        })
+        .await?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Cache;
+
+    #[tokio::test]
+    async fn stale_sync_cannot_replace_another_handles_update() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("cache.redb");
+        let first = Cache::open(&path).await?;
+        let second = Cache::open(&path).await?;
+
+        assert!(first.replace_if_unchanged("sync", 0_u64, 2).await?);
+        assert!(!second.replace_if_unchanged("sync", 0_u64, 1).await?);
+        assert_eq!(
+            second.get_many::<u64>(vec!["sync".into()]).await?,
+            vec![Some(2)]
+        );
+        Ok(())
     }
 }
