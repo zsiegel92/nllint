@@ -5,10 +5,12 @@ import * as vscode from "vscode";
 
 export function registerAnnotations(
 	context: vscode.ExtensionContext,
-	pairFor: (
+	targetFor: (
 		uri: vscode.Uri,
 		diagnostic: vscode.Diagnostic,
-	) => number | undefined,
+	) => string | undefined,
+	suppress: (uri: vscode.Uri, target: string) => (() => void) | undefined,
+	refresh: (uri: vscode.Uri) => Promise<void>,
 ): void {
 	context.subscriptions.push(
 		vscode.languages.registerCodeActionsProvider(
@@ -17,8 +19,8 @@ export function registerAnnotations(
 				provideCodeActions(document, _range, context) {
 					if (!vscode.workspace.isTrusted || document.isDirty) return [];
 					return context.diagnostics.flatMap((diagnostic) => {
-						const pair = pairFor(document.uri, diagnostic);
-						if (pair === undefined) return [];
+						const target = targetFor(document.uri, diagnostic);
+						if (target === undefined) return [];
 						return [true, false].map((decision) => {
 							const title = decision
 								? "NLLint: Confirm violation"
@@ -31,13 +33,7 @@ export function registerAnnotations(
 							action.command = {
 								title,
 								command: "nllint.annotateRange",
-								arguments: [
-									document.uri,
-									pair,
-									diagnostic.range.start.line + 1,
-									diagnostic.range.end.line + 1,
-									decision,
-								],
+								arguments: [document.uri, target, decision],
 							};
 							return action;
 						});
@@ -46,55 +42,73 @@ export function registerAnnotations(
 			},
 			{ providedCodeActionKinds: [vscode.CodeActionKind.QuickFix] },
 		),
-		vscode.commands.registerCommand("nllint.annotateRange", annotateRange),
+		vscode.commands.registerCommand(
+			"nllint.annotateRange",
+			async (uri: vscode.Uri, target: string, decision: boolean) => {
+				if (!vscode.workspace.isTrusted || uri.scheme !== "file") return;
+				const restore = decision ? undefined : suppress(uri, target);
+				if (!decision && restore === undefined) return;
+				let saved = false;
+				try {
+					await annotateRange(uri, target, decision);
+					saved = true;
+					await refresh(uri);
+					restore?.();
+				} catch (error) {
+					if (!saved) restore?.();
+					void vscode.window.showErrorMessage(
+						`NLLint: ${error instanceof Error ? error.message : String(error)}`,
+					);
+				}
+			},
+		),
 	);
 }
 
 async function annotateRange(
 	uri: vscode.Uri,
-	pair: number,
-	start: number,
-	end: number,
+	target: string,
 	decision: boolean,
 ): Promise<void> {
-	if (!vscode.workspace.isTrusted || uri.scheme !== "file") return;
-	try {
-		if (
-			vscode.workspace.textDocuments.some(
-				(document) =>
-					document.uri.toString() === uri.toString() && document.isDirty,
-			)
-		) {
-			throw new Error(
-				"Save the file and wait for NLLint to refresh the diagnostic.",
-			);
-		}
-		const source = await readFile(uri.fsPath, "utf8");
-		const { base, key } = await credentials();
-		const response = await fetch(`${base}/v1/editor/pairs/${pair}/range`, {
-			method: "PUT",
-			headers: {
-				Authorization: `Bearer ${key}`,
-				"Content-Type": "application/json",
-			},
-			body: JSON.stringify({ source, start, end, decision }),
-			redirect: "error",
-			signal: AbortSignal.timeout(15000),
-		});
-		if (!response.ok) {
-			const failure = (await response.json().catch(() => undefined)) as
-				| { detail?: unknown }
-				| undefined;
-			throw new Error(
-				typeof failure?.detail === "string"
-					? failure.detail
-					: `Gateway error (${response.status})`,
-			);
-		}
-		void vscode.window.showInformationMessage("NLLint annotation saved.");
-	} catch (error) {
-		void vscode.window.showErrorMessage(
-			`NLLint: ${error instanceof Error ? error.message : String(error)}`,
+	const [pair = NaN, start = NaN, end = NaN] = target.split(":").map(Number);
+	if (
+		[pair, start, end].some(
+			(value) => !Number.isSafeInteger(value) || value < 1,
+		) ||
+		end < start
+	) {
+		throw new Error("Invalid annotation target");
+	}
+	if (
+		vscode.workspace.textDocuments.some(
+			(document) =>
+				document.uri.toString() === uri.toString() && document.isDirty,
+		)
+	) {
+		throw new Error(
+			"Save the file and wait for NLLint to refresh the diagnostic.",
+		);
+	}
+	const source = await readFile(uri.fsPath, "utf8");
+	const { base, key } = await credentials();
+	const response = await fetch(`${base}/v1/editor/pairs/${pair}/range`, {
+		method: "PUT",
+		headers: {
+			Authorization: `Bearer ${key}`,
+			"Content-Type": "application/json",
+		},
+		body: JSON.stringify({ source, start, end, decision }),
+		redirect: "error",
+		signal: AbortSignal.timeout(15000),
+	});
+	if (!response.ok) {
+		const failure = (await response.json().catch(() => undefined)) as
+			| { detail?: unknown }
+			| undefined;
+		throw new Error(
+			typeof failure?.detail === "string"
+				? failure.detail
+				: `Gateway error (${response.status})`,
 		);
 	}
 }

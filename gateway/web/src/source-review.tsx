@@ -64,9 +64,9 @@ function colorStyle(color: string, column?: number): CSSProperties & {'--rule-co
 
 export function AnnotationVerdict({identity, decision}: {identity: Identity | null; decision: Label}) {
   if (decision === null) return null;
-  return <span className="annotation-verdict">
+  return <span className="annotation-verdict" title="Human annotations take precedence over bot annotations; explicit reviews override pipeline findings.">
     <span>{identity ? `${attribution(identity)} annotation` : attribution(identity)}</span>
-    <strong>{label(decision)}</strong>
+    <strong>{label(decision)}{identity?.confidence != null && ` · ${Math.round(identity.confidence * 100)}%`}</strong>
   </span>;
 }
 

@@ -1,6 +1,6 @@
 import { strict as assert } from "node:assert";
 import { test } from "node:test";
-import { resolveAnnotationPair } from "./annotation-target.js";
+import { resolveAnnotationTarget } from "./annotation-target.js";
 
 const diagnostic = {
 	source: "nllint",
@@ -19,7 +19,7 @@ test("resolves a copied diagnostic with normalized columns", () => {
 		},
 	};
 	assert.equal(
-		resolveAnnotationPair(copy, originals, (item) => item.pair),
+		resolveAnnotationTarget(copy, originals, (item) => item.pair),
 		14,
 	);
 });
@@ -30,7 +30,7 @@ test("skips ambiguous diagnostics from overlapping watchers", () => {
 		{ ...diagnostic, pair: 15 },
 	];
 	assert.equal(
-		resolveAnnotationPair(diagnostic, originals, (item) => item.pair),
+		resolveAnnotationTarget(diagnostic, originals, (item) => item.pair),
 		undefined,
 	);
 });

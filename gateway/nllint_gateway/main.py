@@ -11,7 +11,18 @@ from fastapi.staticfiles import StaticFiles
 from starlette.datastructures import Headers
 from starlette.routing import Route
 
-from . import agentic, auth, evaluation, headless, lint, mcp_server, review
+from . import (
+    agent_queue,
+    agentic,
+    alignment,
+    optimization,
+    auth,
+    evaluation,
+    headless,
+    lint,
+    mcp_server,
+    review,
+)
 from .db import Database
 from .jobs import Worker, stop_workers
 from .providers import Providers
@@ -49,6 +60,11 @@ async def lifespan(app: FastAPI):
                 asyncio.create_task(worker.run(slot))
                 for slot in range(settings.nllint_worker_slots)
             ]
+            agent_worker = agent_queue.AgentWorker(app.state.review_services)
+            tasks.extend(
+                asyncio.create_task(worker.run(slot, agent_worker.tick))
+                for slot in range(settings.nllint_agent_worker_slots)
+            )
             stack.push_async_callback(stop_workers, tasks)
         yield
 
@@ -67,6 +83,9 @@ app.include_router(auth.session_router)
 app.include_router(lint.router)
 app.include_router(review.router)
 app.include_router(agentic.router)
+app.include_router(agent_queue.router)
+app.include_router(alignment.router)
+app.include_router(optimization.router)
 app.include_router(evaluation.router)
 app.include_router(headless.router)
 

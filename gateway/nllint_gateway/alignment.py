@@ -1,0 +1,201 @@
+"""Content-stable human references and verdict scoring."""
+
+import json
+from collections import Counter
+from dataclasses import dataclass
+
+from fastapi import APIRouter, Depends, HTTPException, Request
+from pydantic import Field
+
+from .auth import operator
+from .contracts import Strict
+from .trace_search import HOSTED_CONFIG_MATCH, SPLIT_SQL, EvalSplit
+
+router = APIRouter(prefix="/api", dependencies=[Depends(operator)])
+SPLITS = ("train", "validation", "test")
+MINIMUM = 10
+
+
+class Scope(Strict):
+    project: str | None = None
+    rule: str | None = None
+    routing_version: str | None = None
+
+
+class Alignment(Scope):
+    labeler_id: int | None = Field(default=None, ge=1)
+    split: EvalSplit = "test"
+    threshold: float = Field(default=0.8, ge=0, le=1)
+
+
+@dataclass
+class Score:
+    total: int = 0
+    compared: int = 0
+    correct: int = 0
+    false_positives: int = 0
+    false_negatives: int = 0
+
+    def add(self, expected: bool, actual: bool | None):
+        self.total += 1
+        if actual is None:
+            return
+        self.compared += 1
+        if actual == expected:
+            self.correct += 1
+        elif actual:
+            self.false_positives += 1
+        else:
+            self.false_negatives += 1
+
+    def result(self):
+        return {
+            **vars(self),
+            "accuracy": self.correct / self.compared if self.compared else None,
+        }
+
+
+async def human_references(conn, scope: Scope, *, threshold=0.8):
+    return await conn.fetch(
+        f"""
+        WITH labeled AS (
+            SELECT DISTINCT ON (f.file_hash,f.rule_path,f.rule_hash,f.prompt_hash)
+                f.id AS pair_id,r.id AS run_id,f.file_hash,f.file_label AS expected,
+                {SPLIT_SQL} AS split,r.stage
+            FROM file_rules f JOIN runs r ON r.pair_id=f.id
+            JOIN projects p ON p.id=f.project_id
+            WHERE f.file_label IS NOT NULL AND f.labeler_identity->>'type'='HUMAN'
+                AND ($1::text IS NULL OR p.name=$1)
+                AND ($2::text IS NULL OR f.rule_path=$2)
+                AND ($3::text IS NULL OR r.version=$3)
+            ORDER BY f.file_hash,f.rule_path,f.rule_hash,f.prompt_hash,
+                f.file_labeled_at DESC NULLS LAST,r.id DESC
+        )
+        SELECT l.*, q.decision AS pipeline_file,
+               CASE WHEN l.stage='ready' THEN q.decision AND EXISTS (
+                 SELECT 1 FROM questions a WHERE a.run_id=l.run_id
+                   AND a.stage='adjudication' AND a.decision AND a.confidence >= $4
+               ) END AS pipeline_ranges,
+               mcp.decision AS agent_review,
+               coalesce(human_ranges.labels,'[]') AS human_ranges
+        FROM labeled l
+        LEFT JOIN questions q ON q.run_id=l.run_id AND q.stage='file'
+        LEFT JOIN LATERAL (
+            SELECT h.decision FROM annotation_history h
+            WHERE h.pair_id=l.pair_id AND h.start_line IS NULL
+                AND h.labeler_identity->>'type'='BOT'
+                AND h.labeler_identity->>'origin' IN ('mcp','cli')
+            ORDER BY h.id DESC LIMIT 1
+        ) mcp ON true
+        LEFT JOIN LATERAL (
+            SELECT jsonb_agg(jsonb_build_object('start',start_line,'end',end_line,'decision',decision)
+                             ORDER BY start_line,end_line)::text AS labels
+            FROM range_annotations WHERE pair_id=l.pair_id AND labeler_identity->>'type'='HUMAN'
+        ) human_ranges ON true
+        ORDER BY l.file_hash,l.run_id
+        """,
+        scope.project,
+        scope.rule,
+        scope.routing_version,
+        threshold,
+    )
+
+
+def readiness(rows):
+    sources = {split: set() for split in SPLITS}
+    for row in rows:
+        sources[row["split"]].add(row["file_hash"])
+    counts = {split: len(hashes) for split, hashes in sources.items()}
+    return {
+        "minimum": MINIMUM,
+        "counts": counts,
+        "ready": min(counts.values()) >= MINIMUM,
+    }
+
+
+def annotation_score(reference, actual):
+    ranges = {(r["start"], r["end"]) for r in actual["ranges"]}
+    verdict = float(reference["expected"] == actual["violates"])
+    known = reference["ranges"]
+    if not known:
+        return verdict
+    exact = sum(
+        ((r["start"], r["end"]) in ranges) == r["decision"] for r in known
+    ) / len(known)
+    return (verdict + exact) / 2
+
+
+async def score_alignment(body, actor, services, *, measure=False):
+    async with services.db.tenant(actor.user_id, readonly=True) as conn:
+        rows = await human_references(conn, body, threshold=body.threshold)
+        state = readiness(rows)
+        if not measure or not state["ready"]:
+            return state
+        selected = [row for row in rows if row["split"] == body.split]
+        hosted = {}
+        if body.labeler_id is not None:
+            if not await conn.fetchval(
+                "SELECT 1 FROM agentic_labelers WHERE id=$1", body.labeler_id
+            ):
+                raise HTTPException(404, "Agent labeler not found")
+            hosted = dict(
+                await conn.fetch(
+                    f"""
+                SELECT a.run_id,jsonb_array_length(a.ranges)>0 FROM agentic_labels a
+                JOIN agentic_labelers l ON l.id=a.labeler_id
+                WHERE a.labeler_id=$1 AND a.run_id=ANY($2::bigint[])
+                    AND ({HOSTED_CONFIG_MATCH})
+                """,
+                    body.labeler_id,
+                    [row["run_id"] for row in selected],
+                )
+            )
+    models = ["pipeline_file", "pipeline_ranges", "agent_review"]
+    if body.labeler_id is not None:
+        models.append("hosted")
+    scores = {model: Score() for model in models}
+    peer = Score()
+    for row in selected:
+        if row["agent_review"] is not None:
+            peer.add(row["agent_review"], hosted.get(row["run_id"]))
+        for model, score in scores.items():
+            actual = hosted.get(row["run_id"]) if model == "hosted" else row[model]
+            score.add(row["expected"], actual)
+    return {
+        **state,
+        "split": body.split,
+        "hosted_vs_agent_review": peer.result()
+        if body.labeler_id is not None
+        else None,
+        "scores": {key: score.result() for key, score in scores.items()},
+    }
+
+
+def freeze_examples(rows):
+    examples = {split: [] for split in SPLITS}
+    seen = set()
+    counts = Counter()
+    for row in rows:
+        file_hash, split = row["file_hash"], row["split"]
+        if file_hash in seen or counts[split] >= (20 if split == "train" else 10):
+            continue
+        seen.add(file_hash)
+        counts[split] += 1
+        examples[split].append(
+            {
+                "run_id": row["run_id"],
+                "expected": row["expected"],
+                "ranges": json.loads(row["human_ranges"]),
+            }
+        )
+    return examples
+
+
+@router.post("/evals/alignment")
+async def alignment(body: Alignment, request: Request, measure: bool = True):
+    return await score_alignment(
+        body,
+        request.state.principal,
+        request.app.state.review_services,
+        measure=measure,
+    )

@@ -54,6 +54,8 @@ pub struct Violation {
     pub confidence: f64,
     pub severity: Severity,
     pub regions: Vec<LineRegion>,
+    #[serde(skip)]
+    pub annotation_regions: Vec<LineRegion>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -107,6 +109,16 @@ impl Engine {
     pub async fn run_files_with_progress(
         &self,
         files: Vec<PathBuf>,
+        on_file: impl FnMut(&FileProgress) -> anyhow::Result<()>,
+    ) -> anyhow::Result<RunReport> {
+        self.run_files_with_sync(files, 0, false, on_file).await
+    }
+
+    pub(crate) async fn run_files_with_sync(
+        &self,
+        files: Vec<PathBuf>,
+        interval: u64,
+        require_sync: bool,
         mut on_file: impl FnMut(&FileProgress) -> anyhow::Result<()>,
     ) -> anyhow::Result<RunReport> {
         let rules = Arc::new(rule::load(&self.root.join(&self.config.rules_dir)).await?);
@@ -152,10 +164,7 @@ impl Engine {
         let prompt_hash = hash::bytes(&prompt);
         let cache =
             Cache::open(&self.root.join(&self.config.cache_dir).join("cache.sqlite3")).await?;
-        let sync = self
-            .provider
-            .sync(&cache, self.config.annotation_poll_seconds)
-            .await?;
+        let sync = self.provider.sync(&cache, interval, require_sync).await?;
         let context = Arc::new(FileContext {
             root: self.root.clone(),
             sync,
@@ -172,7 +181,7 @@ impl Engine {
         {
             Err(error) if error.is::<VersionChanged>() => {
                 let mut updated = (*context).clone();
-                updated.sync = self.provider.sync(&updated.cache, 0).await?;
+                updated.sync = self.provider.sync(&updated.cache, 0, require_sync).await?;
                 self.dispatch(Arc::new(updated), &jobs, &mut on_file)
                     .await?
             }
@@ -396,6 +405,7 @@ async fn lint_file(context: Arc<FileContext>, job: FileJob) -> anyhow::Result<Fi
                     .map(|finding| finding.confidence)
                     .fold(0.0, f64::max),
                 severity: selection.setting.severity,
+                annotation_regions: Vec::new(),
                 regions: selected.into_iter().map(|finding| finding.region).collect(),
             });
         }
@@ -423,15 +433,15 @@ fn apply_nllint_ignores(source: &str, violations: &mut Vec<Violation>) {
         if violation.regions.is_empty() {
             return true;
         }
-        let mut visible_lines = violation
-            .regions
-            .iter()
-            .flat_map(|region| region.start..=region.end)
-            .filter(|line| !ignored_lines.contains(line))
-            .collect::<Vec<_>>();
-        visible_lines.sort_unstable();
-        visible_lines.dedup();
-        violation.regions = regions(&visible_lines);
+        for original in std::mem::take(&mut violation.regions) {
+            let visible_lines = (original.start..=original.end)
+                .filter(|line| !ignored_lines.contains(line))
+                .collect::<Vec<_>>();
+            for visible in regions(&visible_lines) {
+                violation.regions.push(visible);
+                violation.annotation_regions.push(original.clone());
+            }
+        }
         !violation.regions.is_empty()
     });
 }

@@ -6,7 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from pydantic import Field
 
-from . import agentic, evaluation, review
+from . import agent_queue, agentic, alignment, optimization, evaluation, review
 from .auth import client_key
 from .contracts import RangeAnnotation, Strict
 from .db import request_db
@@ -124,6 +124,13 @@ router.add_api_route(
     summary="Save an evaluation set with fixed expected answers",
 )
 router.add_api_route(
+    "/eval-sets/{set_id}/examples",
+    evaluation.eval_examples,
+    methods=["GET"],
+    tags=["Evaluation sets"],
+    summary="List frozen evaluation examples",
+)
+router.add_api_route(
     "/eval-sets/{set_id}/score",
     evaluation.evaluate,
     methods=["POST"],
@@ -140,6 +147,38 @@ router.add_api_route(
     summary="Download an evaluation set as JSONL",
     response_class=StreamingResponse,
     responses=JSONL_RESPONSE,
+)
+
+router.add_api_route(
+    "/agent-requests",
+    agent_queue.submit,
+    methods=["POST"],
+    status_code=202,
+    tags=["Agent labelers"],
+)
+router.add_api_route(
+    "/agent-requests/{request_id}",
+    agent_queue.status,
+    methods=["GET"],
+    tags=["Agent labelers"],
+)
+router.add_api_route(
+    "/agent-requests/{request_id}/cancel",
+    agent_queue.cancel,
+    methods=["POST"],
+    tags=["Agent labelers"],
+)
+
+
+router.add_api_route(
+    "/evals/alignment", alignment.alignment, methods=["POST"], tags=["Evaluation sets"]
+)
+router.add_api_route(
+    "/agent-optimizations",
+    optimization.submit,
+    methods=["POST"],
+    status_code=202,
+    tags=["Agent labelers"],
 )
 
 

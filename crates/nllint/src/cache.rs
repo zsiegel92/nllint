@@ -5,7 +5,7 @@ use std::{
 };
 
 use anyhow::Context;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Serialize, de::DeserializeOwned};
 
 #[derive(Clone)]
@@ -54,6 +54,36 @@ impl Cache {
                 .collect()
         })
         .await?
+    }
+
+    pub(crate) async fn replace_if_unchanged<T>(
+        &self,
+        key: &str,
+        previous: T,
+        next: T,
+    ) -> anyhow::Result<bool>
+    where
+        T: DeserializeOwned + Serialize + Default + PartialEq + Send + 'static,
+    {
+        let database = Arc::clone(&self.database);
+        let key = key.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let mut connection = database.lock().map_err(|_| anyhow::anyhow!("cache lock poisoned"))?;
+            let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let stored: Option<Vec<u8>> = transaction.query_row(
+                "SELECT value FROM results WHERE key=?1", [&key], |row| row.get(0)
+            ).optional()?;
+            let current: T = stored.as_deref().map(serde_json::from_slice).transpose()?.unwrap_or_default();
+            if current != previous {
+                return Ok(false);
+            }
+            transaction.execute(
+                "INSERT INTO results(key,value) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                params![key, serde_json::to_vec(&next)?],
+            )?;
+            transaction.commit()?;
+            Ok(true)
+        }).await?
     }
 
     pub async fn put_many<T>(&self, values: Vec<(String, T)>) -> anyhow::Result<()>

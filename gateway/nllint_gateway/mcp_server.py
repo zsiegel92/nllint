@@ -8,7 +8,7 @@ from mcp.server.fastmcp import Context, FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import Field
 
-from . import agentic, evaluation, review
+from . import agent_queue, agentic, alignment, optimization, evaluation, review
 from .auth import Principal
 from .contracts import BotIdentity, FileAnnotation, RangeAnnotation
 from .trace_search import TraceSearch
@@ -166,6 +166,52 @@ def make_mcp(services: review.ReviewServices):
                 *(label(run_id) for run_id in dict.fromkeys(run_ids))
             )
         }
+
+    @mcp.tool()
+    async def request_agent_annotations(
+        request: agent_queue.AgentRequest, ctx: Context
+    ) -> dict[str, Any]:
+        """Queue explicit run IDs or sample unique completed runs by lowest pipeline file confidence.
+
+        For sampling, set sample.limit to the number of runs and below_confidence to the
+        exclusive cutoff. Sample scope and issue filters match search_traces. Already
+        labeled or queued runs for this labeler are skipped. Poll using the returned ID.
+        """
+        return await agent_queue.create_request(request, principal(ctx), services)
+
+    @mcp.tool()
+    async def agent_annotation_request(
+        request_id: int, ctx: Context, disagreements_only: bool = False
+    ) -> dict[str, Any]:
+        """Poll a hosted request. Optionally return only completed items that disagree with the pipeline."""
+        return await agent_queue.get_request(
+            request_id, principal(ctx), services, disagreements_only=disagreements_only
+        )
+
+    @mcp.tool()
+    async def cancel_agent_annotation_request(
+        request_id: int, ctx: Context
+    ) -> dict[str, Any]:
+        """Cancel pending items, letting work already in progress finish."""
+        return await agent_queue.get_request(
+            request_id, principal(ctx), services, cancel=True
+        )
+
+    @mcp.tool()
+    async def annotation_alignment(
+        query: alignment.Alignment, ctx: Context, measure: bool = True
+    ) -> dict[str, Any]:
+        """Compare stored pipeline, hosted, and MCP/CLI verdicts with human labels on a stable split."""
+        return await alignment.score_alignment(
+            query, principal(ctx), services, measure=measure
+        )
+
+    @mcp.tool()
+    async def optimize_agent_labeler(
+        options: optimization.Optimization, ctx: Context
+    ) -> dict[str, Any]:
+        """Queue GEPA to optimize a labeler's guidance and score the candidate on held-out human references."""
+        return await optimization.create_optimization(options, principal(ctx), services)
 
     @mcp.tool()
     async def list_eval_sets(ctx: Context) -> list[dict[str, Any]]:

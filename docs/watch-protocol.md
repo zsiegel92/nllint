@@ -17,7 +17,7 @@ unknown object fields and object kinds so the protocol can grow compatibly.
 ```
 
 `trigger` is `initial` for the first run, `filesystem` for file changes, and
-`gateway` for periodic cache and annotation refreshes. Changed
+`gateway` for periodic and requested annotation refreshes. Changed
 paths are project-relative and are informational: a run may inspect additional
 files because rules, shared prompts, and preconditions have project-wide effects.
 
@@ -40,6 +40,14 @@ wait for the final snapshot before treating the run as complete.
 ```
 
 The default watch mode emits no `file_result` messages.
+
+### Refresh a file
+
+A streaming client can write `refresh {"id":4,"path":"/workspace/project/src/auth.ts"}`
+followed by a newline on stdin. After forcing a gateway sync for that file, watch
+includes `"refresh_id": 4` in the resulting snapshot. If inline ignores clipped
+a diagnostic, a region may carry `annotation_range` with the original one-based,
+inclusive `start` and `end` to use when annotating.
 
 ## Snapshot
 

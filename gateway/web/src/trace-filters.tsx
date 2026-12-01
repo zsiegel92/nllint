@@ -21,6 +21,7 @@ export function traceSearchParams(scope: URLSearchParams, query: TraceQuery[0], 
   if (query.maxConfidence !== '') traceParams.set('max_confidence', query.maxConfidence);
   if (query.filterAgent) traceParams.set('agent_labeler_id', String(query.filterAgent));
   if (query.peerAgent) traceParams.set('peer_labeler_id', String(query.peerAgent));
+  if (query.split) traceParams.set('split', query.split);
   if (query.reviewerOrigin) traceParams.set('reviewer_origin', query.reviewerOrigin);
   if (query.extraIssue) traceParams.append('extra_issue', query.extraIssue);
   traceParams.set('match', query.match);
@@ -30,6 +31,21 @@ export function traceSearchParams(scope: URLSearchParams, query: TraceQuery[0], 
   return traceParams;
 }
 
+export function sampleQuery(params: URLSearchParams, limit: number) {
+  const string = (key: string) => params.get(key) || undefined;
+  const number = (key: string) => string(key) === undefined ? undefined : Number(string(key));
+  return {
+    key_id: number('key_id'), project: string('project'), trace_id: string('trace_id'),
+    rule: string('rule'), rule_version: params.getAll('rule_version'),
+    issues: [params.get('issue'), ...params.getAll('extra_issue')].filter(value => value && value !== 'all'),
+    match: string('match'), path: string('path'), source_text: string('source_text'),
+    agent_labeler_id: number('agent_labeler_id'), peer_labeler_id: number('peer_labeler_id'),
+    reviewer_origin: string('reviewer_origin'), split: string('split'),
+    min_confidence: number('min_confidence'), max_confidence: number('max_confidence'),
+    limit,
+  };
+}
+
 export function TraceFilters({api, query, setQuery, project, projects, keys, labelers, ruleScope}: {
   api: Api; query: TraceQuery[0]; setQuery: TraceQuery[1]; project: string;
   projects: Project[]; keys: Key[]; labelers: Labeler[]; ruleScope: string;
@@ -37,13 +53,13 @@ export function TraceFilters({api, query, setQuery, project, projects, keys, lab
   const navigate = useNavigate();
   const {issue, sort, key, rule, rules} = query;
   const hasAdvancedFilters = Boolean(query.pathContains || query.sourceContains || query.extraIssue ||
-    query.filterAgent || query.peerAgent || query.reviewerOrigin || query.minConfidence || query.maxConfidence);
+    query.filterAgent || query.peerAgent || query.reviewerOrigin || query.split || query.minConfidence || query.maxConfidence);
   const [advancedOpen, setAdvancedOpen] = useState(hasAdvancedFilters);
   useEffect(() => {
     if (hasAdvancedFilters) setAdvancedOpen(true);
   }, [hasAdvancedFilters]);
   const activeIssues = new Set([issue, query.extraIssue]);
-  const comparePeers = activeIssues.has('agent-agent-disagreements') || sort === 'disagreement';
+  const comparePeers = activeIssues.has('agent-agent-disagreements') || sort === 'disagreement' || sort === 'active';
   const compareAgent = comparePeers || ['agent-disagreements', 'agent-review-disagreements', 'agent-unlabeled'].some(filter => activeIssues.has(filter));
   const compareReviewer = sort === 'disagreement' || activeIssues.has('disagreements') || activeIssues.has('agent-review-disagreements');
   return <>
@@ -56,8 +72,8 @@ export function TraceFilters({api, query, setQuery, project, projects, keys, lab
       }}>
         {Object.entries(issueLabels).map(([value, name]) => <option key={value} value={value}>{name}</option>)}
       </select></label>
-      <label>Sort<select value={sort} onChange={event => void setQuery({sort: event.target.value as typeof sort, page: null})}>
-        <option value="relevance">Relevance</option><option value="disagreement">Most disagreeing rules</option><option value="newest">Newest</option>
+      <label>Sort<select title="Review priority ranks human, explicit bot, and hosted disagreements before pipeline uncertainty." value={sort} onChange={event => void setQuery({sort: event.target.value as typeof sort, page: null})}>
+        <option value="active">Review priority</option><option value="relevance">Relevance</option><option value="disagreement">Most disagreeing rules</option><option value="newest">Newest</option>
         <option value="confidence-asc">Lowest file-check confidence</option>
         <option value="confidence-desc">Highest file-check confidence</option><option value="path">File path</option>
       </select></label>
@@ -90,6 +106,11 @@ export function TraceFilters({api, query, setQuery, project, projects, keys, lab
           <option value="">Any source</option>
           {Object.entries(annotationSources).map(([origin, name]) => <option key={origin} value={origin}>{name}</option>)}
         </select><small>Compare only with annotations from this source.</small></label>}
+        <label>Evaluation split<select value={query.split ?? ''} onChange={event =>
+          void setQuery({split: (event.target.value || null) as typeof query.split, page: null})}>
+          <option value="">All splits</option><option value="train">Train</option>
+          <option value="validation">Validation</option><option value="test">Test</option>
+        </select></label>
         <label>Also look for<select value={query.extraIssue} onChange={event => void setQuery({extraIssue: event.target.value, page: null})}>
           <option value="">None</option>{Object.entries(issueLabels).filter(([id]) => id !== 'all').map(([id, name]) => <option key={id} value={id}>{name}</option>)}
         </select></label>

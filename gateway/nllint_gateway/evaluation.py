@@ -4,7 +4,7 @@ import json
 from collections import Counter
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 from pydantic import Field, StringConstraints, model_validator
 
@@ -358,6 +358,22 @@ async def score_set(
         "examples": results[query.offset : query.offset + query.limit],
         "more": len(results) > query.offset + query.limit,
     }
+
+
+@router.get("/eval-sets/{set_id}/examples")
+async def eval_examples(
+    set_id: int,
+    request: Request,
+    offset: int = Query(0, ge=0),
+    limit: int = Query(20, ge=1, le=100),
+):
+    return await get_examples(
+        set_id,
+        request.state.principal,
+        request.app.state.review_services,
+        offset,
+        limit,
+    )
 
 
 async def get_examples(

@@ -1,4 +1,7 @@
 mod gateway_process;
+mod review_command;
+
+use review_command::ReviewCommand;
 
 use std::{
     collections::BTreeSet,
@@ -67,6 +70,11 @@ enum Command {
         #[arg(long)]
         credentials: bool,
     },
+    /// Search, annotate, and evaluate gateway traces using JSON.
+    Review {
+        #[command(subcommand)]
+        action: ReviewCommand,
+    },
     /// Watch the project and emit complete diagnostic snapshots as JSON Lines.
     Watch {
         /// Atomically replace this file with the latest JSON snapshot.
@@ -108,6 +116,7 @@ async fn run() -> anyhow::Result<i32> {
     match cli.command {
         Some(Command::Serve { detach }) => gateway_process::serve(detach).await,
         Some(Command::Stop) => gateway_process::stop().await,
+        Some(Command::Review { action }) => review_command::run(action, config_path).await,
         Some(Command::ConfigPath) => {
             if let Some(path) = config_path {
                 println!("{}", path.display());

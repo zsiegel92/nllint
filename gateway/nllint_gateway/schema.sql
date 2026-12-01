@@ -237,6 +237,33 @@ CREATE TABLE IF NOT EXISTS agentic_labels (
 ALTER TABLE agentic_labelers ADD COLUMN IF NOT EXISTS instructions text NOT NULL DEFAULT '';
 ALTER TABLE agentic_labelers ADD COLUMN IF NOT EXISTS configured_via text;
 
+CREATE TABLE IF NOT EXISTS agent_requests (
+    user_id bigint NOT NULL DEFAULT nllint_user_id() REFERENCES users(id),
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    labeler_id bigint NOT NULL,
+    labeler jsonb NOT NULL,
+    origin text NOT NULL,
+    key_id bigint,
+    optimization jsonb,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    UNIQUE (user_id,id),
+    FOREIGN KEY (user_id,labeler_id) REFERENCES agentic_labelers(user_id,id)
+);
+
+CREATE TABLE IF NOT EXISTS agent_request_items (
+    user_id bigint NOT NULL DEFAULT nllint_user_id() REFERENCES users(id),
+    request_id bigint NOT NULL,
+    position integer NOT NULL,
+    run_id bigint,
+    status text NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','completed','failed','cancelled')),
+    result jsonb,
+    PRIMARY KEY (request_id,position),
+    FOREIGN KEY (user_id,request_id) REFERENCES agent_requests(user_id,id),
+    FOREIGN KEY (user_id,run_id) REFERENCES runs(user_id,id)
+);
+CREATE INDEX IF NOT EXISTS agent_request_pending ON agent_request_items (user_id,request_id,position) WHERE status='pending';
+CREATE INDEX IF NOT EXISTS agent_request_pending_run ON agent_request_items (run_id) WHERE status='pending';
+
 CREATE TABLE IF NOT EXISTS annotation_history (
     user_id bigint NOT NULL DEFAULT nllint_user_id() REFERENCES users(id),
     id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -347,7 +374,7 @@ BEGIN
         'projects','api_keys','streams','texts','file_rules','traces','provider_versions',
         'runs','trace_runs','questions','range_candidates','range_annotations',
         'provider_requests','provider_request_results','agentic_labelers','agentic_labels',
-        'annotation_history','eval_sets','eval_examples'
+        'annotation_history','eval_sets','eval_examples','agent_requests','agent_request_items'
     ] LOOP
         EXECUTE format('ALTER TABLE public.%I ENABLE ROW LEVEL SECURITY', relation);
         EXECUTE format('ALTER TABLE public.%I FORCE ROW LEVEL SECURITY', relation);
@@ -359,7 +386,7 @@ BEGIN
         EXECUTE format('GRANT SELECT, INSERT, UPDATE ON public.%I TO nllint_runtime', relation);
     END LOOP;
 END $$;
-GRANT USAGE ON SEQUENCE agentic_labelers_id_seq, annotation_history_id_seq, eval_sets_id_seq TO nllint_runtime;
+GRANT USAGE ON SEQUENCE agent_requests_id_seq, agentic_labelers_id_seq, annotation_history_id_seq, eval_sets_id_seq TO nllint_runtime;
 REVOKE UPDATE ON annotation_history, eval_sets, eval_examples FROM nllint_runtime;
 GRANT DELETE ON range_annotations TO nllint_runtime;
 GRANT USAGE ON SEQUENCE projects_id_seq, api_keys_id_seq, file_rules_id_seq,

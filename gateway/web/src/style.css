@@ -251,3 +251,8 @@ td > :is(.stage-card, .annotation-verdict) + :is(.stage-card, .annotation-verdic
 @media (max-width: 560px) {
   .topbar nav { flex-wrap: wrap; }
 }
+.agent-sample, .agent-request-status, .alignment-counts { display: flex; align-items: center; flex-wrap: wrap; gap: .65rem; }
+.agent-sample input { width: 5rem; }
+.agent-request-status { flex-basis: 100%; }
+.human-alignment { margin-bottom: 1.75rem; }
+.alignment-counts { font-size: .85rem; }

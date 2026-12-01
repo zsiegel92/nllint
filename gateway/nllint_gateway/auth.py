@@ -1,7 +1,7 @@
 import json
 import re
 from base64 import urlsafe_b64decode, urlsafe_b64encode
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from hashlib import sha256
 from hmac import compare_digest, digest
 from secrets import token_urlsafe
@@ -29,7 +29,7 @@ SESSION_SECONDS = 12 * 60 * 60
 @dataclass(frozen=True)
 class Principal:
     user_id: int
-    origin: Literal["api", "webapp", "ide", "mcp"]
+    origin: Literal["api", "webapp", "ide", "mcp", "cli"]
     key_id: int | None = None
 
 
@@ -58,6 +58,8 @@ async def client_key(
     principal = await authenticate_key(
         state.db, state.settings, auth.credentials if auth else None
     )
+    if request.headers.get("X-NLLint-Client") == "cli":
+        principal = replace(principal, origin="cli")
     request.state.principal = principal
     assert principal.key_id is not None
     return principal.key_id

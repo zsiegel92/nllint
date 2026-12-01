@@ -37,6 +37,12 @@ class Labeling(Strict):
 
 
 class AgentOutput(Strict):
+    confidence: float | None = Field(
+        default=None,
+        ge=0,
+        le=1,
+        description="Estimated probability that the verdict and ranges are correct.",
+    )
     ranges: list[LineRange] = Field(max_length=200)
 
 
@@ -103,6 +109,31 @@ async def run_labeler(
         labeler = await conn.fetchrow(
             "SELECT * FROM agentic_labelers WHERE id=$1", labeler_id
         )
+    if labeler is None:
+        raise HTTPException(404, "Agentic labeler not found")
+    result, started_at = await evaluate_run(run_id, labeler, principal, services)
+    async with services.db.tenant(principal.user_id) as conn:
+        if not await save_label(conn, run_id, result, started_at):
+            row = await conn.fetchrow(
+                """SELECT ranges::text,labeler_identity::text
+                FROM agentic_labels WHERE run_id=$1 AND labeler_id=$2""",
+                run_id,
+                labeler_id,
+            )
+            ranges = json.loads(row["ranges"])
+            return {
+                **result,
+                "ranges": ranges,
+                "violates": bool(ranges),
+                "labeler_identity": json.loads(row["labeler_identity"]),
+            }
+    return result
+
+
+async def evaluate_run(
+    run_id, labeler, principal, services, *, feedback=False, exclude_test_context=False
+):
+    async with services.db.tenant(principal.user_id, readonly=True) as conn:
         target = await conn.fetchrow(
             """
             SELECT f.key_id,p.name AS project,f.file_path,s.body AS source,
@@ -116,8 +147,8 @@ async def run_labeler(
         """,
             run_id,
         )
-    if labeler is None or target is None:
-        raise HTTPException(404, "Run or agentic labeler not found")
+    if target is None:
+        raise HTTPException(404, "Run not found")
 
     settings = services.settings
     db = services.db
@@ -133,7 +164,14 @@ async def run_labeler(
             asyncio.timeout(180),
             httpx.AsyncClient(timeout=90, event_hooks={"request": [reserve]}) as http,
         ):
-            outcome = await run_agent(principal, services, target, labeler, http)
+            outcome = await run_agent(
+                principal,
+                services,
+                target,
+                labeler,
+                http,
+                exclude_test_context=exclude_test_context,
+            )
     except Exception as error:
         logger.warning(
             "Agentic labeling failed for run %s (%s)", run_id, type(error).__name__
@@ -150,46 +188,52 @@ async def run_labeler(
         "resolved_model": outcome.response.model_name,
         "harness_version": HARNESS_VERSION,
         "max_tool_calls": labeler["max_tool_calls"],
-        "labeler_id": labeler_id,
+        "labeler_id": labeler["id"],
         "instructions": labeler["instructions"],
         "configured_via": labeler["configured_via"],
         "invoked_via": principal.origin,
     }
-    async with db.tenant(principal.user_id) as conn:
-        row = await conn.fetchrow(
-            """
-            INSERT INTO agentic_labels(run_id,labeler_id,ranges,labeler_identity,updated_at)
-            VALUES ($1,$2,$3::jsonb,$4::jsonb,$5)
-            ON CONFLICT (run_id,labeler_id) DO UPDATE
-            SET ranges=EXCLUDED.ranges,labeler_identity=EXCLUDED.labeler_identity,
-                updated_at=EXCLUDED.updated_at
-            WHERE agentic_labels.updated_at <= EXCLUDED.updated_at
-            RETURNING ranges::text,labeler_identity::text
-        """,
-            run_id,
-            labeler_id,
-            json.dumps(ranges),
-            json.dumps(identity),
-            target["started_at"],
-        )
-        if row is None:
-            row = await conn.fetchrow(
-                """
-                SELECT ranges::text,labeler_identity::text FROM agentic_labels WHERE run_id=$1 AND labeler_id=$2
-            """,
-                run_id,
-                labeler_id,
-            )
-    ranges = json.loads(row["ranges"])
+    identity["confidence"] = outcome.output.confidence
     return {
-        "labeler_id": labeler_id,
+        "labeler_id": labeler["id"],
         "violates": bool(ranges),
         "ranges": ranges,
-        "labeler_identity": json.loads(row["labeler_identity"]),
-    }
+        "labeler_identity": identity,
+        **(
+            {
+                "feedback": {
+                    "rule": target["rule"][:4000],
+                    "source": target["source"][:6000],
+                }
+            }
+            if feedback
+            else {}
+        ),
+    }, target["started_at"]
 
 
-async def run_agent(principal, services, target, labeler, http):
+async def save_label(conn, run_id, result, started_at):
+    saved = await conn.execute(
+        """
+        INSERT INTO agentic_labels(run_id,labeler_id,ranges,labeler_identity,updated_at)
+        VALUES ($1,$2,$3::jsonb,$4::jsonb,$5)
+        ON CONFLICT (run_id,labeler_id) DO UPDATE
+        SET ranges=EXCLUDED.ranges,labeler_identity=EXCLUDED.labeler_identity,
+            updated_at=EXCLUDED.updated_at
+        WHERE agentic_labels.updated_at <= EXCLUDED.updated_at
+        """,
+        run_id,
+        result["labeler_id"],
+        json.dumps(result["ranges"]),
+        json.dumps(result["labeler_identity"]),
+        started_at,
+    )
+    return saved != "INSERT 0 0"
+
+
+async def run_agent(
+    principal, services, target, labeler, http, *, exclude_test_context=False
+):
     limit = labeler["max_tool_calls"]
     model = OpenRouterModel(
         labeler["model"],
@@ -236,9 +280,14 @@ async def run_agent(principal, services, target, labeler, http):
             )
             async with services.db.tenant(principal.user_id, readonly=True) as conn:
                 try:
-                    matches = (await search_rows(conn, query, pipeline_only=True))[
-                        : query.limit
-                    ]
+                    matches = (
+                        await search_rows(
+                            conn,
+                            query,
+                            pipeline_only=True,
+                            exclude_test=exclude_test_context,
+                        )
+                    )[: query.limit]
                 except HTTPException as error:
                     raise ModelRetry(str(error.detail)) from error
                 sources = await conn.fetch(

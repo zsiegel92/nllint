@@ -1,0 +1,256 @@
+"""Durable, tenant-scoped hosted agent requests shared by every review client."""
+
+import json
+import logging
+from typing import Annotated
+
+from fastapi import APIRouter, Depends, HTTPException, Request
+from pydantic import Field, model_validator
+
+from . import agentic
+from .auth import Principal, operator
+from .contracts import Strict
+from .db import notify_work
+from .trace_search import TraceSearch, search_rows
+
+router = APIRouter(prefix="/api", dependencies=[Depends(operator)])
+LOG = logging.getLogger(__name__)
+MAX_RUNS = 250
+
+
+class AgentRequest(Strict):
+    labeler_id: int = Field(ge=1)
+    run_ids: list[Annotated[int, Field(ge=1, le=2**63 - 1)]] = Field(
+        default_factory=list, max_length=MAX_RUNS
+    )
+    sample: TraceSearch | None = None
+    below_confidence: float = Field(default=0.65, ge=0, le=1)
+
+    @model_validator(mode="after")
+    def target(self):
+        if bool(self.run_ids) == (self.sample is not None):
+            raise ValueError("Supply run_ids or a sample query")
+        return self
+
+
+async def create_request(body, actor, services):
+    async with services.db.tenant(actor.user_id) as conn:
+        # Serialize sample selection for this labeler against other requests.
+        labeler = await get_labeler(conn, body.labeler_id)
+        if body.sample is not None:
+            rows = await search_rows(
+                conn,
+                body.sample,
+                sample_labeler=body.labeler_id,
+                below=body.below_confidence,
+            )
+            ids = [row["id"] for row in rows]
+        else:
+            ids = list(dict.fromkeys(body.run_ids))
+            found = await conn.fetchval(
+                "SELECT count(*) FROM runs WHERE id=ANY($1::bigint[])", ids
+            )
+            if found != len(ids):
+                raise HTTPException(404, "One or more runs were not found")
+        return await enqueue(conn, labeler, actor, ids)
+
+
+async def get_labeler(conn, labeler_id):
+    labeler = await conn.fetchrow(
+        """SELECT id,name,model,max_tool_calls,instructions,configured_via
+        FROM agentic_labelers WHERE id=$1 FOR UPDATE""",
+        labeler_id,
+    )
+    if labeler is None:
+        raise HTTPException(404, "Agent labeler not found")
+    return labeler
+
+
+async def enqueue(conn, labeler, actor, ids, *, optimization=None):
+    request_id = await conn.fetchval(
+        """
+        INSERT INTO agent_requests(labeler_id,labeler,origin,key_id,optimization)
+        VALUES ($1,$2::jsonb,$3,$4,$5::jsonb) RETURNING id
+        """,
+        labeler["id"],
+        json.dumps(dict(labeler)),
+        actor.origin,
+        actor.key_id,
+        json.dumps(optimization) if optimization is not None else None,
+    )
+    await conn.executemany(
+        "INSERT INTO agent_request_items(request_id,position,run_id) VALUES ($1,$2,$3)",
+        [(request_id, position, run_id) for position, run_id in enumerate(ids)],
+    )
+    if ids:
+        await notify_work(conn)
+    return {
+        "id": request_id,
+        "run_ids": [run_id for run_id in ids if run_id is not None],
+        "total": len(ids),
+    }
+
+
+async def get_request(
+    request_id, actor, services, *, disagreements_only=False, cancel=False
+):
+    async with services.db.tenant(actor.user_id, readonly=not cancel) as conn:
+        request = await conn.fetchrow(
+            "SELECT id,labeler_id,created_at,optimization IS NOT NULL AS optimization FROM agent_requests WHERE id=$1",
+            request_id,
+        )
+        if request is None:
+            raise HTTPException(404, "Agent request not found")
+        if cancel:
+            await conn.execute(
+                """
+                UPDATE agent_request_items SET status='cancelled'
+                WHERE request_id=$1 AND position IN (
+                    SELECT position FROM agent_request_items
+                    WHERE request_id=$1 AND status='pending' FOR UPDATE SKIP LOCKED
+                )
+                """,
+                request_id,
+            )
+        rows = await conn.fetch(
+            """SELECT run_id,status,result::text FROM agent_request_items
+            WHERE request_id=$1 ORDER BY position""",
+            request_id,
+        )
+    counts = dict.fromkeys(("pending", "completed", "failed", "cancelled"), 0)
+    items = []
+    for row in rows:
+        counts[row["status"]] += 1
+        result = json.loads(row["result"]) if row["result"] else None
+        if not disagreements_only or (result and result.get("pipeline_disagrees")):
+            items.append(
+                {"run_id": row["run_id"], "status": row["status"], "result": result}
+            )
+    return {
+        **dict(request),
+        "counts": counts,
+        "done": counts["pending"] == 0,
+        "items": items,
+    }
+
+
+@router.post("/agent-requests", status_code=202)
+async def submit(body: AgentRequest, request: Request):
+    return await create_request(
+        body, request.state.principal, request.app.state.review_services
+    )
+
+
+@router.get("/agent-requests/{request_id}")
+async def status(request_id: int, request: Request, disagreements_only: bool = False):
+    return await get_request(
+        request_id,
+        request.state.principal,
+        request.app.state.review_services,
+        disagreements_only=disagreements_only,
+    )
+
+
+@router.post("/agent-requests/{request_id}/cancel")
+async def cancel(request_id: int, request: Request):
+    return await get_request(
+        request_id,
+        request.state.principal,
+        request.app.state.review_services,
+        cancel=True,
+    )
+
+
+class AgentWorker:
+    def __init__(self, services):
+        self.services = services
+        self.offsets = {}
+
+    async def tick(self, slot):
+        users = await self.services.db.worker_users()
+        offset = self.offsets.get(slot, slot)
+        for index in range(len(users)):
+            position = (offset + index) % len(users)
+            if await self.process(users[position], slot):
+                self.offsets[slot] = position + 1
+                return True
+        return False
+
+    async def process(self, user_id, slot):
+        async with self.services.db.tenant(user_id) as conn:
+            if not await conn.fetchval(
+                "SELECT pg_try_advisory_xact_lock(160309, $1)", slot
+            ):
+                return False
+            job = await conn.fetchrow("""
+                SELECT i.request_id,i.position,i.run_id,j.origin,j.key_id,j.labeler::text,
+                       j.optimization::text
+                FROM agent_request_items i JOIN agent_requests j ON j.id=i.request_id
+                WHERE i.status='pending'
+                ORDER BY i.request_id,i.position LIMIT 1 FOR UPDATE OF i SKIP LOCKED
+            """)
+            if job is None:
+                return False
+            try:
+                async with conn.transaction():
+                    result = await self.perform(conn, job, user_id)
+                status = "completed"
+            except HTTPException as error:
+                status, result = "failed", {"error": error.detail}
+            except Exception as error:
+                LOG.warning(
+                    "Agent request %s failed (%s)",
+                    job["request_id"],
+                    type(error).__name__,
+                )
+                status, result = "failed", {"error": "Hosted agent job failed"}
+            await conn.execute(
+                """UPDATE agent_request_items SET status=$3,result=$4::jsonb
+                WHERE request_id=$1 AND position=$2""",
+                job["request_id"],
+                job["position"],
+                status,
+                json.dumps(result),
+            )
+            return True
+
+    async def perform(self, conn, job, user_id):
+        actor = Principal(user_id, job["origin"], job["key_id"])
+        labeler = json.loads(job["labeler"])
+        if job["optimization"] is not None:
+            from .optimization import optimize
+
+            return await optimize(
+                json.loads(job["optimization"]), labeler, actor, self.services
+            )
+        run_id = job["run_id"]
+        result, started = await agentic.evaluate_run(
+            run_id, labeler, actor, self.services
+        )
+        await agentic.save_label(conn, run_id, result, started)
+        pipeline = await conn.fetchrow(
+            """
+            SELECT r.stage,r.batch_id,p.name AS project,q.decision,ARRAY(
+                SELECT format('%s:%s', j.start_line,j.end_line) FROM questions j
+                WHERE j.run_id=r.id AND j.stage='adjudication' AND j.decision AND q.decision ORDER BY 1
+            ) AS ranges
+            FROM runs r JOIN file_rules f ON f.id=r.pair_id JOIN projects p ON p.id=f.project_id
+            LEFT JOIN questions q ON q.run_id=r.id AND q.stage='file'
+            WHERE r.id=$1
+            """,
+            run_id,
+        )
+        ranges = sorted(
+            f"{region['start']}:{region['end']}" for region in result["ranges"]
+        )
+        return {
+            **result,
+            "trace_id": pipeline["batch_id"],
+            "project": pipeline["project"],
+            "pipeline_disagrees": (
+                result["violates"] != pipeline["decision"]
+                or ranges != pipeline["ranges"]
+            )
+            if pipeline["stage"] == "ready"
+            else None,
+        }

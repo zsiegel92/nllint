@@ -34,6 +34,7 @@ class Settings(BaseSettings):
     nllint_allowed_provider_base_urls: str = ""
     nllint_cache_epoch: str = "1"
     nllint_worker_enabled: bool = True
+    nllint_agent_worker_slots: int = Field(1, ge=1, le=4)
     nllint_worker_slots: int = Field(4, ge=1, le=32)
     nllint_decision_requests_per_minute: int = Field(120, ge=1, le=6000)
     nllint_range_requests_per_minute: int = Field(60, ge=1, le=6000)

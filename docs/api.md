@@ -50,7 +50,9 @@ MCP writes have bot attribution. REST defaults to bot attribution for bearer-key
 ## Get a second opinion and compare rule revisions
 
 - Create or update a named OpenRouter labeler with `POST /v1/agentic-labelers` or `configure_labeler`. Use `GET /v1/agentic-labelers` or `list_labelers` to find its ID.
-- Run it with `POST /v1/runs/{run_id}/agentic-label`, `label_run`, or `label_runs`. Saved agent results are available for comparison, export, and evaluation. Use an explicit annotation to change diagnostics.
+- Queue it with `POST /v1/agent-requests` or the MCP tool `request_agent_annotations`. Pass `labeler_id` and either `run_ids` or a `sample` trace query. Sampling selects unique completed runs with file confidence strictly below `below_confidence`, in ascending confidence order. It skips runs with a result or pending request for the selected labeler configuration.
+- Poll `GET /v1/agent-requests/{id}` or `agent_annotation_request`. Set `disagreements_only=true` for completed items that disagree with the pipeline. Request counts still cover all items. Submit an explicit annotation to apply a correction to diagnostics.
+- Use `POST /v1/evals/alignment` or `annotation_alignment` to compare stored decisions with human labels. `POST /v1/agent-optimizations` and `optimize_agent_labeler` queue GEPA for the chosen labeler. Poll the same request endpoint for the candidate and held-out scores.
 - Save an evaluation set with `POST /v1/eval-sets` or `create_eval_set`. Choose runs from one rule revision. Each example copies an expected answer from a saved agent result, a file annotation, or an explicit verdict or range list. An explicit range list must be complete. Use `ranges: []` for a confirmed negative.
 - Run lint on the same source files with the revised rule. Score the stored results with `POST /v1/eval-sets/{set_id}/score` or `score_eval_set`, passing the revised `rule_version` and the range confidence `threshold`. Scores use raw pipeline output. Exact-range scores use examples with complete expected ranges. Check the missing, failed, and incomplete counts before comparing revisions.
 

@@ -1,10 +1,10 @@
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import * as vscode from "vscode";
-import { resolveAnnotationPair } from "./annotation-target.js";
+import { resolveAnnotationTarget } from "./annotation-target.js";
 import type { FileResult, LintDiagnostic, Snapshot } from "./protocol.js";
 
-const annotationPairs = new WeakMap<vscode.Diagnostic, number>();
+const annotationTargets = new WeakMap<vscode.Diagnostic, string>();
 
 type FileDiagnostics = {
 	uri: vscode.Uri;
@@ -16,15 +16,38 @@ export class DiagnosticStore implements vscode.Disposable {
 		vscode.languages.createDiagnosticCollection("nllint");
 	private readonly byWatcher = new Map<string, Map<string, FileDiagnostics>>();
 
-	annotationPair(
+	private readonly pending = new Map<string, Set<string>>();
+
+	suppress(uri: vscode.Uri, target: string): (() => void) | undefined {
+		const targets = this.pending.get(uri.fsPath) ?? new Set<string>();
+		if (targets.has(target)) return undefined;
+		targets.add(target);
+		this.pending.set(uri.fsPath, targets);
+		this.refresh(new Set([uri.fsPath]));
+		return () => {
+			targets.delete(target);
+			if (targets.size === 0 && this.pending.get(uri.fsPath) === targets) {
+				this.pending.delete(uri.fsPath);
+			}
+			this.refresh(new Set([uri.fsPath]));
+		};
+	}
+
+	watchersFor(uri: vscode.Uri): string[] {
+		return [...this.byWatcher]
+			.filter(([, files]) => files.has(uri.fsPath))
+			.map(([id]) => id);
+	}
+
+	annotationTarget(
 		uri: vscode.Uri,
 		diagnostic: vscode.Diagnostic,
-	): number | undefined {
+	): string | undefined {
 		const candidates = [...this.byWatcher.values()].flatMap(
 			(files) => files.get(uri.fsPath)?.diagnostics ?? [],
 		);
-		return resolveAnnotationPair(diagnostic, candidates, (candidate) =>
-			annotationPairs.get(candidate),
+		return resolveAnnotationTarget(diagnostic, candidates, (candidate) =>
+			annotationTargets.get(candidate),
 		);
 	}
 
@@ -72,19 +95,33 @@ export class DiagnosticStore implements vscode.Disposable {
 
 	dispose(): void {
 		this.byWatcher.clear();
+		this.pending.clear();
 		this.collection.dispose();
 	}
 
 	private refresh(paths: ReadonlySet<string>): void {
 		for (const filePath of paths) {
+			const pending = this.pending.get(filePath);
+			const stillPresent = new Set<string>();
 			let uri: vscode.Uri | undefined;
 			const diagnostics: vscode.Diagnostic[] = [];
 			for (const files of this.byWatcher.values()) {
 				const file = files.get(filePath);
 				if (file !== undefined) {
 					uri = file.uri;
-					diagnostics.push(...file.diagnostics);
+					diagnostics.push(
+						...file.diagnostics.filter((diagnostic) => {
+							const target = annotationTargets.get(diagnostic);
+							if (target !== undefined) stillPresent.add(target);
+							return target === undefined || !pending?.has(target);
+						}),
+					);
 				}
+			}
+			if (pending !== undefined) {
+				for (const target of pending)
+					if (!stillPresent.has(target)) pending.delete(target);
+				if (pending.size === 0) this.pending.delete(filePath);
 			}
 			if (uri === undefined || diagnostics.length === 0)
 				this.collection.delete(vscode.Uri.file(filePath));
@@ -141,7 +178,7 @@ function toDiagnostics(
 	lint: LintDiagnostic,
 	startColumn: (line: number) => number,
 ): vscode.Diagnostic[] {
-	const regions =
+	const regions: LintDiagnostic["regions"] =
 		lint.regions.length === 0 ? [{ startLine: 1, endLine: 1 }] : lint.regions;
 	return regions.map((region) => {
 		const range = new vscode.Range(
@@ -166,7 +203,14 @@ function toDiagnostics(
 			target: vscode.Uri.file(path.resolve(root, lint.rulePath)),
 		};
 		if (lint.pairId !== undefined && lint.regions.length)
-			annotationPairs.set(diagnostic, lint.pairId);
+			annotationTargets.set(
+				diagnostic,
+				[
+					lint.pairId,
+					region.annotationRange?.start ?? region.startLine,
+					region.annotationRange?.end ?? region.endLine,
+				].join(":"),
+			);
 		return diagnostic;
 	});
 }

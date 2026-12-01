@@ -1,9 +1,9 @@
-import {EvalSets, SelectionActions} from './evaluation';
+import {AlignmentPanel, EvalSets, SelectionActions} from './evaluation';
 import {TraceExport} from './trace-export';
-import {LabelerSettings} from './agentic';
+import {LabelerSettings, useAgentRequest} from './agentic';
 import {Keys, ModelSettings} from './settings';
-import {TraceFilters, traceSearchParams} from './trace-filters';
-import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
+import {sampleQuery, TraceFilters, traceSearchParams} from './trace-filters';
+import {useCallback, useEffect, useMemo, useState} from 'react';
 import type {FormEvent} from 'react';
 import {createRoot} from 'react-dom/client';
 import {useQueryStates} from 'nuqs';
@@ -211,13 +211,10 @@ function Workspace({api, logout, section, project, traceId, models}: {
   const selectedTrace = query.reviewTrace ?? (query.run ? traceId : undefined);
   const [selection, setSelection] = useState<TraceSelection[]>([]);
   const [labelers, setLabelers] = useState<Labeler[]>([]);
-  const agentBatch = useRef<{stop: boolean} | null>(null);
-  const [agentProgress, setAgentProgress] = useState<{done: number; total: number; stopping: boolean}>();
-  const [agentSummary, setAgentSummary] = useState('');
-  useEffect(() => () => {
-    if (agentBatch.current) agentBatch.current.stop = true;
-    agentBatch.current = null;
-  }, []);
+  const [submittingAgent, setSubmittingAgent] = useState(false);
+  const [stoppingAgent, setStoppingAgent] = useState(false);
+  const [sampleCount, setSampleCount] = useState(10);
+  const [sampleThreshold, setSampleThreshold] = useState(0.65);
   const [keys, setKeys] = useState<Key[]>([]);
   const [projects, setProjects] = useState<Project[]>([]);
   const [filteredProjects, setFilteredProjects] = useState<Project[]>([]);
@@ -321,10 +318,13 @@ function Workspace({api, logout, section, project, traceId, models}: {
     return () => {active = false;};
   }, [api, reload, rule, section, selectedTrace, visibleTrace]);
 
+  const agentStatus = useAgentRequest(api, section === 'traces' ? query.agentRequest : null, refresh, setError);
+  const agentBusy = submittingAgent || Boolean(query.agentRequest && !agentStatus?.done);
+  const agentDisagreements = agentStatus?.items.filter(item => item.result?.pipeline_disagrees) ?? [];
   const selectedLabeler = labelers.find(item => item.id === query.agent) ?? labelers[0];
   const pageSelection = traces.flatMap(trace => trace.matching_run_ids
     .filter(id => trace.cells.some(cell => cell.run_id === id)).map(run_id => ({trace_id: trace.id, run_id})));
-  const matchingRuns = [...new Set(pageSelection.map(item => item.run_id))];
+  const matchingRuns = [...new Set(pageSelection.map(item => item.run_id))].slice(0, 250);
   const selectionKey = (item: TraceSelection) => `${item.trace_id}:${item.run_id}`;
   const selected = new Set(selection.map(selectionKey));
   function selectItems(items: TraceSelection[]) {
@@ -335,37 +335,34 @@ function Workspace({api, logout, section, project, traceId, models}: {
       setSelection(current => current.filter(entry => selectionKey(entry) !== selectionKey(item)));
     } else selectItems([item]);
   }
-  async function runAgent(ids: number[]) {
-    if (!selectedLabeler || agentBatch.current || !ids.length) return;
-    const batch = {stop: false};
-    agentBatch.current = batch;
-    const failures: string[] = [];
+  async function runAgent(ids?: number[]) {
+    if (!selectedLabeler || submittingAgent) return;
+    setSubmittingAgent(true);
+    setStoppingAgent(false);
     setError('');
-    setAgentSummary('');
-    setAgentProgress({done: 0, total: ids.length, stopping: false});
-    let done = 0;
-    for (const id of ids) {
-      if (batch.stop) break;
-      try {
-        await api.json(`/runs/${id}/agentic-label`, 'POST', {labeler_id: selectedLabeler.id});
-        if (agentBatch.current === batch) refresh();
-      } catch (error) {
-        failures.push(`Run ${id} · ${(error as Error).message}`);
-      }
-      if (agentBatch.current !== batch) return;
-      done++;
-      setAgentProgress({done, total: ids.length, stopping: batch.stop});
+    const target = ids ? {run_ids: ids} : {
+      sample: sampleQuery(traceParams, sampleCount),
+      below_confidence: sampleThreshold,
+    };
+    try {
+      const next = await api.json<{id: number}>('/agent-requests', 'POST', {labeler_id: selectedLabeler.id, ...target});
+      void setQuery({agentRequest: next.id});
+    } catch (error) {
+      setError((error as Error).message);
+    } finally {
+      setSubmittingAgent(false);
     }
-    agentBatch.current = null;
-    setAgentProgress(undefined);
-    const remaining = ids.length - done;
-    setAgentSummary(`Labeled ${done - failures.length} of ${ids.length}${failures.length ? ` · ${failures.length} failed` : ''}${remaining ? ` · ${remaining} skipped` : ''}`);
-    if (failures.length) setError(failures.join(' | '));
   }
 
-  function stopAgentBatch() {
-    if (agentBatch.current) agentBatch.current.stop = true;
-    setAgentProgress(progress => progress && {...progress, stopping: true});
+  async function stopAgentBatch() {
+    if (!query.agentRequest) return;
+    setStoppingAgent(true);
+    try {
+      await api.json(`/agent-requests/${query.agentRequest}/cancel`, 'POST');
+    } catch (error) {
+      setError((error as Error).message);
+      setStoppingAgent(false);
+    }
   }
   const active = visibleTrace && !rule ? visibleTrace : fallbackTrace?.id === selectedTrace ? fallbackTrace : undefined;
   const current = active?.cells.find(cell => cell.run_id === query.run);
@@ -418,23 +415,40 @@ function Workspace({api, logout, section, project, traceId, models}: {
           </div>
           <div className="matrix-bar agent-controls">
             {selectedLabeler ? <>
-              <label>Labeler to run <select value={selectedLabeler.id} disabled={Boolean(agentProgress)}
+              <label>Labeler to run <select value={selectedLabeler.id} disabled={agentBusy}
                 onChange={event => void setQuery({agent: Number(event.target.value)})}>
                 {labelers.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
               </select></label>
-              <button type="button" disabled={Boolean(agentProgress) || !matchingRuns.length}
+              <button type="button" disabled={agentBusy || !matchingRuns.length}
                 onClick={() => void runAgent(matchingRuns)}>Run on page matches ({matchingRuns.length})</button>
-              {agentProgress && <>
-                <span role="status">{agentProgress.stopping ? 'Finishing current run' : 'Labeling'} · {agentProgress.done} of {agentProgress.total}</span>
-                {agentProgress.total - agentProgress.done > 1 && <button type="button" className="quiet"
-                  disabled={agentProgress.stopping} onClick={stopAgentBatch}>Stop after current run</button>}
-              </>}
-              {agentSummary && <span role="status">{agentSummary}</span>}
+              {selection.length > 0 && <button type="button" disabled={agentBusy}
+                onClick={() => void runAgent([...new Set(selection.map(item => item.run_id))])}>Run on selected</button>}
+              <form className="agent-sample" onSubmit={event => {event.preventDefault(); void runAgent();}}>
+                <label>Sample <input type="number" required min={1} max={100} value={sampleCount}
+                  onChange={event => setSampleCount(event.target.valueAsNumber || 0)}/></label>
+                <label>File confidence below <input type="number" required min={0} max={1} step="any" value={Number.isNaN(sampleThreshold) ? '' : sampleThreshold}
+                  onChange={event => setSampleThreshold(event.target.valueAsNumber)}/></label>
+                <button disabled={agentBusy} title="Queue the lowest-confidence unlabeled runs across all matches">Queue sample</button>
+              </form>
+              {query.agentRequest && <div className="agent-request-status">
+                <span role="status">{agentStatus ? `Request #${agentStatus.id} · ${agentStatus.counts.completed} completed · ${agentStatus.counts.pending} pending${agentStatus.counts.failed ? ` · ${agentStatus.counts.failed} failed` : ''}${agentStatus.counts.cancelled ? ` · ${agentStatus.counts.cancelled} cancelled` : ''}` : `Loading request #${query.agentRequest}…`}</span>
+                {agentStatus && !agentStatus.done && <button type="button" disabled={stoppingAgent}
+                  onClick={() => void stopAgentBatch()}>Cancel queued runs</button>}
+                <button type="button" className="quiet" onClick={() => void setQuery({agentRequest: null})}>Hide request</button>
+                {agentDisagreements.length > 0 && <details><summary>{agentDisagreements.length} pipeline disagreements</summary>
+                  <ul>{agentDisagreements.map(({run_id, result}) => <li key={run_id}>
+                    <Link to={gatewayQuery(tracePath(result?.project, result?.trace_id), {run: run_id, agentRequest: query.agentRequest})}>Review run {run_id}</Link>
+                  </li>)}</ul>
+                </details>}
+                {Boolean(agentStatus?.counts.failed) && <details><summary>Request errors</summary><ul>
+                  {agentStatus?.items.filter(item => item.status === 'failed').map(item => <li key={item.run_id}>Run {item.run_id} · {item.result?.error}</li>)}
+                </ul></details>}
+              </div>}
             </> : <Link to="/agentic-labelers">Set up an agent labeler</Link>}
           </div>
           {data ? <Matrix selected={selected} onSelect={toggleItem}
             compareLink={trace => gatewayQuery(tracePath(trace.project), {pathContains: trace.file_path, key: String(trace.key_id), sort: 'newest'})}
-            runAgent={selectedLabeler ? ids => void runAgent(ids) : undefined} agentBusy={Boolean(agentProgress)} traces={traces} stages={stages} open={open}
+            runAgent={selectedLabeler ? ids => void runAgent(ids) : undefined} agentBusy={agentBusy} traces={traces} stages={stages} open={open}
             languages={selectedTrace && language ? {[selectedTrace]: language} : {}}
             openFile={trace => open(trace, undefined, 'files')}
             traceLink={trace => gatewayQuery(tracePath(trace.project, trace.id), {...query, ...closedReview, page: null})}
@@ -443,7 +457,10 @@ function Workspace({api, logout, section, project, traceId, models}: {
             })}/>
             : <p role="status">Loading traces…</p>}
         </>}
-        {section === 'evals' && <EvalSets api={api} onError={setError}/>}
+        {section === 'evals' && <>
+          <AlignmentPanel api={api} projects={projects} labelers={labelers} onError={setError}/>
+          <EvalSets api={api} onError={setError}/>
+        </>}
         {section === 'labelers' && <LabelerSettings api={api} items={labelers} refresh={refresh} onError={setError}/>}
         {section === 'keys' && <Keys api={api} keys={keys} refresh={refresh} onError={setError}/>}
         {section === 'projects' && <>

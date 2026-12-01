@@ -7,6 +7,7 @@ dependencies = [
     "blake3>=1,<2",
     "cryptography>=45,<50",
     "fastapi>=0.115,<1",
+    "gepa>=0.1.4,<0.2",
     "httpx>=0.28,<1",
     "langfuse>=3,<4",
     "mcp>=1.30,<2",

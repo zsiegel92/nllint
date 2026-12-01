@@ -99,6 +99,7 @@ class HumanIdentity(Strict):
 
 
 class BotIdentity(Strict):
+    confidence: float | None = Field(default=None, ge=0, le=1)
     type: Literal["BOT"]
     model: str | None = Field(default=None, max_length=200)
     harness_version: str | None = Field(default=None, max_length=120)

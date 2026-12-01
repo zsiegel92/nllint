@@ -393,11 +393,12 @@ class Worker:
             )
         await advance(conn, row["id"], "adjudication" if len(ranges) > 40 else "ready")
 
-    async def run(self, slot: int):
+    async def run(self, slot: int, tick=None):
+        tick = tick or self.tick
         while True:
             wake = self.signal
             try:
-                if await self.tick(slot):
+                if await tick(slot):
                     continue
             except Exception:
                 LOG.exception("Queue worker failed")

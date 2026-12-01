@@ -13,6 +13,7 @@ export type RunStarted = {
 export type Region = {
 	startLine: number;
 	endLine: number;
+	annotationRange?: { start: number; end: number };
 };
 
 export type LintDiagnostic = {
@@ -52,6 +53,7 @@ export type PreconditionStatus = {
 export type Snapshot = {
 	schemaVersion: 1;
 	kind: "snapshot";
+	refreshId?: number;
 	sequence: number;
 	root: string;
 	lineBase: 1;
@@ -140,6 +142,9 @@ function parseSnapshot(record: Record<string, unknown>): Snapshot {
 	return {
 		schemaVersion: 1,
 		kind: "snapshot",
+		...(record.refresh_id === undefined
+			? {}
+			: { refreshId: nonnegativeInteger(record.refresh_id, "refresh_id") }),
 		sequence: nonnegativeInteger(record.sequence, "sequence"),
 		root: text(record.root, "root"),
 		lineBase: 1,
@@ -180,7 +185,16 @@ function parseRegion(value: unknown): Region {
 	const startLine = positiveInteger(record.start_line, "region.start_line");
 	const endLine = positiveInteger(record.end_line, "region.end_line");
 	if (endLine < startLine) throw new Error("region ends before it starts");
-	return { startLine, endLine };
+	if (record.annotation_range === undefined) return { startLine, endLine };
+	const original = asRecord(record.annotation_range, "annotation_range");
+	return {
+		startLine,
+		endLine,
+		annotationRange: {
+			start: positiveInteger(original.start, "annotation_range.start"),
+			end: positiveInteger(original.end, "annotation_range.end"),
+		},
+	};
 }
 
 function parseStats(value: unknown): SnapshotStats {

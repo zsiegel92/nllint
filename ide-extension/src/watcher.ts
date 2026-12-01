@@ -1,7 +1,7 @@
 import { spawn, type ChildProcessByStdio } from "node:child_process";
 import path from "node:path";
 import { createInterface, type Interface } from "node:readline";
-import type { Readable } from "node:stream";
+import type { Readable, Writable } from "node:stream";
 import type { Snapshot, WatchMessage } from "./protocol.js";
 import { parseWatchMessage } from "./protocol.js";
 
@@ -19,12 +19,42 @@ export class WatchSession {
 	readonly configPath: string;
 	private readonly executable: string;
 	private readonly callbacks: WatcherCallbacks;
-	private child: ChildProcessByStdio<null, Readable, Readable> | undefined;
+	private child: ChildProcessByStdio<Writable, Readable, Readable> | undefined;
 	private readers: Interface[] = [];
 	private restartTimer: NodeJS.Timeout | undefined;
 	private restartDelay = 1_000;
 	private generation = 0;
 	private disposed = false;
+	private refreshId = 0;
+	private readonly pending = new Map<number, (success: boolean) => void>();
+
+	refresh(filePath: string): Promise<void> {
+		const child = this.child;
+		if (!child?.stdin.writable) return Promise.resolve();
+		return new Promise((resolve, reject) => {
+			const id = ++this.refreshId;
+			const timeout = setTimeout(() => finish(false), 30_000);
+			const finish = (success: boolean) => {
+				clearTimeout(timeout);
+				this.pending.delete(id);
+				if (success) resolve();
+				else
+					reject(
+						new Error(
+							"Annotation saved. Diagnostics will refresh on the next gateway check.",
+						),
+					);
+			};
+			this.pending.set(id, finish);
+			child.stdin.write(
+				`refresh ${JSON.stringify({ id, path: filePath })}
+`,
+				(error) => {
+					if (error) finish(false);
+				},
+			);
+		});
+	}
 
 	constructor(
 		configPath: string,
@@ -43,6 +73,7 @@ export class WatchSession {
 
 	dispose(): void {
 		this.disposed = true;
+		for (const finish of this.pending.values()) finish(false);
 		this.generation += 1;
 		if (this.restartTimer !== undefined) clearTimeout(this.restartTimer);
 		this.restartTimer = undefined;
@@ -65,11 +96,14 @@ export class WatchSession {
 			{
 				cwd: path.dirname(this.configPath),
 				env: process.env,
-				stdio: ["ignore", "pipe", "pipe"],
+				stdio: ["pipe", "pipe", "pipe"],
 				windowsHide: true,
 			},
 		);
 		this.child = child;
+		child.stdin.on("error", (error) =>
+			this.callbacks.log(`[${this.configPath}] ${error.message}`),
+		);
 		const stdout = createInterface({ input: child.stdout });
 		const stderr = createInterface({ input: child.stderr });
 		this.readers = [stdout, stderr];
@@ -85,6 +119,7 @@ export class WatchSession {
 		child.on("close", (code, signal) => {
 			if (generation !== this.generation || this.disposed) return;
 			this.child = undefined;
+			for (const finish of this.pending.values()) finish(false);
 			stdout.close();
 			stderr.close();
 			const detail = `watch process exited (${signal ?? code ?? "unknown"})`;
@@ -102,6 +137,11 @@ export class WatchSession {
 			const message = parseWatchMessage(line);
 			if (message.kind === "snapshot") this.acceptSnapshot(message);
 			this.callbacks.onMessage(this.id, message);
+			if (message.kind === "snapshot" && message.refreshId !== undefined) {
+				this.pending.get(message.refreshId)?.(
+					message.status === "clean" || message.status === "violations",
+				);
+			}
 		} catch (error) {
 			const detail = error instanceof Error ? error.message : String(error);
 			this.callbacks.log(

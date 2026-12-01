@@ -32,7 +32,7 @@ pub struct Finding {
 
 type PairIdentity = [String; 5];
 
-#[derive(Clone, Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, PartialEq, Serialize)]
 pub struct SyncState {
     pub version: String,
     #[serde(default)]
@@ -44,7 +44,7 @@ pub struct SyncState {
     changes: Vec<Change>,
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
 struct Change {
     identity: PairIdentity,
     revision: i64,
@@ -150,53 +150,95 @@ impl Gateway {
             .context("invalid response from nllint gateway")
     }
 
-    pub async fn sync(&self, cache: &Cache, interval: u64) -> anyhow::Result<SyncState> {
-        let key = format!("sync:{}", self.namespace);
-        let mut state: SyncState = cache
-            .get_many(vec![key.clone()])
-            .await?
-            .pop()
-            .flatten()
-            .unwrap_or_default();
-        let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
-        if !state.version.is_empty()
-            && state.pair_ids.is_some()
-            && now.saturating_sub(state.fetched) < interval
-        {
-            return Ok(state);
+    pub async fn review(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<serde_json::Value>,
+    ) -> anyhow::Result<serde_json::Value> {
+        let mut request = self
+            .http
+            .request(method, format!("{}/v1/{path}", self.base_url))
+            .header("X-NLLint-Client", "cli");
+        if let Some(body) = body {
+            request = request.json(&body);
         }
-        let delta: SyncState = match self
-            .request(self.http.get(format!("{}/v1/sync", self.base_url)).query(&[
-                ("project", self.project.as_str()),
-                ("cursor", &state.cursor.to_string()),
-            ]))
-            .await
-        {
-            Ok(delta) => delta,
-            Err(error) if !state.version.is_empty() && is_transient(&error) => {
-                eprintln!("nllint: gateway sync unavailable; using previously cached metadata");
+        let _permit = request_limit::acquire().await?;
+        let response = request.bearer_auth(&self.api_key).send().await?;
+        let status = response.status();
+        if !status.is_success() {
+            let detail = response
+                .json::<serde_json::Value>()
+                .await
+                .ok()
+                .and_then(|value| value.get("detail").cloned())
+                .unwrap_or_default();
+            anyhow::bail!("gateway returned {status}: {detail}");
+        }
+        Ok(response.json().await?)
+    }
+
+    pub async fn sync(
+        &self,
+        cache: &Cache,
+        interval: u64,
+        require_sync: bool,
+    ) -> anyhow::Result<SyncState> {
+        let key = format!("sync:{}", self.namespace);
+        loop {
+            let mut state: SyncState = cache
+                .get_many(vec![key.clone()])
+                .await?
+                .pop()
+                .flatten()
+                .unwrap_or_default();
+            let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+            if !state.version.is_empty()
+                && state.pair_ids.is_some()
+                && now.saturating_sub(state.fetched) < interval
+            {
                 return Ok(state);
             }
-            Err(error) => return Err(error),
-        };
-        if delta.cursor < state.cursor {
-            state.changes.clear();
+            let previous = state.clone();
+            let delta: SyncState = match self
+                .request(self.http.get(format!("{}/v1/sync", self.base_url)).query(&[
+                    ("project", self.project.as_str()),
+                    ("cursor", &state.cursor.to_string()),
+                ]))
+                .await
+            {
+                Ok(delta) => delta,
+                Err(error)
+                    if !require_sync && !state.version.is_empty() && is_transient(&error) =>
+                {
+                    eprintln!("nllint: gateway sync unavailable; using previously cached metadata");
+                    return Ok(state);
+                }
+                Err(error) => return Err(error),
+            };
+            if delta.cursor < state.cursor {
+                state.changes.clear();
+            }
+            state.version = delta.version;
+            state.pair_ids = Some(delta.pair_ids.unwrap_or(false));
+            state.cursor = delta.cursor;
+            state.changes.extend(delta.changes);
+            state.changes.sort_by(|left, right| {
+                left.identity
+                    .cmp(&right.identity)
+                    .then(right.revision.cmp(&left.revision))
+            });
+            state
+                .changes
+                .dedup_by(|left, right| left.identity == right.identity);
+            state.fetched = now;
+            if cache
+                .replace_if_unchanged(&key, previous, state.clone())
+                .await?
+            {
+                return Ok(state);
+            }
         }
-        state.version = delta.version;
-        state.pair_ids = Some(delta.pair_ids.unwrap_or(false));
-        state.cursor = delta.cursor;
-        state.changes.extend(delta.changes);
-        state.changes.sort_by(|left, right| {
-            left.identity
-                .cmp(&right.identity)
-                .then(right.revision.cmp(&left.revision))
-        });
-        state
-            .changes
-            .dedup_by(|left, right| left.identity == right.identity);
-        state.fetched = now;
-        cache.put_many(vec![(key, state.clone())]).await?;
-        Ok(state)
     }
 
     pub async fn lint(

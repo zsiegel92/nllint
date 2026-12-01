@@ -25,4 +25,4 @@ For development, run `pnpm install --frozen-lockfile`, `pnpm check`, and `pnpm b
 
 ## Annotate a diagnostic
 
-On a saved file, open **Quick Fix** for an NLLint diagnostic and choose **NLLint: Confirm violation** or **NLLint: Mark as no violation**. The gateway verifies the file version and records the key owner as the human labeler with IDE attribution. The watcher picks up the annotation through normal gateway sync. This requires a CLI and gateway version that provide the diagnostic’s file–rule pair ID.
+On a saved file, open **Quick Fix** for an NLLint diagnostic and choose **NLLint: Confirm violation** or **NLLint: Mark as no violation**. The gateway verifies the file version and records the key owner as the human labeler with IDE attribution. The extension hides rejected ranges immediately and restores them if the write fails. After a successful write it asks the watcher to refresh the file. Annotations made in the browser or by remote clients arrive on the periodic gateway sync. Install the matching CLI and extension versions for immediate refresh.

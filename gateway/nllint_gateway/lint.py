@@ -171,7 +171,7 @@ async def result(trace_id: str, request: Request, key_id: int = Depends(client_k
 async def read_result(conn, trace_id, key_id):
     rows = await conn.fetch(
         """
-        SELECT tr.rule_id, r.id, r.stage, r.pair_id, t.version, f.file_label FROM traces t
+        SELECT tr.rule_id,r.id,r.stage,r.pair_id,t.version,f.file_label FROM traces t
         JOIN trace_runs tr ON tr.trace_id=t.id JOIN runs r ON r.id=tr.run_id
         JOIN file_rules f ON f.id=r.pair_id
         WHERE t.id=$1 AND t.key_id=$2 ORDER BY tr.rule_id
@@ -187,29 +187,7 @@ async def read_result(conn, trace_id, key_id):
         return {**identity, "status": "failed"}
     if any(row["stage"] != "ready" for row in unconfirmed):
         return {**identity, "status": "pending"}
-    ranges = await conn.fetch(
-        """
-        SELECT r.id AS run_id, labels.start, labels.end, labels.confidence
-        FROM runs r JOIN file_rules f ON f.id=r.pair_id
-        CROSS JOIN LATERAL (
-            SELECT coalesce(q.start_line,a.start_line) AS start,
-                   coalesce(q.end_line,a.end_line) AS end,
-                   CASE WHEN a.decision THEN 1.0 ELSE q.confidence END AS confidence
-            FROM (SELECT * FROM questions WHERE run_id=r.id AND stage='adjudication') q
-            FULL JOIN (SELECT * FROM range_annotations WHERE pair_id=r.pair_id) a
-            USING (start_line,end_line)
-            WHERE coalesce(a.decision,q.decision)
-        ) labels
-        WHERE r.id=ANY($1::bigint[]) AND f.file_label IS DISTINCT FROM false
-        ORDER BY labels.start, labels.end
-    """,
-        [row["id"] for row in rows],
-    )
-    by_run = {}
-    for row in ranges:
-        by_run.setdefault(row["run_id"], []).append(
-            {"start": row["start"], "end": row["end"], "confidence": row["confidence"]}
-        )
+    by_run = await result_ranges(conn, [row["id"] for row in rows])
     return {
         **identity,
         "status": "ready",
@@ -222,6 +200,37 @@ async def read_result(conn, trace_id, key_id):
             for row in rows
         ],
     }
+
+
+async def result_ranges(conn, run_ids):
+    ranges = await conn.fetch(
+        """
+        SELECT r.id AS run_id, labels.start, labels.end, labels.confidence
+        FROM runs r JOIN file_rules f ON f.id=r.pair_id
+        CROSS JOIN LATERAL (
+            SELECT coalesce(q.start_line,a.start_line) AS start,
+                   coalesce(q.end_line,a.end_line) AS end,
+                   CASE WHEN a.decision THEN 1.0 ELSE q.confidence END AS confidence
+            FROM (SELECT * FROM questions WHERE run_id=r.id AND stage='adjudication') q
+            FULL JOIN (SELECT * FROM range_annotations WHERE pair_id=r.pair_id) a
+            USING (start_line,end_line)
+            WHERE coalesce(a.decision,q.decision)
+            AND (f.file_label IS DISTINCT FROM false OR (
+                f.labeler_identity->>'type'='BOT' AND a.decision
+                AND a.labeler_identity->>'type' IS DISTINCT FROM 'BOT'
+            ))
+        ) labels
+        WHERE r.id=ANY($1::bigint[])
+        ORDER BY labels.start, labels.end
+    """,
+        run_ids,
+    )
+    by_run = {}
+    for row in ranges:
+        by_run.setdefault(row["run_id"], []).append(
+            {"start": row["start"], "end": row["end"], "confidence": row["confidence"]}
+        )
+    return by_run
 
 
 @router.get("/sync", summary="Check for pipeline and annotation changes")

@@ -1,8 +1,8 @@
-export type Identity = {type: 'HUMAN' | 'BOT'; origin: string; invoked_via?: string; configured_via?: string; harness_version?: string; name?: string; model?: string; user_id?: number};
+export type Identity = {type: 'HUMAN' | 'BOT'; origin: string; invoked_via?: string; configured_via?: string; harness_version?: string; name?: string; model?: string; user_id?: number; confidence?: number | null};
 export type Labeler = {id: number; name: string; model: string; max_tool_calls: number; instructions: string; configured_via: string | null};
 export type AgentLabel = {labeler_id: number; violates: boolean; labeler_identity: Identity; ranges: {start: number; end: number}[]};
 export const annotationSources = {
-  human: 'Any human', webapp: 'Browser', ide: 'IDE', mcp: 'MCP', api: 'REST API', legacy: 'Legacy',
+  human: 'Any human', webapp: 'Browser', ide: 'IDE', mcp: 'MCP', cli: 'CLI', api: 'REST API', legacy: 'Legacy',
 } as const;
 
 export function sourceName(origin: string | null) {
@@ -13,7 +13,7 @@ export function sourceName(origin: string | null) {
 export function attribution(identity: Identity | null, showChannel = false) {
   if (!identity) return 'Legacy annotation';
   if (identity.type === 'HUMAN') return showChannel ? `Human · ${sourceName(identity.origin)}` : 'Human';
-  const author = identity.origin === 'mcp' ? 'MCP bot' : identity.origin === 'api' ? 'API bot' : 'Bot';
+  const author = ['mcp', 'cli', 'api'].includes(identity.origin) ? `${sourceName(identity.origin)} bot` : 'Bot';
   const name = identity.name || identity.model;
   return name ? `${author} · ${name}` : author;
 }
@@ -32,9 +32,17 @@ export type Range = {
   candidate: boolean;
   preview?: string;
 };
+export type AgentRequest = {
+  id: number; done: boolean; counts: Record<'pending' | 'completed' | 'failed' | 'cancelled', number>;
+  items: {run_id: number | null; status: string; result: {error?: string; pipeline_disagrees?: boolean; trace_id?: string; project?: string;
+    instructions?: string; baseline_instructions?: string; test_baseline?: number; test_candidate?: number;
+    test_count?: number; model?: string; reflection_model?: string} | null}[];
+};
+
 export type Cell = {
   run_id: number;
   pair_id: number;
+  split: 'train' | 'validation' | 'test';
   batch_id: string;
   rule_id: string;
   rule_version: string;

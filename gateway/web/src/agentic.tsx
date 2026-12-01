@@ -1,7 +1,7 @@
-import {useState} from 'react';
+import {useEffect, useState} from 'react';
 import type {FormEvent} from 'react';
-import {label, rangeText, sourceName} from './api';
-import type {Api, Cell, Labeler, Range} from './api';
+import {label, probability, rangeText, sourceName} from './api';
+import type {AgentRequest, Api, Cell, Labeler, Range} from './api';
 
 export function LabelerSettings({api, items, refresh, onError}: {
   api: Api; items: Labeler[]; refresh: () => void; onError: (message: string) => void;
@@ -58,12 +58,35 @@ export function agentRanges(cell: Cell): Range[] {
 export function AgentResults({cell, open}: {cell: Cell; open?: (range: Range) => void}) {
   const ranges = agentRanges(cell);
   return cell.agentic_labels.map(agent => <section className="stage-card agent-result" key={agent.labeler_id}>
-    <strong>{agent.labeler_identity.name ?? 'Agent labeler'}</strong>
-    <small>{label(agent.violates)} · {agent.labeler_identity.model}</small>
+    <strong title="Hosted reviewer. Explicit annotations take precedence.">{agent.labeler_identity.name ?? 'Agent labeler'}</strong>
+    <small>{label(agent.violates)} · {agent.labeler_identity.model}{agent.labeler_identity.confidence != null && <span title="Agent-estimated confidence"> · {probability(agent.labeler_identity.confidence)}</span>}</small>
     {agent.labeler_identity.invoked_via && <small>Run via {sourceName(agent.labeler_identity.invoked_via)}</small>}
     <div>{ranges.filter(range => range.agent?.id === agent.labeler_id).map(range =>
       open ? <button key={`${range.start}-${range.end}`} className="range-link" type="button" onClick={() => open(range)}>{rangeText(range)}</button>
         : <small key={`${range.start}-${range.end}`}>{rangeText(range)}</small>
     )}</div>
   </section>);
+}
+
+export function useAgentRequest(api: Api, id: number | null, refresh: () => void, onError: (message: string) => void) {
+  const [status, setStatus] = useState<AgentRequest>();
+  useEffect(() => {
+    if (id === null) return;
+    let active = true;
+    let timer: number;
+    function poll() {
+      api.json<AgentRequest>(`/agent-requests/${id}`).then(next => {
+        if (!active) return;
+        setStatus(next);
+        if (next.done) refresh();
+        else timer = window.setTimeout(poll, 1800);
+      }).catch(error => {
+        if (!active) return;
+        onError(error.message);
+      });
+    }
+    poll();
+    return () => {active = false; window.clearTimeout(timer);};
+  }, [api, id, refresh, onError]);
+  return status?.id === id ? status : undefined;
 }

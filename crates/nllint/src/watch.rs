@@ -1,13 +1,13 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
-    io::{self, Write},
+    io::{self, BufRead, IsTerminal, Write},
     path::{Path, PathBuf},
     sync::Arc,
 };
 
 use anyhow::Context;
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
 use crate::{
@@ -25,6 +25,12 @@ pub struct WatchOptions {
     pub snapshot_file: Option<PathBuf>,
     pub stdout: bool,
     pub stream: bool,
+}
+
+#[derive(Deserialize)]
+struct Refresh {
+    id: u64,
+    path: PathBuf,
 }
 
 pub async fn run(
@@ -45,6 +51,20 @@ pub async fn run(
     if let Some(directory) = config_path.parent().filter(|p| !p.starts_with(&root)) {
         watcher.watch(directory, RecursiveMode::Recursive)?;
     }
+    let (refresh_tx, mut refresh_rx) = mpsc::channel(32);
+    if options.stream && !io::stdin().is_terminal() {
+        std::thread::spawn(move || {
+            for line in io::stdin().lock().lines().map_while(Result::ok) {
+                if let Some(refresh) = line
+                    .strip_prefix("refresh ")
+                    .and_then(|json| serde_json::from_str::<Refresh>(json).ok())
+                    && refresh_tx.blocking_send(refresh).is_err()
+                {
+                    break;
+                }
+            }
+        });
+    }
     let mut next_sync = tokio::time::Instant::now()
         + std::time::Duration::from_secs(config.annotation_poll_seconds.max(1));
 
@@ -53,27 +73,45 @@ pub async fn run(
     emit_started(sequence, "initial", &[], &options)?;
     let initial = RunSelection::full(&root, &config, &state)?;
     emit_snapshot(
-        run_once(&root, &config, sequence, initial, &mut state, &options).await,
+        run_once(
+            &root,
+            &config,
+            sequence,
+            initial,
+            &mut state,
+            &options,
+            SyncMode::Poll,
+        )
+        .await,
         &options,
     )
     .await?;
 
     loop {
+        let mut refresh = None;
         let first = tokio::select! {
             event = receiver.recv() => match event {
                 Some(event) => Some(event),
                 None => break,
             },
+            Some(request) = refresh_rx.recv() => {
+                refresh = Some(request);
+                None
+            }
             _ = tokio::time::sleep_until(next_sync) => None,
             signal = tokio::signal::ctrl_c() => {
                 signal?;
                 break;
             }
         };
-        let mut periodic = first.is_none();
+        let mut periodic = first.is_none() && refresh.is_none();
         let mut paths = first.map(event_paths).transpose()?.unwrap_or_default();
+        if let Some(request) = &refresh {
+            paths.push(request.path.clone());
+        }
+        let refresh = refresh.map(|request| request.id);
         let debounce = config.watch_debounce();
-        while !periodic {
+        while !periodic && refresh.is_none() {
             let until_sync = next_sync.saturating_duration_since(tokio::time::Instant::now());
             if until_sync.is_zero() {
                 periodic = true;
@@ -89,7 +127,10 @@ pub async fn run(
         }
         paths.sort();
         paths.dedup();
-        if !periodic && !is_relevant(&root, &config_path, &config, &options, &paths)? {
+        if !periodic
+            && refresh.is_none()
+            && !is_relevant(&root, &config_path, &config, &options, &paths)?
+        {
             continue;
         }
 
@@ -97,7 +138,11 @@ pub async fn run(
         let changed_paths = relative_paths(&root, &paths);
         emit_started(
             sequence,
-            if periodic { "gateway" } else { "filesystem" },
+            if periodic || refresh.is_some() {
+                "gateway"
+            } else {
+                "filesystem"
+            },
             &changed_paths,
             &options,
         )?;
@@ -122,7 +167,8 @@ pub async fn run(
                         sequence,
                         "Project root changed. Restart watch.".into(),
                         &state,
-                    ),
+                    )
+                    .with_refresh(refresh),
                     &options,
                 )
                 .await?;
@@ -130,7 +176,8 @@ pub async fn run(
             }
             Err(error) => {
                 emit_snapshot(
-                    Snapshot::error(&root, sequence, format!("{error:#}"), &state),
+                    Snapshot::error(&root, sequence, format!("{error:#}"), &state)
+                        .with_refresh(refresh),
                     &options,
                 )
                 .await?;
@@ -146,21 +193,39 @@ pub async fn run(
             Ok(selection) => selection,
             Err(error) => {
                 emit_snapshot(
-                    Snapshot::error(&root, sequence, format!("{error:#}"), &state),
+                    Snapshot::error(&root, sequence, format!("{error:#}"), &state)
+                        .with_refresh(refresh),
                     &options,
                 )
                 .await?;
                 continue;
             }
         };
+        let sync = if refresh.is_some() {
+            SyncMode::Required
+        } else if periodic {
+            SyncMode::Poll
+        } else {
+            SyncMode::Cached
+        };
         emit_snapshot(
-            run_once(&root, &config, sequence, selection, &mut state, &options).await,
+            run_once(
+                &root, &config, sequence, selection, &mut state, &options, sync,
+            )
+            .await
+            .with_refresh(refresh),
             &options,
         )
         .await?;
     }
     drop(watcher);
     Ok(())
+}
+
+enum SyncMode {
+    Cached,
+    Poll,
+    Required,
 }
 
 async fn run_once(
@@ -170,6 +235,7 @@ async fn run_once(
     selection: RunSelection,
     state: &mut WatchState,
     options: &WatchOptions,
+    sync: SyncMode,
 ) -> Snapshot {
     let RunSelection {
         lint_paths,
@@ -196,15 +262,23 @@ async fn run_once(
     let result = async {
         let provider = Arc::new(Gateway::from_config(config, root).await?);
         let engine = Engine::new(root.to_owned(), config.clone(), provider);
-        if options.stream && options.stdout {
-            engine
-                .run_files_with_progress(lint_paths, |file| {
-                    write_json_line(&FileResult::new(root, sequence, file))
-                })
-                .await
-        } else {
-            engine.run_files(lint_paths).await
-        }
+        let interval = match sync {
+            SyncMode::Cached => config.annotation_poll_seconds,
+            SyncMode::Poll | SyncMode::Required => 0,
+        };
+        engine
+            .run_files_with_sync(
+                lint_paths,
+                interval,
+                matches!(sync, SyncMode::Required),
+                |file| {
+                    if options.stream && options.stdout {
+                        write_json_line(&FileResult::new(root, sequence, file))?;
+                    }
+                    Ok(())
+                },
+            )
+            .await
     }
     .await;
     match result {
@@ -437,6 +511,8 @@ impl FileResult {
 
 #[derive(Serialize)]
 struct Snapshot {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    refresh_id: Option<u64>,
     schema_version: u8,
     kind: &'static str,
     sequence: u64,
@@ -475,6 +551,8 @@ struct Diagnostic {
 
 #[derive(Clone, Serialize)]
 struct Region {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    annotation_range: Option<crate::engine::LineRegion>,
     start_line: usize,
     end_line: usize,
 }
@@ -499,6 +577,11 @@ struct PreconditionStatus {
 }
 
 impl Snapshot {
+    fn with_refresh(mut self, refresh_id: Option<u64>) -> Self {
+        self.refresh_id = refresh_id;
+        self
+    }
+
     fn from_report(
         root: &Path,
         sequence: u64,
@@ -548,6 +631,7 @@ impl Snapshot {
         Self {
             schema_version: PROTOCOL_VERSION,
             kind: "snapshot",
+            refresh_id: None,
             sequence,
             root: root.to_owned(),
             line_base: 1,
@@ -565,6 +649,7 @@ impl Snapshot {
         Self {
             schema_version: PROTOCOL_VERSION,
             kind: "snapshot",
+            refresh_id: None,
             sequence,
             root: root.to_owned(),
             line_base: 1,
@@ -592,7 +677,13 @@ impl From<Violation> for Diagnostic {
             regions: value
                 .regions
                 .into_iter()
-                .map(|region| Region {
+                .enumerate()
+                .map(|(index, region)| Region {
+                    annotation_range: value
+                        .annotation_regions
+                        .get(index)
+                        .filter(|original| **original != region)
+                        .cloned(),
                     start_line: region.start,
                     end_line: region.end,
                 })
@@ -657,6 +748,7 @@ mod tests {
                 message: "Rule".into(),
                 confidence: 0.9,
                 severity: Severity::Error,
+                annotation_regions: Vec::new(),
                 regions: Vec::new(),
             }],
         };
@@ -729,6 +821,7 @@ mod tests {
             message: "Rule message".into(),
             confidence: 0.9,
             severity: Severity::Error,
+            annotation_regions: Vec::new(),
             regions: Vec::new(),
         };
         let report = |violations| RunReport {

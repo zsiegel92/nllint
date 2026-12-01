@@ -18,6 +18,12 @@ encode(sha256(convert_to(
     jsonb_build_array(f.project_id, tr.rule_id, f.rule_path, f.rule_hash)::text, 'UTF8'
 )), 'hex')
 """
+# Split on source content so copies, resubmissions and different rules on the
+# same source always land together. The first digest byte is uniform.
+SPLIT_SQL = """CASE
+    WHEN get_byte(decode(f.file_hash,'hex'),0) < 154 THEN 'train'
+    WHEN get_byte(decode(f.file_hash,'hex'),0) < 205 THEN 'validation'
+    ELSE 'test' END"""
 RANGE_COUNTS = """
 CROSS JOIN LATERAL (
     SELECT
@@ -27,6 +33,7 @@ CROSS JOIN LATERAL (
 ) counts
 """
 TRACE_SORTS = {
+    "active": "scored.review_priority DESC NULLS LAST, scored.confidence_min ASC NULLS LAST, t.created_at DESC, t.id",
     "relevance": "scored.score DESC, t.created_at DESC, t.id",
     "newest": "t.created_at DESC, t.id",
     "confidence-asc": "scored.confidence_min ASC NULLS LAST, t.created_at DESC, t.id",
@@ -41,6 +48,52 @@ def reviewer_matches(identity: str) -> str:
         (options.reviewer_origin='human' AND {identity}->>'type'='HUMAN') OR
         (options.reviewer_origin='legacy' AND {identity} IS NULL) OR
         {identity}->>'origin'=options.reviewer_origin)"""
+
+
+# Compare saved results with the labeler configuration that produced them.
+HOSTED_CONFIG_MATCH = """
+    a.labeler_identity->>'model'=l.model
+    AND coalesce(a.labeler_identity->>'instructions','')=l.instructions
+    AND (a.labeler_identity->>'max_tool_calls')::int=l.max_tool_calls
+"""
+
+
+AGENT_PIPELINE_DIFFERENCE = """
+    (options.agent_id IS NULL OR a.labeler_id=options.agent_id) AND (
+        (jsonb_array_length(a.ranges)>0) IS DISTINCT FROM q.decision
+        OR ARRAY(SELECT format('%s:%s', value->>'start',value->>'end')
+                 FROM jsonb_array_elements(a.ranges) ORDER BY 1) <>
+           ARRAY(SELECT format('%s:%s', j.start_line,j.end_line)
+                 FROM questions j WHERE j.run_id=r.id AND j.stage='adjudication' AND j.decision AND q.decision ORDER BY 1)
+    )
+"""
+
+
+def review_priority():
+    def has_conflict(reviewer):
+        return " OR ".join(
+            f"({FILTERS[issue].replace('options.reviewer_origin', reviewer)})"
+            for issue in ("disagreements", "agent-review-disagreements")
+        )
+
+    explicit_agent = " OR ".join(
+        has_conflict(f"'{origin}'") for origin in ("mcp", "cli", "api")
+    )
+    return f"""CASE
+        WHEN {has_conflict("'human'")} OR {has_conflict("'legacy'")} THEN 4
+        WHEN {explicit_agent} THEN 3 + 0.9 * greatest(
+            CASE WHEN f.labeler_identity->>'type'='BOT'
+                 THEN (f.labeler_identity->>'confidence')::double precision END,
+            (SELECT max((a.labeler_identity->>'confidence')::double precision)
+             FROM range_annotations a WHERE a.pair_id=f.id AND a.labeler_identity->>'type'='BOT'), 0
+        )
+        WHEN ({FILTERS["agent-disagreements"]}) THEN 2 + coalesce((
+            SELECT max((a.labeler_identity->>'confidence')::double precision) * 0.9
+            FROM agentic_labels a WHERE a.run_id=r.id AND ({AGENT_PIPELINE_DIFFERENCE})
+        ),0)
+        WHEN ({FILTERS["agent-agent-disagreements"]}) THEN 2
+        WHEN q.confidence IS NOT NULL THEN 1 - q.confidence
+        ELSE 0 END"""
 
 
 FILTERS = {
@@ -67,15 +120,9 @@ FILTERS = {
             AND (l.start_line,l.end_line)=(a.start_line,a.end_line)))""",
     "failed": "r.stage='failed'",
     "low-confidence": "q.confidence <= 0.65",
-    "agent-disagreements": """r.stage='ready' AND EXISTS (
-        SELECT 1 FROM agentic_labels a WHERE a.run_id=r.id
-        AND (options.agent_id IS NULL OR a.labeler_id=options.agent_id) AND (
-           (jsonb_array_length(a.ranges)>0) IS DISTINCT FROM q.decision
-           OR ARRAY(SELECT format('%s:%s', value->>'start', value->>'end')
-                    FROM jsonb_array_elements(a.ranges) ORDER BY 1) <>
-              ARRAY(SELECT format('%s:%s', j.start_line, j.end_line)
-                    FROM questions j WHERE j.run_id=r.id AND j.stage='adjudication' AND j.decision ORDER BY 1)
-        ))""",
+    "agent-disagreements": f"""r.stage='ready' AND EXISTS (
+        SELECT 1 FROM agentic_labels a WHERE a.run_id=r.id AND ({AGENT_PIPELINE_DIFFERENCE})
+    )""",
     "agent-review-disagreements": f"""EXISTS (
         SELECT 1 FROM agentic_labels a WHERE a.run_id=r.id
         AND (options.agent_id IS NULL OR a.labeler_id=options.agent_id) AND (
@@ -97,7 +144,13 @@ FILTERS = {
 
 
 TraceSort = Literal[
-    "relevance", "newest", "confidence-asc", "confidence-desc", "path", "disagreement"
+    "relevance",
+    "newest",
+    "confidence-asc",
+    "confidence-desc",
+    "path",
+    "disagreement",
+    "active",
 ]
 ANNOTATION_FILTERS = {
     "disagreements",
@@ -109,10 +162,14 @@ ANNOTATION_FILTERS = {
 }
 
 
-ReviewerOrigin = Literal["human", "webapp", "ide", "api", "mcp", "legacy"]
+EvalSplit = Literal["train", "validation", "test"]
+ReviewerOrigin = Literal["human", "webapp", "ide", "api", "mcp", "cli", "legacy"]
 
 
 class TraceSearch(Strict):
+    split: EvalSplit | None = Field(
+        default=None, description="Stable split assigned from source content."
+    )
     key_id: int | None = Field(
         default=None, description="API key ID that submitted the trace."
     )
@@ -176,7 +233,7 @@ class TraceSearch(Strict):
     )
     sort: TraceSort = Field(
         default="relevance",
-        description="Confidence sorts consider matching file checks. Disagreement sorts by the number of matching runs with a disagreement.",
+        description="Active ranks human, explicit agent, and hosted disagreements, then file uncertainty.",
     )
     limit: int = Field(
         default=20, ge=1, le=100, description="Maximum number of traces per page."
@@ -186,7 +243,15 @@ class TraceSearch(Strict):
     )
 
 
-async def search_rows(conn, search: TraceSearch, *, pipeline_only=False):
+async def search_rows(
+    conn,
+    search: TraceSearch,
+    *,
+    pipeline_only=False,
+    sample_labeler=None,
+    below=1.0,
+    exclude_test=False,
+):
     allowed = FILTERS.keys() - ANNOTATION_FILTERS if pipeline_only else FILTERS.keys()
     if any(issue not in allowed for issue in search.issues):
         raise HTTPException(400, "Unknown or unavailable issue filter")
@@ -209,20 +274,27 @@ async def search_rows(conn, search: TraceSearch, *, pipeline_only=False):
         )
     )
     eligible = f"""($4::text IS NULL OR f.rule_path=$4) AND ({predicate})
+        AND ($15::text IS NULL OR ({SPLIT_SQL})=$15)
         AND (cardinality($7::text[])=0 OR ({rule_match}))
         AND ($10::double precision IS NULL OR q.confidence >= $10)
         AND ($11::double precision IS NULL OR q.confidence <= $11)"""
-    return await conn.fetch(
-        f"""
+    if exclude_test:
+        eligible += f" AND ({SPLIT_SQL}) <> 'test'"
+    options = """
         WITH options AS (
             SELECT $12::bigint AS agent_id, $13::bigint AS peer_id, $14::text AS reviewer_origin
         )
+"""
+    sql = f"""
+        {options}
         SELECT t.id,t.file_path,t.created_at,t.key_id,k.name AS key_name,p.name AS project,p.id AS project_id,
-               scored.score,scored.confidence_min,scored.confidence_max,scored.matching_run_ids,scored.disagreements
+               scored.score,scored.confidence_min,scored.confidence_max,scored.matching_run_ids,scored.disagreements,scored.review_priority
         FROM traces t JOIN projects p ON p.id=t.project_id JOIN api_keys k ON k.id=t.key_id
         CROSS JOIN options
         CROSS JOIN LATERAL (
             SELECT
+                max({review_priority() if search.sort == "active" and not pipeline_only else "0"})
+                    FILTER (WHERE match.eligible) AS review_priority,
                 sum(CASE WHEN q.decision THEN {FILE_POSITIVE_POINTS} ELSE 0 END
                     + {RANGE_POSITIVE_POINTS} * counts.range_positives
                     + {ADJUDICATED_POSITIVE_POINTS} * counts.adjudicated_positives)::bigint AS score,
@@ -245,7 +317,8 @@ async def search_rows(conn, search: TraceSearch, *, pipeline_only=False):
         AND ($3::text IS NULL OR t.id=$3) AND scored.matching_run_ids IS NOT NULL
         AND ($8::text IS NULL OR strpos(lower(t.file_path),lower($8))>0)
         ORDER BY {TRACE_SORTS[search.sort]} LIMIT $5 OFFSET $6
-        """,
+        """
+    args = (
         search.key_id,
         search.project,
         search.trace_id,
@@ -260,4 +333,45 @@ async def search_rows(conn, search: TraceSearch, *, pipeline_only=False):
         search.agent_labeler_id,
         search.peer_labeler_id,
         search.reviewer_origin,
+        search.split,
     )
+
+    if sample_labeler is not None:
+        return await conn.fetch(
+            f"""
+            {options}
+            SELECT r.id, q.confidence
+            FROM traces t JOIN projects p ON p.id=t.project_id
+            JOIN trace_runs tr ON tr.trace_id=t.id JOIN runs r ON r.id=tr.run_id
+            JOIN file_rules f ON f.id=r.pair_id
+            JOIN questions q ON q.run_id=r.id AND q.stage='file'
+            CROSS JOIN options
+            WHERE ($1::bigint IS NULL OR t.key_id=$1) AND ($2::text IS NULL OR p.name=$2)
+            AND ($3::text IS NULL OR t.id=$3)
+            AND ($8::text IS NULL OR strpos(lower(t.file_path),lower($8))>0)
+            AND ($9::text IS NULL OR EXISTS (
+                SELECT 1 FROM texts body WHERE (body.key_id,body.hash)=(f.key_id,f.file_hash)
+                AND strpos(lower(body.body),lower($9))>0
+            ))
+            AND ({eligible}) AND r.stage='ready' AND q.confidence < $17
+            AND NOT EXISTS (
+                SELECT 1 FROM agentic_labels a JOIN agentic_labelers l ON l.id=a.labeler_id
+                WHERE a.run_id=r.id AND a.labeler_id=$16 AND ({HOSTED_CONFIG_MATCH})
+            )
+            AND NOT EXISTS (
+                SELECT 1 FROM agent_request_items i JOIN agent_requests j ON j.id=i.request_id
+                JOIN agentic_labelers l ON l.id=j.labeler_id
+                WHERE i.run_id=r.id AND i.status='pending' AND j.labeler_id=$16
+                AND j.labeler->>'model'=l.model AND j.labeler->>'instructions'=l.instructions
+                AND (j.labeler->>'max_tool_calls')::int=l.max_tool_calls
+            )
+            GROUP BY r.id,q.confidence
+            ORDER BY q.confidence ASC,r.id LIMIT $5 OFFSET $6
+            """,
+            *args[:4],
+            search.limit,
+            *args[5:],
+            sample_labeler,
+            below,
+        )
+    return await conn.fetch(sql, *args)

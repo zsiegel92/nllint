@@ -1,6 +1,9 @@
 import {useEffect, useState} from 'react';
 import type {FormEvent} from 'react';
-import type {Api, Labeler, TraceSelection} from './api';
+import {probability} from './api';
+import {parseAsInteger, useQueryStates} from 'nuqs';
+import {useAgentRequest} from './agentic';
+import type {Api, Labeler, Project, TraceSelection} from './api';
 import {Disclosure} from './disclosure';
 import {Link} from 'react-router';
 import {gatewayQuery, tracePath} from './navigation';
@@ -167,4 +170,103 @@ export function EvalSets({api, onError}: {api: Api; onError: (message: string) =
       {score.more && <p>Showing the first {score.examples.length} mismatches.</p>}
     </section>}
   </>;
+}
+
+const splits = ['train', 'validation', 'test'] as const;
+type Split = typeof splits[number];
+type Alignment = {
+  ready: boolean; minimum: number; counts: Record<Split, number>;
+  scores?: Record<string, {accuracy: number | null; compared: number; total: number; false_positives: number; false_negatives: number}>;
+  hosted_vs_agent_review?: {accuracy: number | null; compared: number} | null;
+};
+const systems: Record<string, string> = {
+  pipeline_file: 'Pipeline file check', pipeline_ranges: 'Pipeline findings',
+  agent_review: 'MCP / CLI review', hosted: 'Hosted agent',
+};
+const noRefresh = () => {};
+
+export function AlignmentPanel({api, projects, labelers, onError}: {
+  api: Api; projects: Project[]; labelers: Labeler[]; onError: (message: string) => void;
+}) {
+  const [query, setQuery] = useQueryStates({optimization: parseAsInteger});
+  const [project, setProject] = useState('');
+  const [split, setSplit] = useState<Split>('test');
+  const [labeler, setLabeler] = useState<number>();
+  const [threshold, setThreshold] = useState(0.8);
+  const [state, setState] = useState<Alignment>();
+  const [measured, setMeasured] = useState<Alignment>();
+  const [busy, setBusy] = useState(false);
+  const labelerId = labeler ?? labelers[0]?.id;
+  const request = useAgentRequest(api, query.optimization, noRefresh, onError);
+  const result = request?.items[0]?.result;
+  const ready = state?.ready === true;
+
+  useEffect(() => {
+    let active = true;
+    setState(undefined);
+    setMeasured(undefined);
+    api.json<Alignment>('/evals/alignment?measure=false', 'POST', {project: project || null})
+      .then(next => {if (active) setState(next);})
+      .catch(error => {if (active) onError(error.message);});
+    return () => {active = false;};
+  }, [api, project, onError]);
+
+  async function run(optimize: boolean) {
+    setBusy(true);
+    try {
+      const scope = {project: project || null, labeler_id: labelerId};
+      if (optimize) {
+        const created = await api.json<{id: number}>('/agent-optimizations', 'POST', scope);
+        void setQuery({optimization: created.id});
+      } else {
+        setMeasured(await api.json<Alignment>('/evals/alignment', 'POST', {...scope, split, threshold}));
+      }
+    } catch (error) {
+      onError((error as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+  const requirement = `Requires ${state?.minimum ?? 10} distinct files with human file decisions per split.`;
+  return <section className="human-alignment">
+    <h2>Human alignment</h2>
+    <div className="filters">
+      <label>Project<select disabled={busy} value={project} onChange={event => setProject(event.target.value)}>
+        <option value="">All projects</option>
+        {projects.map(item => <option key={item.id} value={item.name}>{item.name}</option>)}
+      </select></label>
+      <label>Split<select disabled={busy} value={split} onChange={event => {setSplit(event.target.value as Split); setMeasured(undefined);}}>
+        {splits.map(item => <option key={item}>{item}</option>)}
+      </select></label>
+      <label>Hosted labeler<select disabled={busy || !labelers.length} value={labelerId ?? ''} onChange={event => {setLabeler(Number(event.target.value)); setMeasured(undefined);}}>
+        {!labelers.length && <option value="">No labelers</option>}
+        {labelers.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
+      </select></label>
+      <label title="Minimum pipeline range confidence">Finding threshold<input type="number" min={0} max={1} step="any" disabled={busy}
+        value={Number.isNaN(threshold) ? '' : threshold} onChange={event => {setThreshold(event.target.valueAsNumber); setMeasured(undefined);}}/></label>
+    </div>
+    <p className="alignment-counts" title={requirement}>{splits.map(item => <span key={item}>{item} {state?.counts[item] ?? '—'}/{state?.minimum ?? 10}</span>)}</p>
+    <div className="matrix-bar">
+      <span title={!ready ? requirement : undefined}><button disabled={busy || !ready || !(threshold >= 0 && threshold <= 1)} onClick={() => void run(false)}>Compare with human labels</button></span>
+      <span title={!ready ? requirement : !labelerId ? 'Set up a hosted labeler' : 'Optimize reviewer guidance with GEPA and score on the test split'}>
+        <button disabled={busy || !ready || !labelerId || Boolean(query.optimization && !request?.done)} onClick={() => void run(true)}>Optimize hosted guidance</button>
+      </span>
+    </div>
+    <table><thead><tr><th>System</th><th>Agreement</th><th>Coverage</th><th>False positives</th><th>False negatives</th></tr></thead>
+      <tbody>{Object.entries(systems).map(([key, name]) => {
+        const score = measured?.scores?.[key];
+        return <tr key={key}><td>{name}</td><td>{score?.accuracy == null ? '—' : probability(score.accuracy)}</td>
+          <td>{score ? `${score.compared} / ${score.total}` : '—'}</td>
+          <td>{score?.false_positives ?? '—'}</td><td>{score?.false_negatives ?? '—'}</td></tr>;
+      })}</tbody>
+    </table>
+    {measured?.hosted_vs_agent_review?.accuracy != null &&
+      <p>Hosted and MCP / CLI agreement · {probability(measured.hosted_vs_agent_review.accuracy)} · {measured.hosted_vs_agent_review.compared} compared</p>}
+    {query.optimization && <p role="status">Optimization #{query.optimization} · {request?.done ? (result?.error ?? 'Complete') : 'Queued or running'}
+      {' '}<button type="button" className="quiet" onClick={() => void setQuery({optimization: null})}>Hide request</button></p>}
+    {result?.test_candidate !== undefined && <details open>
+      <summary>Held-out score · {probability(result.test_baseline ?? null)} → {probability(result.test_candidate)} · {result.test_count} files</summary>
+      <label>Candidate guidance<textarea readOnly value={result.instructions ?? ''} rows={5}/></label>
+    </details>}
+  </section>;
 }

@@ -64,9 +64,20 @@ Build and install the [VS Code extension](ide-extension/README.md) with `make id
 Open **Traces** to review recorded lint requests. Each row is a file snapshot, and each rule cell is a run. The pipeline first checks the file, then suggests candidate ranges and checks each candidate. Use **Find** to look for missed ranges, rejected candidates, or disagreements.
 
 - Open **File decisions** to mark whether the file violates the rule. If the pipeline missed a violation, **Find and annotate ranges** starts range processing immediately. Otherwise it starts after the configured delay.
-- Open **Ranges** to review a span in the file. Use **Add range** and drag in the gutter to annotate lines the pipeline missed. The CLI and VS Code pick up annotations on their next sync.
-- Run an **Agent labeler** for a second opinion. Compare its saved result with the pipeline or an annotation. Save a file or range annotation to apply a correction to diagnostics.
+- Open **Ranges** to review a span in the file. Use **Add range** and drag in the gutter to annotate lines the pipeline missed. VS Code hides a rejected finding while it saves the annotation and refreshes the file. Browser and remote agent changes reach VS Code on its next gateway sync and the CLI on its next check.
+- Queue an **Agent labeler** for a run, the page matches, or an account-wide sample within the current filters. Each request has an ID and links to its pipeline disagreements. **Review priority** puts human disagreements first, followed by explicit bot disagreements, hosted agent disagreements, and uncertain pipeline checks.
 - Use **Export JSONL** to download records for the current project, API key, rule, or trace, or for the runs you selected. Open **Build eval set** to add page matches and save an evaluation set with fixed expected answers. To compare rule revisions, rerun lint on the same files and open **Evaluation sets**.
+
+Open **Evaluation sets → Human alignment** to compare stored verdicts. Source content assigns each file to train, validation, or test (60%, 20%, 20%). The comparison and GEPA controls unlock at ten distinct files with human file decisions in each split. GEPA returns the proposed hosted reviewer guidance and both test scores for review.
+
+Run `nllint review --help` for the CLI equivalents. JSON inputs follow the same contracts as REST and MCP.
+
+```sh
+nllint review search --query '{"project":"demo","sort":"active","limit":10,"summary_only":true}'
+nllint review annotate-range 42 --body '{"start":8,"end":10,"decision":false}'
+nllint review request-agent --body '{"labeler_id":1,"sample":{"project":"demo","limit":10},"below_confidence":0.65}'
+nllint review agent-request 123 --disagreements-only
+```
 
 Use **Projects** to configure the models that process future lint requests or to include rule history from another project. See the [REST and MCP guide](docs/api.md) for integrations and the [gateway design](docs/gateway.md) for pipeline and cache behavior.
 
@@ -87,6 +98,7 @@ Run `make help` for the complete command list. The most common configurations ar
 
 Vite defaults to [localhost:5175](http://localhost:5175) and FastAPI defaults to port 8080. Use `ENV_FILE`, `API_PORT`, and `WEB_PORT` to override those settings. If you change the local backend port, update `NLLINT_APP_URL` and the GitHub callback to match. For Vite against a hosted gateway, set `NLLINT_REMOTE_DEV_ORIGIN=http://localhost:5175` on the gateway to enable sign-in from that origin. Keep the GitHub callback registered at the gateway's HTTPS URL.
 
+- Local and Modal gateways use the Postgres queue for hosted requests. Set `NLLINT_AGENT_WORKER_SLOTS` for shared concurrency across instances. An API-only process with `NLLINT_WORKER_ENABLED=false` needs a separate worker.
 - `make db-migrate` applies the schema using `DATABASE_MIGRATION_URL`. `make db-check` verifies the runtime connection from `DATABASE_URL`.
 - `make cli-build` and `make cli-release` compile the Rust CLI. `make cli-install` installs it. Use `make cli-run ARGS="--dry-run"` or `make cli-watch ARGS="--stream"` to pass flags through.
 - `make test` runs Rust, gateway, and extension tests. Set `NLLINT_TEST_DATABASE_URL` in your shell to include Postgres integration tests against a disposable database with the gateway schema. Use `make check` for Rust and Python static checks.

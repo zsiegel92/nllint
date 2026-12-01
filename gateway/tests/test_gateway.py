@@ -11,6 +11,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import asyncpg
 import httpx
+from blake3 import blake3
 from cryptography.fernet import Fernet
 from fastapi.testclient import TestClient
 from nllint_gateway.contracts import LineRange
@@ -774,6 +775,76 @@ class GatewayTest(unittest.TestCase):
                 )
             )
 
+            with patch(
+                "nllint_gateway.agentic.OpenRouterModel",
+                return_value=FunctionModel(mock_agent),
+            ):
+                request = mcp_tool(
+                    "request_agent_annotations",
+                    {
+                        "request": {
+                            "labeler_id": labeler["id"],
+                            "sample": {
+                                "trace_id": trace_id,
+                                "limit": 1,
+                            },
+                            "below_confidence": 0.96,
+                        }
+                    },
+                )
+                self.assertEqual(request["run_ids"], [second["run_id"]])
+                deadline = monotonic() + 5
+                while True:
+                    status = self.json(
+                        client.get(
+                            f"/v1/agent-requests/{request['id']}?disagreements_only=true",
+                            headers=key,
+                        )
+                    )
+                    if status["done"]:
+                        break
+                    self.assertLess(monotonic(), deadline)
+                    sleep(0.05)
+                self.assertEqual(status["counts"]["completed"], 1, status)
+                self.assertEqual(status["items"][0]["run_id"], second["run_id"])
+                self.assertTrue(status["items"][0]["result"]["pipeline_disagrees"])
+                self.assertEqual(
+                    status["items"][0]["result"]["labeler_identity"]["invoked_via"],
+                    "mcp",
+                )
+            already_labeled = mcp_tool(
+                "request_agent_annotations",
+                {
+                    "request": {
+                        "labeler_id": labeler["id"],
+                        "sample": {"trace_id": trace_id},
+                        "below_confidence": 0.96,
+                    }
+                },
+            )
+            self.assertEqual(already_labeled["run_ids"], [])
+            priority = mcp_tool(
+                "search_traces", {"query": {"trace_id": trace_id, "sort": "active"}}
+            )
+            self.assertGreaterEqual(priority["traces"][0]["review_priority"], 2)
+            self.assertIn(
+                priority["traces"][0]["cells"][0]["split"],
+                {"train", "validation", "test"},
+            )
+            availability = mcp_tool("annotation_alignment", {"query": {}})
+            self.assertFalse(availability["ready"])
+            self.assertEqual(availability["minimum"], 10)
+            self.assertEqual(
+                client.post(
+                    "/v1/agent-optimizations",
+                    headers=key,
+                    json={
+                        "labeler_id": labeler["id"],
+                    },
+                ).status_code,
+                409,
+            )
+
             project_id = trace["project_id"]
             self.assertEqual(registered["id"], project_id)
             path = f"/api/projects/{project_id}/routing"
@@ -818,6 +889,8 @@ class GatewayTest(unittest.TestCase):
                 )
             )
 
+            self.check_human_alignment(client, key, labeler["id"], data["rules"][1])
+
             self.login(client, other)
             other_key = self.key(client)
             self.assertEqual(self.json(client.get("/api/traces"))["traces"], [])
@@ -825,6 +898,12 @@ class GatewayTest(unittest.TestCase):
                 client.get(f"/api/runs/{first['run_id']}").status_code, 404
             )
             self.assertEqual(client.get(history_path).status_code, 404)
+            self.assertEqual(
+                client.get(
+                    f"/v1/agent-requests/{request['id']}", headers=other_key
+                ).status_code,
+                404,
+            )
             self.assertEqual(
                 client.get(f"/api/traces/{trace_id}/source").status_code, 404
             )
@@ -880,6 +959,89 @@ class GatewayTest(unittest.TestCase):
                 project_id,
             )
             asyncio.run(self.assert_rls(user, other, project_id))
+
+    def check_human_alignment(self, client, key, labeler_id, rule):
+        project = "alignment-fixture"
+        counts = dict.fromkeys(("train", "validation", "test"), 0)
+        traces = []
+        for number in range(200):
+            source = f"example = {number}\n"
+            first_byte = blake3(source.encode()).digest()[0]
+            split = (
+                "train"
+                if first_byte < 154
+                else "validation"
+                if first_byte < 205
+                else "test"
+            )
+            if counts[split] == 10:
+                continue
+            counts[split] += 1
+            traces.append(
+                self.submit(
+                    client,
+                    key,
+                    {
+                        "project": project,
+                        "path": f"{number}.py",
+                        "source": source,
+                        "rules": [rule],
+                    },
+                )
+            )
+            if len(traces) == 30:
+                break
+        self.assertEqual(len(traces), 30)
+        for trace in traces:
+            lint = self.wait(client, key, trace)[0]
+            self.json(
+                client.put(
+                    f"/api/pairs/{lint['pair_id']}/file",
+                    headers=UI,
+                    json={"decision": False},
+                )
+            )
+        test_traces = self.json(
+            client.get("/api/traces", params={"project": project, "split": "test"})
+        )
+        self.assertEqual(len(test_traces["traces"]), 10)
+        self.assertTrue(
+            all(trace["cells"][0]["split"] == "test" for trace in test_traces["traces"])
+        )
+        body = {"project": project, "labeler_id": labeler_id}
+        alignment = self.json(
+            client.post("/v1/evals/alignment", headers=key, json=body)
+        )
+        self.assertTrue(alignment["ready"])
+        self.assertEqual(alignment["counts"], counts)
+        self.assertEqual(alignment["scores"]["pipeline_file"]["accuracy"], 1)
+        self.assertEqual(alignment["scores"]["pipeline_file"]["compared"], 10)
+        self.assertEqual(alignment["scores"]["hosted"]["compared"], 0)
+        with patch(
+            "nllint_gateway.optimization.optimize", new_callable=AsyncMock
+        ) as optimize:
+            optimize.return_value = {
+                "instructions": "candidate",
+                "test_baseline": 0,
+                "test_candidate": 1,
+            }
+            request = self.json(
+                client.post("/v1/agent-optimizations", headers=key, json=body), 202
+            )
+            deadline = monotonic() + 5
+            while True:
+                status = self.json(
+                    client.get(f"/v1/agent-requests/{request['id']}", headers=key)
+                )
+                if status["done"]:
+                    break
+                self.assertLess(monotonic(), deadline)
+                sleep(0.05)
+            self.assertEqual(status["items"][0]["result"]["instructions"], "candidate")
+            examples = optimize.await_args.args[0]["examples"]
+            self.assertEqual(
+                {split: len(items) for split, items in examples.items()}, counts
+            )
 
     def login(self, client, user):
         client.cookies.clear()

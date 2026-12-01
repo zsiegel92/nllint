@@ -28,8 +28,19 @@ export class NLLintManager implements vscode.Disposable {
 	private disposed = false;
 
 	constructor(context: vscode.ExtensionContext) {
-		registerAnnotations(context, (uri, diagnostic) =>
-			this.diagnostics.annotationPair(uri, diagnostic),
+		registerAnnotations(
+			context,
+			(uri, diagnostic) => this.diagnostics.annotationTarget(uri, diagnostic),
+			(uri, target) => this.diagnostics.suppress(uri, target),
+			async (uri) => {
+				const results = await Promise.allSettled(
+					this.diagnostics
+						.watchersFor(uri)
+						.map((id) => this.sessions.get(id)?.refresh(uri.fsPath)),
+				);
+				const failure = results.find((result) => result.status === "rejected");
+				if (failure) throw failure.reason;
+			},
 		);
 		this.status.command = "nllint.showOutput";
 		this.status.name = "NLLint";

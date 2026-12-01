@@ -4,17 +4,17 @@ type DiagnosticLocation = Pick<Diagnostic, "source" | "code" | "message"> & {
 	range: { start: { line: number }; end: { line: number } };
 };
 
-export function resolveAnnotationPair<T extends DiagnosticLocation>(
+export function resolveAnnotationTarget<T extends DiagnosticLocation, V>(
 	diagnostic: DiagnosticLocation,
 	candidates: readonly T[],
-	pairFor: (candidate: T) => number | undefined,
-): number | undefined {
+	pairFor: (candidate: T) => V | undefined,
+): V | undefined {
 	if (diagnostic.source !== "nllint") return undefined;
 	const rule =
 		typeof diagnostic.code === "object"
 			? diagnostic.code.value
 			: diagnostic.code;
-	const pairs = new Set<number | undefined>();
+	const pairs = new Set<V | undefined>();
 	for (const candidate of candidates) {
 		const candidateRule =
 			typeof candidate.code === "object"

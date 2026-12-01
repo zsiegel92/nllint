@@ -18,6 +18,7 @@ from .contracts import (
     source_lines,
 )
 from .db import Database, notify_work, request_db
+from .lint import result_ranges
 from .providers import Providers
 from .routing import Routing, RoutingEdit
 from .settings import Settings
@@ -25,6 +26,8 @@ from .trace_search import (
     ANNOTATION_FILTERS,
     RANGE_COUNTS,
     RULE_VERSION_ID,
+    SPLIT_SQL,
+    EvalSplit,
     ReviewerOrigin,
     TraceSearch,
     TraceSort,
@@ -45,7 +48,7 @@ class ReviewServices:
 CELL = f"""
     SELECT r.id AS run_id, r.batch_id, r.stage, r.error, f.id AS pair_id,
            f.file_label, f.labeler_identity::text AS labeler_identity, f.rule_path, f.file_hash, f.rule_hash, tr.rule_id,
-           tr.trace_id, {RULE_VERSION_ID} AS rule_version,
+           tr.trace_id, {RULE_VERSION_ID} AS rule_version, {SPLIT_SQL} AS split,
            q.decision AS file_decision, q.confidence AS file_confidence,
            EXISTS (SELECT 1 FROM questions discovery
                    WHERE discovery.run_id=r.id AND discovery.stage='ranges') AS ranges_checked
@@ -278,6 +281,7 @@ async def traces(
     agent_labeler_id: int | None = Query(None, ge=1),
     peer_labeler_id: int | None = Query(None, ge=1),
     reviewer_origin: ReviewerOrigin | None = None,
+    split: EvalSplit | None = None,
     extra_issue: list[str] = Query(default=[], max_length=10),
     match: Literal["all", "any"] = "all",
 ):
@@ -300,6 +304,7 @@ async def traces(
             agent_labeler_id=agent_labeler_id,
             peer_labeler_id=peer_labeler_id,
             reviewer_origin=reviewer_origin,
+            split=split,
             match=match,
             sort=sort,
             rule_version=rule_version,
@@ -457,6 +462,7 @@ async def read_run(run_id: int, principal: Principal, services: ReviewServices):
         )
         ranges = (await review_ranges(conn, [run_id]))[run_id]
         labels = await agent_labels(conn, [run_id])
+        effective = await result_ranges(conn, [run_id])
     settings = services.settings
     trace = services.providers.trace_id(row["batch_id"])
     langfuse_url = None
@@ -466,6 +472,7 @@ async def read_run(run_id: int, principal: Principal, services: ReviewServices):
         **review_cell(row, labels),
         **dict(source),
         "ranges": ranges,
+        "effective_ranges": effective.get(run_id, []),
         "langfuse_url": langfuse_url,
     }
 
