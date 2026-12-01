@@ -150,14 +150,8 @@ async def evaluate_run(
     if target is None:
         raise HTTPException(404, "Run not found")
 
-    settings = services.settings
-    db = services.db
-
     async def reserve(_):
-        while delay := await db.reserve(
-            "ranges", settings.nllint_range_requests_per_minute
-        ):
-            await asyncio.sleep(delay)
+        await services.wait_for_range_capacity()
 
     try:
         async with (

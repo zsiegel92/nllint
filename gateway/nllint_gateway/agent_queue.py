@@ -4,16 +4,17 @@ import json
 import logging
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Request
 from pydantic import Field, model_validator
 
 from . import agentic
-from .auth import Principal, operator
+from .auth import Principal
 from .contracts import Strict
 from .db import notify_work
+from .review import ReviewServices
 from .trace_search import TraceSearch, search_rows
 
-router = APIRouter(prefix="/api", dependencies=[Depends(operator)])
+router = APIRouter()
 LOG = logging.getLogger(__name__)
 MAX_RUNS = 250
 
@@ -33,7 +34,9 @@ class AgentRequest(Strict):
         return self
 
 
-async def create_request(body, actor, services):
+async def create_request(
+    body: AgentRequest, actor: Principal, services: ReviewServices
+):
     async with services.db.tenant(actor.user_id) as conn:
         # Serialize sample selection for this labeler against other requests.
         labeler = await get_labeler(conn, body.labeler_id)
@@ -162,21 +165,10 @@ async def cancel(request_id: int, request: Request):
 
 
 class AgentWorker:
-    def __init__(self, services):
+    def __init__(self, services: ReviewServices):
         self.services = services
-        self.offsets = {}
 
-    async def tick(self, slot):
-        users = await self.services.db.worker_users()
-        offset = self.offsets.get(slot, slot)
-        for index in range(len(users)):
-            position = (offset + index) % len(users)
-            if await self.process(users[position], slot):
-                self.offsets[slot] = position + 1
-                return True
-        return False
-
-    async def process(self, user_id, slot):
+    async def tick_for_user(self, slot: int, user_id: int) -> bool:
         async with self.services.db.tenant(user_id) as conn:
             if not await conn.fetchval(
                 "SELECT pg_try_advisory_xact_lock(160309, $1)", slot

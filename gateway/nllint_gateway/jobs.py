@@ -1,5 +1,6 @@
 import asyncio
 import logging
+from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from datetime import timedelta
 
@@ -27,18 +28,40 @@ class RateLimited(Exception):
         self.seconds = seconds
 
 
-class Worker:
-    def __init__(self, db, providers, settings, routing):
+class QueueScheduler:
+    def __init__(self, db):
         self.db = db
-        self.routing = routing
         self.signal = asyncio.Event()
-        self.offsets = {}
-        self.providers = providers
-        self.settings = settings
 
     def wake(self, *_):
         waiting, self.signal = self.signal, asyncio.Event()
         waiting.set()
+
+    async def run(self, slot: int, process: Callable[[int, int], Awaitable[bool]]):
+        offset = slot
+        while True:
+            wake = self.signal
+            try:
+                users = await self.db.worker_users()
+                for index in range(len(users)):
+                    position = (offset + index) % len(users)
+                    if await process(slot, users[position]):
+                        offset = position + 1
+                        break
+                else:
+                    with suppress(TimeoutError):
+                        await asyncio.wait_for(wake.wait(), timeout=0.75)
+            except Exception:
+                LOG.exception("Queue worker failed")
+                await asyncio.sleep(0.75)
+
+
+class Worker:
+    def __init__(self, db, providers, settings, routing):
+        self.db = db
+        self.routing = routing
+        self.providers = providers
+        self.settings = settings
 
     async def reserve(self, provider: str):
         limit = (
@@ -49,18 +72,6 @@ class Worker:
         delay = await self.db.reserve(provider, limit)
         if delay > 0:
             raise RateLimited(delay)
-
-    async def tick(self, slot: int) -> bool:
-        users = await self.db.worker_users()
-        if not users:
-            return False
-        offset = self.offsets.get(slot, slot)
-        for index in range(len(users)):
-            position = (offset + index) % len(users)
-            if await self.tick_for_user(slot, users[position]):
-                self.offsets[slot] = position + 1
-                return True
-        return False
 
     async def tick_for_user(self, slot: int, user_id: int) -> bool:
         async with self.db.tenant(user_id) as conn:
@@ -392,18 +403,6 @@ class Worker:
                 ],
             )
         await advance(conn, row["id"], "adjudication" if len(ranges) > 40 else "ready")
-
-    async def run(self, slot: int, tick=None):
-        tick = tick or self.tick
-        while True:
-            wake = self.signal
-            try:
-                if await tick(slot):
-                    continue
-            except Exception:
-                LOG.exception("Queue worker failed")
-            with suppress(TimeoutError):
-                await asyncio.wait_for(wake.wait(), timeout=0.75)
 
 
 async def advance(conn, run_id, stage, available=None):

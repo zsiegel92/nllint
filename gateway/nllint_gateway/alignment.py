@@ -2,16 +2,18 @@
 
 import json
 from dataclasses import dataclass
+from typing import get_args
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Request
 from pydantic import Field
 
-from .auth import operator
+from .auth import Principal
 from .contracts import Strict
+from .review import ReviewServices
 from .trace_search import HOSTED_CONFIG_MATCH, SPLIT_SQL, EvalSplit
 
-router = APIRouter(prefix="/api", dependencies=[Depends(operator)])
-SPLITS = ("train", "validation", "test")
+router = APIRouter()
+SPLITS = get_args(EvalSplit)
 MINIMUM = 10
 
 
@@ -30,7 +32,6 @@ class Alignment(Scope):
 @dataclass
 class Score:
     total: int = 0
-    compared: int = 0
     correct: int = 0
     false_positives: int = 0
     false_negatives: int = 0
@@ -39,7 +40,6 @@ class Score:
         self.total += 1
         if actual is None:
             return
-        self.compared += 1
         if actual == expected:
             self.correct += 1
         elif actual:
@@ -48,9 +48,11 @@ class Score:
             self.false_negatives += 1
 
     def result(self):
+        compared = self.correct + self.false_positives + self.false_negatives
         return {
             **vars(self),
-            "accuracy": self.correct / self.compared if self.compared else None,
+            "compared": compared,
+            "accuracy": self.correct / compared if compared else None,
         }
 
 
@@ -124,7 +126,13 @@ def annotation_score(reference, actual):
     return (verdict + exact) / 2
 
 
-async def score_alignment(body, actor, services, *, measure=False):
+async def score_alignment(
+    body: Alignment,
+    actor: Principal,
+    services: ReviewServices,
+    *,
+    measure: bool = False,
+):
     async with services.db.tenant(actor.user_id, readonly=True) as conn:
         rows = await human_references(conn, body, threshold=body.threshold)
         state = readiness(rows)
@@ -175,7 +183,9 @@ def freeze_examples(rows):
     seen = set()
     for row in rows:
         file_hash, split = row["file_hash"], row["split"]
-        if file_hash in seen or len(examples[split]) >= (20 if split == "train" else 10):
+        if file_hash in seen or len(examples[split]) >= (
+            20 if split == "train" else 10
+        ):
             continue
         seen.add(file_hash)
         examples[split].append(

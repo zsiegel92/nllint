@@ -156,45 +156,9 @@ router.add_api_route(
     responses=JSONL_RESPONSE,
 )
 
-router.add_api_route(
-    "/agent-requests",
-    agent_queue.submit,
-    methods=["POST"],
-    status_code=202,
-    tags=["Agent labelers"],
-)
-router.add_api_route(
-    "/agent-requests/{request_id}",
-    agent_queue.status,
-    methods=["GET"],
-    tags=["Agent labelers"],
-)
-router.add_api_route(
-    "/agent-requests/{request_id}/cancel",
-    agent_queue.cancel,
-    methods=["POST"],
-    tags=["Agent labelers"],
-)
-
-
-router.add_api_route(
-    "/evals/alignment", alignment.alignment, methods=["POST"], tags=["Evaluation sets"]
-)
-router.add_api_route(
-    "/reviewer-prompt-optimizations",
-    reviewer_prompt_optimization.submit_reviewer_prompt_optimization,
-    methods=["POST"],
-    status_code=202,
-    tags=["Agent labelers"],
-)
-
-router.add_api_route(
-    "/agent-optimizations",
-    reviewer_prompt_optimization.submit_reviewer_prompt_optimization,
-    methods=["POST"],
-    status_code=202,
-    include_in_schema=False,
-)
+router.include_router(agent_queue.router, tags=["Agent labelers"])
+router.include_router(alignment.router, tags=["Evaluation sets"])
+router.include_router(reviewer_prompt_optimization.router, tags=["Agent labelers"])
 
 
 class EditorAnnotation(Strict):

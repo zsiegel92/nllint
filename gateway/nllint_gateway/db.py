@@ -52,8 +52,13 @@ class Database:
         return db
 
     @asynccontextmanager
-    async def _control(self):
-        async with self._pool.acquire() as connection, connection.transaction():
+    async def _control(self, *, readonly: bool = False):
+        async with (
+            self._pool.acquire() as connection,
+            connection.transaction(
+                isolation="repeatable_read" if readonly else None, readonly=readonly
+            ),
+        ):
             await connection.execute("SET LOCAL ROLE nllint_runtime")
             await connection.execute("SET LOCAL search_path=pg_catalog,public")
             yield connection
@@ -62,10 +67,7 @@ class Database:
     async def tenant(self, user_id: int, *, readonly: bool = False):
         if type(user_id) is not int or user_id < 0:
             raise ValueError("An authenticated user ID is required")
-        kwargs = {"isolation": "repeatable_read", "readonly": True} if readonly else {}
-        async with self._pool.acquire() as connection, connection.transaction(**kwargs):
-            await connection.execute("SET LOCAL ROLE nllint_runtime")
-            await connection.execute("SET LOCAL search_path=pg_catalog,public")
+        async with self._control(readonly=readonly) as connection:
             await connection.execute(
                 "SELECT set_config('nllint.user_id',$1,true)", str(user_id)
             )

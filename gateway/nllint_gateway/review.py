@@ -1,3 +1,4 @@
+import asyncio
 import json
 from collections import defaultdict
 from dataclasses import dataclass
@@ -43,6 +44,12 @@ class ReviewServices:
     settings: Settings
     routing: Routing
     providers: Providers
+
+    async def wait_for_range_capacity(self):
+        while delay := await self.db.reserve(
+            "ranges", self.settings.nllint_range_requests_per_minute
+        ):
+            await asyncio.sleep(delay)
 
 
 CELL = f"""

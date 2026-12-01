@@ -5,13 +5,14 @@ import json
 from statistics import mean
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Request
 from pydantic import AliasChoices, Field
 
 from . import agent_queue, agentic, alignment
-from .auth import operator
+from .auth import Principal
+from .review import ReviewServices
 
-router = APIRouter(prefix="/api", dependencies=[Depends(operator)])
+router = APIRouter()
 MAX_FEEDBACK_EXAMPLES = 4
 MAX_TRAIN_EXAMPLES_PER_ROUND = 10
 
@@ -30,7 +31,9 @@ class ReviewerPromptOptimization(alignment.Scope):
     )
 
 
-async def queue_reviewer_prompt_optimization(body, actor, services):
+async def queue_reviewer_prompt_optimization(
+    body: ReviewerPromptOptimization, actor: Principal, services: ReviewServices
+):
     async with services.db.tenant(actor.user_id) as conn:
         labeler = await agent_queue.get_labeler(conn, body.labeler_id)
         rows = await alignment.human_references(conn, body)
@@ -52,10 +55,7 @@ async def queue_reviewer_prompt_optimization(body, actor, services):
 
 
 async def propose_reviewer_instructions(instructions, feedback, model, services):
-    while delay := await services.db.reserve(
-        "ranges", services.settings.nllint_range_requests_per_minute
-    ):
-        await asyncio.sleep(delay)
+    await services.wait_for_range_capacity()
 
     try:
         async with httpx.AsyncClient(timeout=90) as http:
@@ -135,7 +135,9 @@ async def optimize_reviewer_prompt(job, labeler, actor, services):
     async def score_instructions(instructions, references, *, held_out=False):
         scores = []
         for example in references:
-            score, _ = await evaluate_instructions(instructions, example, held_out=held_out)
+            score, _ = await evaluate_instructions(
+                instructions, example, held_out=held_out
+            )
             scores.append(score)
         return mean(scores)
 

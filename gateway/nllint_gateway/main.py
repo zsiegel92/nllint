@@ -4,7 +4,7 @@ from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import replace
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.security.utils import get_authorization_scheme_param
 from fastapi.staticfiles import StaticFiles
@@ -24,7 +24,7 @@ from . import (
     reviewer_prompt_optimization,
 )
 from .db import Database
-from .jobs import Worker, stop_workers
+from .jobs import QueueScheduler, Worker, stop_workers
 from .providers import Providers
 from .routing import Routing
 from .settings import Settings
@@ -55,16 +55,17 @@ async def lifespan(app: FastAPI):
         await stack.enter_async_context(mcp.session_manager.run())
         if settings.nllint_worker_enabled:
             worker = Worker(db, app.state.providers, settings, app.state.routing)
-            await stack.enter_async_context(db.listen(worker.wake))
-            tasks = [
-                asyncio.create_task(worker.run(slot))
-                for slot in range(settings.nllint_worker_slots)
-            ]
+            scheduler = QueueScheduler(db)
+            await stack.enter_async_context(db.listen(scheduler.wake))
             agent_worker = agent_queue.AgentWorker(app.state.review_services)
-            tasks.extend(
-                asyncio.create_task(worker.run(slot, agent_worker.tick))
-                for slot in range(settings.nllint_agent_worker_slots)
-            )
+            tasks = [
+                asyncio.create_task(scheduler.run(slot, queue.tick_for_user))
+                for queue, slots in (
+                    (worker, settings.nllint_worker_slots),
+                    (agent_worker, settings.nllint_agent_worker_slots),
+                )
+                for slot in range(slots)
+            ]
             stack.push_async_callback(stop_workers, tasks)
         yield
 
@@ -83,9 +84,8 @@ app.include_router(auth.session_router)
 app.include_router(lint.router)
 app.include_router(review.router)
 app.include_router(agentic.router)
-app.include_router(agent_queue.router)
-app.include_router(alignment.router)
-app.include_router(reviewer_prompt_optimization.router)
+for router in (agent_queue.router, alignment.router, reviewer_prompt_optimization.router):
+    app.include_router(router, prefix="/api", dependencies=[Depends(auth.operator)])
 app.include_router(evaluation.router)
 app.include_router(headless.router)
 
