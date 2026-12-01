@@ -4,6 +4,12 @@ use anyhow::{Context, ensure};
 use clap::Subcommand;
 use nllint::{Config, config, gateway::Gateway};
 
+#[derive(clap::Args)]
+pub struct JsonBody {
+    #[arg(long)]
+    body: Option<String>,
+}
+
 #[derive(Subcommand)]
 pub enum ReviewCommand {
     /// Search traces using a TraceSearch JSON query.
@@ -32,15 +38,9 @@ pub enum ReviewCommand {
     /// List hosted agent labelers.
     Labelers,
     /// Create or update a hosted labeler by name.
-    ConfigureLabeler {
-        #[arg(long)]
-        body: Option<String>,
-    },
+    ConfigureLabeler(JsonBody),
     /// Queue hosted annotations by run IDs or a sampling query.
-    RequestAgent {
-        #[arg(long)]
-        body: Option<String>,
-    },
+    RequestAgent(JsonBody),
     /// Poll a hosted agent request.
     AgentRequest {
         request_id: u64,
@@ -60,10 +60,7 @@ pub enum ReviewCommand {
         limit: u8,
     },
     /// Save a named set of evaluation examples.
-    SaveEval {
-        #[arg(long)]
-        body: Option<String>,
-    },
+    SaveEval(JsonBody),
     /// Score a saved evaluation set.
     ScoreEval {
         set_id: u64,
@@ -71,16 +68,10 @@ pub enum ReviewCommand {
         body: Option<String>,
     },
     /// Compare predictions against human file annotations.
-    Alignment {
-        #[arg(long)]
-        body: Option<String>,
-    },
+    Alignment(JsonBody),
     /// Queue prompt optimization for a hosted reviewer.
     #[command(alias = "optimize-agent")]
-    OptimizeReviewerPrompt {
-        #[arg(long)]
-        body: Option<String>,
-    },
+    OptimizeReviewerPrompt(JsonBody),
 }
 
 pub async fn run(action: ReviewCommand, config_path: Option<PathBuf>) -> anyhow::Result<i32> {
@@ -90,6 +81,9 @@ pub async fn run(action: ReviewCommand, config_path: Option<PathBuf>) -> anyhow:
         None => (std::env::current_dir()?, Config::default()),
     };
     let gateway = Gateway::from_config(&config, &root).await?;
+    let post_json = |path: &str, body: JsonBody| -> anyhow::Result<_> {
+        Ok((Method::POST, path.to_owned(), Some(read_body(body.body)?)))
+    };
     let (method, path, body) = match action {
         ReviewCommand::Search { query } => (Method::POST, "traces/search".into(), Some(query)),
         ReviewCommand::Run { run_id } => (Method::GET, format!("runs/{run_id}"), None),
@@ -114,16 +108,8 @@ pub async fn run(action: ReviewCommand, config_path: Option<PathBuf>) -> anyhow:
             Some(read_body(body)?),
         ),
         ReviewCommand::Labelers => (Method::GET, "agentic-labelers".into(), None),
-        ReviewCommand::ConfigureLabeler { body } => (
-            Method::POST,
-            "agentic-labelers".into(),
-            Some(read_body(body)?),
-        ),
-        ReviewCommand::RequestAgent { body } => (
-            Method::POST,
-            "agent-requests".into(),
-            Some(read_body(body)?),
-        ),
+        ReviewCommand::ConfigureLabeler(body) => post_json("agentic-labelers", body)?,
+        ReviewCommand::RequestAgent(body) => post_json("agent-requests", body)?,
         ReviewCommand::AgentRequest {
             request_id,
             disagreements_only,
@@ -147,24 +133,16 @@ pub async fn run(action: ReviewCommand, config_path: Option<PathBuf>) -> anyhow:
             format!("eval-sets/{set_id}/examples?offset={offset}&limit={limit}"),
             None,
         ),
-        ReviewCommand::SaveEval { body } => {
-            (Method::POST, "eval-sets".into(), Some(read_body(body)?))
-        }
+        ReviewCommand::SaveEval(body) => post_json("eval-sets", body)?,
         ReviewCommand::ScoreEval { set_id, body } => (
             Method::POST,
             format!("eval-sets/{set_id}/score"),
             Some(read_body(body)?),
         ),
-        ReviewCommand::Alignment { body } => (
-            Method::POST,
-            "evals/alignment".into(),
-            Some(read_body(body)?),
-        ),
-        ReviewCommand::OptimizeReviewerPrompt { body } => (
-            Method::POST,
-            "reviewer-prompt-optimizations".into(),
-            Some(read_body(body)?),
-        ),
+        ReviewCommand::Alignment(body) => post_json("evals/alignment", body)?,
+        ReviewCommand::OptimizeReviewerPrompt(body) => {
+            post_json("reviewer-prompt-optimizations", body)?
+        }
     };
     let body = body
         .as_deref()

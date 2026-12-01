@@ -1,7 +1,6 @@
 """Content-stable human references and verdict scoring."""
 
 import json
-from collections import Counter
 from dataclasses import dataclass
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -174,13 +173,11 @@ async def score_alignment(body, actor, services, *, measure=False):
 def freeze_examples(rows):
     examples = {split: [] for split in SPLITS}
     seen = set()
-    counts = Counter()
     for row in rows:
         file_hash, split = row["file_hash"], row["split"]
-        if file_hash in seen or counts[split] >= (20 if split == "train" else 10):
+        if file_hash in seen or len(examples[split]) >= (20 if split == "train" else 10):
             continue
         seen.add(file_hash)
-        counts[split] += 1
         examples[split].append(
             {
                 "run_id": row["run_id"],

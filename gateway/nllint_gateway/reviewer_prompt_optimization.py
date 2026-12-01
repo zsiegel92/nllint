@@ -133,14 +133,11 @@ async def optimize_reviewer_prompt(job, labeler, actor, services):
         return alignment.annotation_score(example, actual), actual
 
     async def score_instructions(instructions, references, *, held_out=False):
-        return mean(
-            [
-                (await evaluate_instructions(instructions, example, held_out=held_out))[
-                    0
-                ]
-                for example in references
-            ]
-        )
+        scores = []
+        for example in references:
+            score, _ = await evaluate_instructions(instructions, example, held_out=held_out)
+            scores.append(score)
+        return mean(scores)
 
     async with asyncio.timeout(3600):
         baseline_validation = best_validation = await score_instructions(
