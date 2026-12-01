@@ -15,13 +15,13 @@ from . import (
     agent_queue,
     agentic,
     alignment,
-    optimization,
     auth,
     evaluation,
     headless,
     lint,
     mcp_server,
     review,
+    reviewer_prompt_optimization,
 )
 from .db import Database
 from .jobs import Worker, stop_workers
@@ -85,7 +85,7 @@ app.include_router(review.router)
 app.include_router(agentic.router)
 app.include_router(agent_queue.router)
 app.include_router(alignment.router)
-app.include_router(optimization.router)
+app.include_router(reviewer_prompt_optimization.router)
 app.include_router(evaluation.router)
 app.include_router(headless.router)
 

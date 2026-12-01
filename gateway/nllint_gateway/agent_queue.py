@@ -66,7 +66,7 @@ async def get_labeler(conn, labeler_id):
     return labeler
 
 
-async def enqueue(conn, labeler, actor, ids, *, optimization=None):
+async def enqueue(conn, labeler, actor, ids, *, reviewer_prompt_job=None):
     request_id = await conn.fetchval(
         """
         INSERT INTO agent_requests(labeler_id,labeler,origin,key_id,optimization)
@@ -76,7 +76,7 @@ async def enqueue(conn, labeler, actor, ids, *, optimization=None):
         json.dumps(dict(labeler)),
         actor.origin,
         actor.key_id,
-        json.dumps(optimization) if optimization is not None else None,
+        json.dumps(reviewer_prompt_job) if reviewer_prompt_job is not None else None,
     )
     await conn.executemany(
         "INSERT INTO agent_request_items(request_id,position,run_id) VALUES ($1,$2,$3)",
@@ -184,7 +184,7 @@ class AgentWorker:
                 return False
             job = await conn.fetchrow("""
                 SELECT i.request_id,i.position,i.run_id,j.origin,j.key_id,j.labeler::text,
-                       j.optimization::text
+                       j.optimization::text AS reviewer_prompt_job
                 FROM agent_request_items i JOIN agent_requests j ON j.id=i.request_id
                 WHERE i.status='pending'
                 ORDER BY i.request_id,i.position LIMIT 1 FOR UPDATE OF i SKIP LOCKED
@@ -217,11 +217,11 @@ class AgentWorker:
     async def perform(self, conn, job, user_id):
         actor = Principal(user_id, job["origin"], job["key_id"])
         labeler = json.loads(job["labeler"])
-        if job["optimization"] is not None:
-            from .optimization import optimize
+        if job["reviewer_prompt_job"] is not None:
+            from .reviewer_prompt_optimization import optimize_reviewer_prompt
 
-            return await optimize(
-                json.loads(job["optimization"]), labeler, actor, self.services
+            return await optimize_reviewer_prompt(
+                json.loads(job["reviewer_prompt_job"]), labeler, actor, self.services
             )
         run_id = job["run_id"]
         result, started = await agentic.evaluate_run(

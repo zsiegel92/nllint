@@ -1,7 +1,7 @@
 import {useEffect, useState} from 'react';
 import type {FormEvent} from 'react';
 import {probability} from './api';
-import {parseAsInteger, useQueryStates} from 'nuqs';
+import {parseAsInteger, useQueryState} from 'nuqs';
 import {useAgentRequest} from './agentic';
 import type {Api, Labeler, Project, TraceSelection} from './api';
 import {Disclosure} from './disclosure';
@@ -188,7 +188,7 @@ const noRefresh = () => {};
 export function AlignmentPanel({api, projects, labelers, onError}: {
   api: Api; projects: Project[]; labelers: Labeler[]; onError: (message: string) => void;
 }) {
-  const [query, setQuery] = useQueryStates({optimization: parseAsInteger});
+  const [promptOptimizationId, setPromptOptimizationId] = useQueryState('optimization', parseAsInteger);
   const [project, setProject] = useState('');
   const [split, setSplit] = useState<Split>('test');
   const [labeler, setLabeler] = useState<number>();
@@ -197,7 +197,7 @@ export function AlignmentPanel({api, projects, labelers, onError}: {
   const [measured, setMeasured] = useState<Alignment>();
   const [busy, setBusy] = useState(false);
   const labelerId = labeler ?? labelers[0]?.id;
-  const request = useAgentRequest(api, query.optimization, noRefresh, onError);
+  const request = useAgentRequest(api, promptOptimizationId, noRefresh, onError);
   const result = request?.items[0]?.result;
   const ready = state?.ready === true;
 
@@ -211,13 +211,13 @@ export function AlignmentPanel({api, projects, labelers, onError}: {
     return () => {active = false;};
   }, [api, project, onError]);
 
-  async function run(optimize: boolean) {
+  async function runEvaluationAction(action: 'compare' | 'optimize-prompt') {
     setBusy(true);
     try {
       const scope = {project: project || null, labeler_id: labelerId};
-      if (optimize) {
-        const created = await api.json<{id: number}>('/agent-optimizations', 'POST', scope);
-        void setQuery({optimization: created.id});
+      if (action === 'optimize-prompt') {
+        const created = await api.json<{id: number}>('/reviewer-prompt-optimizations', 'POST', scope);
+        void setPromptOptimizationId(created.id);
       } else {
         setMeasured(await api.json<Alignment>('/evals/alignment', 'POST', {...scope, split, threshold}));
       }
@@ -247,9 +247,9 @@ export function AlignmentPanel({api, projects, labelers, onError}: {
     </div>
     <p className="alignment-counts" title={requirement}>{splits.map(item => <span key={item}>{item} {state?.counts[item] ?? '—'}/{state?.minimum ?? 10}</span>)}</p>
     <div className="matrix-bar">
-      <span title={!ready ? requirement : undefined}><button disabled={busy || !ready || !(threshold >= 0 && threshold <= 1)} onClick={() => void run(false)}>Compare with human labels</button></span>
-      <span title={!ready ? requirement : !labelerId ? 'Set up a hosted labeler' : 'Optimize reviewer guidance with GEPA and score on the test split'}>
-        <button disabled={busy || !ready || !labelerId || Boolean(query.optimization && !request?.done)} onClick={() => void run(true)}>Optimize hosted guidance</button>
+      <span title={!ready ? requirement : undefined}><button disabled={busy || !ready || !(threshold >= 0 && threshold <= 1)} onClick={() => void runEvaluationAction('compare')}>Compare with human labels</button></span>
+      <span title={!ready ? requirement : !labelerId ? 'Set up a hosted labeler' : 'Revise the hosted reviewer prompt and score it on the test split'}>
+        <button disabled={busy || !ready || !labelerId || Boolean(promptOptimizationId && !request?.done)} onClick={() => void runEvaluationAction('optimize-prompt')}>Optimize reviewer prompt</button>
       </span>
     </div>
     <table><thead><tr><th>System</th><th>Agreement</th><th>Coverage</th><th>False positives</th><th>False negatives</th></tr></thead>
@@ -262,11 +262,13 @@ export function AlignmentPanel({api, projects, labelers, onError}: {
     </table>
     {measured?.hosted_vs_agent_review?.accuracy != null &&
       <p>Hosted and MCP / CLI agreement · {probability(measured.hosted_vs_agent_review.accuracy)} · {measured.hosted_vs_agent_review.compared} compared</p>}
-    {query.optimization && <p role="status">Optimization #{query.optimization} · {request?.done ? (result?.error ?? 'Complete') : 'Queued or running'}
-      {' '}<button type="button" className="quiet" onClick={() => void setQuery({optimization: null})}>Hide request</button></p>}
+    {promptOptimizationId && <p role="status">Prompt optimization #{promptOptimizationId} · {request?.done ? (result?.error ?? 'Complete') : 'Queued or running'}
+      {' '}<button type="button" className="quiet" onClick={() => void setPromptOptimizationId(null)}>Hide request</button></p>}
     {result?.test_candidate !== undefined && <details open>
       <summary>Held-out score · {probability(result.test_baseline ?? null)} → {probability(result.test_candidate)} · {result.test_count} files</summary>
-      <label>Candidate guidance<textarea readOnly value={result.instructions ?? ''} rows={5}/></label>
+      {result.instructions !== result.baseline_instructions
+        ? <label>Proposed reviewer instructions<textarea readOnly value={result.instructions ?? ''} rows={5}/></label>
+        : <p>Validation kept the current instructions.</p>}
     </details>}
   </section>;
 }

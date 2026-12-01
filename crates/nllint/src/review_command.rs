@@ -75,8 +75,9 @@ pub enum ReviewCommand {
         #[arg(long)]
         body: Option<String>,
     },
-    /// Queue GEPA optimization of a hosted labeler's instructions.
-    OptimizeAgent {
+    /// Queue prompt optimization for a hosted reviewer.
+    #[command(alias = "optimize-agent")]
+    OptimizeReviewerPrompt {
         #[arg(long)]
         body: Option<String>,
     },
@@ -159,9 +160,9 @@ pub async fn run(action: ReviewCommand, config_path: Option<PathBuf>) -> anyhow:
             "evals/alignment".into(),
             Some(read_body(body)?),
         ),
-        ReviewCommand::OptimizeAgent { body } => (
+        ReviewCommand::OptimizeReviewerPrompt { body } => (
             Method::POST,
-            "agent-optimizations".into(),
+            "reviewer-prompt-optimizations".into(),
             Some(read_body(body)?),
         ),
     };

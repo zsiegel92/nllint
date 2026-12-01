@@ -83,7 +83,7 @@ A trace records one file submission. Each rule cell is a run. Read the run to ge
 2. Poll `agent_annotation_request` with `request_id`. Use `disagreements_only:true` for just completed results that disagree with the pipeline. Read those runs before writing an explicit annotation. `cancel_agent_annotation_request` cancels items that are still queued.
 3. In CI or a shell, use `nllint review search --query '{"project":"demo","sort":"active"}'`, `nllint review run 123`, and `nllint review annotate-file 42 --body '{"decision":false,"run_id":123}'`. The hosted equivalents are `nllint review request-agent --body '<request JSON>'` and `nllint review agent-request <id> --disagreements-only`.
 
-Use `annotation_alignment` to compare stored decisions against human file annotations. The stable split groups identical source content. Ten distinct human-labeled files per split unlock the comparison. Use `optimize_agent_labeler` with `options: {"labeler_id":5,"project":"demo"}` to queue GEPA and poll the same request endpoint. Review the held-out baseline and candidate scores before using the proposed guidance.
+Use `annotation_alignment` to compare stored decisions against human file annotations. The stable split groups identical source content. Ten distinct human-labeled files per split unlock the comparison. Use `optimize_reviewer_prompt` with `options: {"labeler_id":5,"project":"demo"}` to queue reviewer prompt optimization and poll the same request endpoint. Review the held-out baseline and candidate scores before using the proposed guidance.
 
 ### Use REST
 

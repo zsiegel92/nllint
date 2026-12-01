@@ -6,7 +6,14 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from pydantic import Field
 
-from . import agent_queue, agentic, alignment, optimization, evaluation, review
+from . import (
+    agent_queue,
+    agentic,
+    alignment,
+    evaluation,
+    review,
+    reviewer_prompt_optimization,
+)
 from .auth import client_key
 from .contracts import RangeAnnotation, Strict
 from .db import request_db
@@ -174,11 +181,19 @@ router.add_api_route(
     "/evals/alignment", alignment.alignment, methods=["POST"], tags=["Evaluation sets"]
 )
 router.add_api_route(
-    "/agent-optimizations",
-    optimization.submit,
+    "/reviewer-prompt-optimizations",
+    reviewer_prompt_optimization.submit_reviewer_prompt_optimization,
     methods=["POST"],
     status_code=202,
     tags=["Agent labelers"],
+)
+
+router.add_api_route(
+    "/agent-optimizations",
+    reviewer_prompt_optimization.submit_reviewer_prompt_optimization,
+    methods=["POST"],
+    status_code=202,
+    include_in_schema=False,
 )
 
 

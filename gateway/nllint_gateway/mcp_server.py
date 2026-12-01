@@ -8,7 +8,14 @@ from mcp.server.fastmcp import Context, FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import Field
 
-from . import agent_queue, agentic, alignment, optimization, evaluation, review
+from . import (
+    agent_queue,
+    agentic,
+    alignment,
+    evaluation,
+    review,
+    reviewer_prompt_optimization,
+)
 from .auth import Principal
 from .contracts import BotIdentity, FileAnnotation, RangeAnnotation
 from .trace_search import TraceSearch
@@ -207,11 +214,19 @@ def make_mcp(services: review.ReviewServices):
         )
 
     @mcp.tool()
-    async def optimize_agent_labeler(
-        options: optimization.Optimization, ctx: Context
+    async def optimize_reviewer_prompt(
+        options: reviewer_prompt_optimization.ReviewerPromptOptimization, ctx: Context
     ) -> dict[str, Any]:
-        """Queue GEPA to optimize a labeler's guidance and score the candidate on held-out human references."""
-        return await optimization.create_optimization(options, principal(ctx), services)
+        """Queue revision of a hosted reviewer's prompt instructions and score them on held-out human labels."""
+        return await reviewer_prompt_optimization.queue_reviewer_prompt_optimization(
+            options, principal(ctx), services
+        )
+
+    mcp.add_tool(
+        optimize_reviewer_prompt,
+        name="optimize_agent_labeler",
+        description="Deprecated alias for optimize_reviewer_prompt.",
+    )
 
     @mcp.tool()
     async def list_eval_sets(ctx: Context) -> list[dict[str, Any]]:

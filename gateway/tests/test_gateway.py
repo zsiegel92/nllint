@@ -836,7 +836,7 @@ class GatewayTest(unittest.TestCase):
             self.assertEqual(availability["minimum"], 10)
             self.assertEqual(
                 client.post(
-                    "/v1/agent-optimizations",
+                    "/v1/reviewer-prompt-optimizations",
                     headers=key,
                     json={
                         "labeler_id": labeler["id"],
@@ -889,7 +889,9 @@ class GatewayTest(unittest.TestCase):
                 )
             )
 
-            self.check_human_alignment(client, key, labeler["id"], data["rules"][1])
+            self.check_human_alignment(
+                client, key, labeler["id"], data["rules"][1], mcp_tool
+            )
 
             self.login(client, other)
             other_key = self.key(client)
@@ -960,7 +962,7 @@ class GatewayTest(unittest.TestCase):
             )
             asyncio.run(self.assert_rls(user, other, project_id))
 
-    def check_human_alignment(self, client, key, labeler_id, rule):
+    def check_human_alignment(self, client, key, labeler_id, rule, mcp_tool):
         project = "alignment-fixture"
         counts = dict.fromkeys(("train", "validation", "test"), 0)
         traces = []
@@ -1018,7 +1020,8 @@ class GatewayTest(unittest.TestCase):
         self.assertEqual(alignment["scores"]["pipeline_file"]["compared"], 10)
         self.assertEqual(alignment["scores"]["hosted"]["compared"], 0)
         with patch(
-            "nllint_gateway.optimization.optimize", new_callable=AsyncMock
+            "nllint_gateway.reviewer_prompt_optimization.optimize_reviewer_prompt",
+            new_callable=AsyncMock,
         ) as optimize:
             optimize.return_value = {
                 "instructions": "candidate",
@@ -1026,7 +1029,10 @@ class GatewayTest(unittest.TestCase):
                 "test_candidate": 1,
             }
             request = self.json(
-                client.post("/v1/agent-optimizations", headers=key, json=body), 202
+                client.post(
+                    "/v1/reviewer-prompt-optimizations", headers=key, json=body
+                ),
+                202,
             )
             deadline = monotonic() + 5
             while True:

@@ -70,7 +70,7 @@ Open **Traces** to review recorded lint requests. Each row is a file snapshot, a
 - Queue an **Agent labeler** for a run, the page matches, or an account-wide sample within the current filters. Each request has an ID and links to its pipeline disagreements. **Review priority** puts human disagreements first, followed by explicit bot disagreements, hosted agent disagreements, and uncertain pipeline checks.
 - Use **Export JSONL** to download records for the current project, API key, rule, or trace, or for the runs you selected. Open **Build eval set** to add page matches and save an evaluation set with fixed expected answers. To compare rule revisions, rerun lint on the same files and open **Evaluation sets**.
 
-Open **Evaluation sets → Human alignment** to compare stored verdicts. Source content assigns each file to train, validation, or test (60%, 20%, 20%). The comparison and GEPA controls unlock at ten distinct files with human file decisions in each split. GEPA returns the proposed hosted reviewer guidance and both test scores for review.
+Open **Evaluation sets → Human alignment** to compare stored verdicts. Source content assigns each file to train, validation, or test (60%, 20%, 20%). The comparison and reviewer prompt optimization controls unlock at ten distinct files with human file decisions in each split. Prompt optimization uses training mistakes to propose reviewer instructions, selects revisions on validation, and reports both scores on the held-out test split.
 
 Run `nllint review --help` for the CLI equivalents. JSON inputs follow the same contracts as REST and MCP.
 
