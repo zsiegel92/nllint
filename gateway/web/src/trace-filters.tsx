@@ -16,7 +16,7 @@ type SearchOptions = {
   sorts: SelectOption<Sort>[];
 };
 
-const splitOptions = evaluationSplits.map(value => ({value, label: value[0].toUpperCase() + value.slice(1)}));
+const splitOptions = evaluationSplits.map(value => ({value, label: value.charAt(0).toUpperCase() + value.slice(1)}));
 const reviewerOptions = Object.entries(annotationSources).map(([value, label]) => ({value, label}));
 const matchOptions = [{value: 'all', label: 'Match all'}, {value: 'any', label: 'Match any'}] as const;
 

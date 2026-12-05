@@ -38,7 +38,7 @@ const extensions: Record<string, Language> = {
 
 export function languageForPath(path: string): Language {
   const extension = path.split('/').at(-1)?.match(/\.([^.]*)$/)?.[1]?.toLowerCase();
-  return extension && Object.hasOwn(extensions, extension) ? extensions[extension] : 'markdown';
+  return extension && Object.hasOwn(extensions, extension) ? extensions[extension] ?? 'markdown' : 'markdown';
 }
 
 export function SourceHeader({filename, language, onLanguage, children}: {
