@@ -15,7 +15,7 @@ GATEWAY_RUN = $(GATEWAY_PYTHON) --env-file "$(abspath $(ENV_FILE))"
 UVICORN = $(GATEWAY_RUN) uvicorn nllint_gateway.main:app --host $(API_HOST) --port $(API_PORT)
 VITE = npm --prefix gateway/web run dev -- --host 127.0.0.1 --port $(WEB_PORT) --strictPort
 
-.PHONY: help dev api-dev web-dev serve web-install web-build modal-serve modal-api deploy deploy-api worker
+.PHONY: help dev api-dev web-dev serve web-install web-build modal-serve deploy worker
 .PHONY: db-migrate db-check daemon-start daemon-stop daemon-restart cli-build cli-release cli-install cli-run cli-watch ide-package ide-install skill-install check test
 .PHONY: lint lint-python lint-typescript nllint
 
@@ -51,16 +51,10 @@ web-build: web-install ## Build the Vite frontend
 
 ##@ Modal
 modal-serve: web-build ## Run a temporary Modal gateway with built frontend assets
-	cd gateway && NLLINT_MODAL_API_ONLY=0 $(MODAL) serve modal_app.py
-
-modal-api: ## Run a temporary API-only Modal gateway for use with web-dev
-	cd gateway && NLLINT_MODAL_API_ONLY=1 $(MODAL) serve modal_app.py
+	cd gateway && $(MODAL) serve modal_app.py
 
 deploy: web-build ## Deploy the gateway and built frontend assets to Modal
-	cd gateway && NLLINT_MODAL_API_ONLY=0 $(MODAL) deploy modal_app.py
-
-deploy-api: ## Deploy an API-only gateway to Modal
-	cd gateway && NLLINT_MODAL_API_ONLY=1 $(MODAL) deploy modal_app.py
+	cd gateway && $(MODAL) deploy modal_app.py
 
 ##@ Postgres and workers
 worker: ## Run a standalone local queue worker
