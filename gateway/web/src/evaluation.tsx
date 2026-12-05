@@ -332,7 +332,7 @@ export function AlignmentPanel({api, projects, labelers, onError}: {
         options={projects.map(item => ({value: item.name, label: item.name}))}
         onChange={next => setProject(next ?? '')}/>
       <SelectColumn label="Evaluation split" value={split} disabled={busy}
-        options={splits.map(value => ({value, label: value[0].toUpperCase() + value.slice(1)}))}
+        options={splits.map(value => ({value, label: value.charAt(0).toUpperCase() + value.slice(1)}))}
         onChange={next => {setSplit(next); setMeasured(undefined);}}/>
       {labelerId === undefined ? <SelectColumn<number> label="Hosted labeler" clearable value={null}
         options={[]} disabled onChange={() => {}} emptyText="No labelers"/> :
