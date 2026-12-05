@@ -11,6 +11,7 @@ from pydantic import AliasChoices, Field
 from . import agent_queue, agentic, alignment
 from .upstream import ChatResponse
 from .auth import Principal
+from .contracts import LineRange, Strict
 from .services import ReviewServices, principal_for, services_for
 
 router = APIRouter()
@@ -32,6 +33,26 @@ class ReviewerPromptOptimization(alignment.Scope):
     )
 
 
+class TrainingFeedback(agentic.AgentFeedback):
+    human_verdict: bool
+    human_range_labels: list[alignment.HumanRangeLabel]
+    reviewer_verdict: bool
+    reviewer_ranges: list[LineRange]
+
+
+class ReviewerPromptResult(Strict):
+    instructions: str
+    baseline_instructions: str
+    validation_baseline: float
+    validation_candidate: float
+    validation_count: int
+    test_baseline: float
+    test_candidate: float
+    test_count: int
+    model: str
+    reflection_model: str
+
+
 async def queue_reviewer_prompt_optimization(
     body: ReviewerPromptOptimization, actor: Principal, services: ReviewServices
 ):
@@ -47,15 +68,20 @@ async def queue_reviewer_prompt_optimization(
             labeler,
             actor,
             [None],
-            reviewer_prompt_job={
-                "examples": alignment.freeze_examples(rows),
-                "reflection_model": body.reflection_model or labeler["model"],
-                "evaluation_budget": body.evaluation_budget,
-            },
+            reviewer_prompt_job=alignment.ReviewerPromptJob(
+                examples=alignment.freeze_examples(rows),
+                reflection_model=body.reflection_model or labeler.model,
+                evaluation_budget=body.evaluation_budget,
+            ),
         )
 
 
-async def propose_reviewer_instructions(instructions, feedback, model, services):
+async def propose_reviewer_instructions(
+    instructions: str,
+    feedback: list[TrainingFeedback],
+    model: str,
+    services: ReviewServices,
+) -> str:
     await services.wait_for_agent_capacity()
 
     try:
@@ -84,7 +110,9 @@ async def propose_reviewer_instructions(instructions, feedback, model, services)
                             "content": json.dumps(
                                 {
                                     "current_instructions": instructions,
-                                    "training_feedback": feedback,
+                                    "training_feedback": [
+                                        item.model_dump() for item in feedback
+                                    ],
                                 }
                             ),
                         },
@@ -113,23 +141,32 @@ async def propose_reviewer_instructions(instructions, feedback, model, services)
         ) from error
 
 
-async def optimize_reviewer_prompt(job, labeler, actor, services):
-    examples = job["examples"]
-    budget = job.get("evaluation_budget", job.get("max_metric_calls", 40))
+async def optimize_reviewer_prompt(
+    job: alignment.ReviewerPromptJob,
+    labeler: agentic.LabelerSnapshot,
+    actor: Principal,
+    services: ReviewServices,
+) -> ReviewerPromptResult:
+    examples = job.examples
+    budget = job.evaluation_budget
     # Reserve validation calls for both the baseline and first candidate.
-    validation = examples["validation"][: (budget - 1) // 2]
-    train = examples["train"][
+    validation = examples.validation[: (budget - 1) // 2]
+    train = examples.train[
         : min(MAX_TRAIN_EXAMPLES_PER_ROUND, budget - 2 * len(validation))
     ]
-    baseline = labeler["instructions"]
+    baseline = labeler.instructions
     best_instructions = baseline
 
     async def evaluate_instructions(
-        instructions, example, *, feedback=False, held_out=False
+        instructions: str,
+        example: alignment.FrozenExample,
+        *,
+        feedback: bool = False,
+        held_out: bool = False,
     ):
         actual, _ = await agentic.evaluate_run(
-            example["run_id"],
-            {**labeler, "instructions": instructions},
+            example.run_id,
+            labeler.model_copy(update={"instructions": instructions}),
             actor,
             services,
             feedback=feedback,
@@ -160,16 +197,18 @@ async def optimize_reviewer_prompt(job, labeler, actor, services):
                     best_instructions, example, feedback=True
                 )
                 if quality < 1:
+                    assert actual.feedback is not None
                     failures.append(
                         (
                             quality,
-                            {
-                                **actual["feedback"],
-                                "human_verdict": example["expected"],
-                                "human_range_labels": example["ranges"],
-                                "reviewer_verdict": actual["violates"],
-                                "reviewer_ranges": actual["ranges"],
-                            },
+                            TrainingFeedback(
+                                rule=actual.feedback.rule,
+                                source=actual.feedback.source,
+                                human_verdict=example.expected,
+                                human_range_labels=example.ranges,
+                                reviewer_verdict=actual.violates,
+                                reviewer_ranges=actual.ranges,
+                            ),
                         )
                     )
             if not failures:
@@ -178,7 +217,7 @@ async def optimize_reviewer_prompt(job, labeler, actor, services):
             candidate = await propose_reviewer_instructions(
                 best_instructions,
                 [feedback for _, feedback in failures[:MAX_FEEDBACK_EXAMPLES]],
-                job["reflection_model"],
+                job.reflection_model,
                 services,
             )
             if candidate == best_instructions:
@@ -189,27 +228,25 @@ async def optimize_reviewer_prompt(job, labeler, actor, services):
                 break
             best_instructions, best_validation = candidate, candidate_validation
 
-        baseline_test = await score_instructions(
-            baseline, examples["test"], held_out=True
-        )
+        baseline_test = await score_instructions(baseline, examples.test, held_out=True)
         candidate_test = baseline_test
         if best_instructions != baseline:
             candidate_test = await score_instructions(
-                best_instructions, examples["test"], held_out=True
+                best_instructions, examples.test, held_out=True
             )
 
-    return {
-        "instructions": best_instructions,
-        "baseline_instructions": baseline,
-        "validation_baseline": baseline_validation,
-        "validation_candidate": best_validation,
-        "validation_count": len(validation),
-        "test_baseline": baseline_test,
-        "test_candidate": candidate_test,
-        "test_count": len(examples["test"]),
-        "model": labeler["model"],
-        "reflection_model": job["reflection_model"],
-    }
+    return ReviewerPromptResult(
+        instructions=best_instructions,
+        baseline_instructions=baseline,
+        validation_baseline=baseline_validation,
+        validation_candidate=best_validation,
+        validation_count=len(validation),
+        test_baseline=baseline_test,
+        test_candidate=candidate_test,
+        test_count=len(examples.test),
+        model=labeler.model,
+        reflection_model=job.reflection_model,
+    )
 
 
 @router.post("/agent-optimizations", status_code=202, include_in_schema=False)

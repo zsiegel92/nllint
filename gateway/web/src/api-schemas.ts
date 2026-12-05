@@ -130,22 +130,30 @@ export const evalSetSchema = z.object({
 export const evalSetsSchema = z.array(evalSetSchema);
 export const extendEvalSetSchema = evalSetSchema.extend({added: count});
 const metric = z.number().nullable();
+const metrics = z.object({precision: metric, recall: metric, f1: metric});
+const exactRangeCounts = z.object({tp: count, fp: count, fn: count});
+const fileCounts = exactRangeCounts.extend({tn: count, missing: count, failed: count, incomplete: count});
+const fileOutcome = z.enum(['tp', 'fp', 'tn', 'fn', 'missing', 'failed', 'incomplete', 'unlabeled']);
 export const scoreSchema = z.object({
-  file_counts: z.record(z.string(), count), exact_range_counts: z.record(z.string(), count),
+  file_counts: fileCounts, exact_range_counts: exactRangeCounts,
   exact_range_examples: count, unlabeled: count,
-  file_metrics: z.record(z.string(), metric), exact_range_metrics: z.record(z.string(), metric),
+  file_metrics: metrics, exact_range_metrics: metrics,
   examples: z.array(z.object({
     reference_run_id: id, reference_trace_id: z.string(), run_id: id.nullable(), path: z.string(),
-    project: z.string(), trace_id: z.string().nullable(), outcome: z.string(), expected: labelSchema,
+    project: z.string(), trace_id: z.string().nullable(), outcome: fileOutcome, expected: labelSchema,
     predicted: labelSchema, range_mismatch: z.boolean(),
     expected_ranges: z.array(span).nullable(), predicted_ranges: z.array(span).nullable(),
   })),
   more: z.boolean(),
 });
+const alignmentScore = z.object({
+  accuracy: metric, compared: count, total: count, false_positives: count, false_negatives: count,
+});
 export const alignmentSchema = z.object({
   ready: z.boolean(), minimum: count, counts: z.record(z.enum(evaluationSplits), count),
-  scores: z.record(z.string(), z.object({
-    accuracy: metric, compared: count, total: count, false_positives: count, false_negatives: count,
-  })).optional(),
+  scores: z.object({
+    pipeline_file: alignmentScore, pipeline_ranges: alignmentScore, agent_review: alignmentScore,
+    hosted: alignmentScore.optional(),
+  }).optional(),
   hosted_vs_agent_review: z.object({accuracy: metric, compared: count}).nullable().optional(),
 });

@@ -1,15 +1,40 @@
 import json
+from typing import Literal
 
 from blake3 import blake3
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
+from pydantic import Field
 
 from .auth import client_key
-from .contracts import LintRequest, ProjectName
+from .contracts import LineRange, LintRequest, ProjectName, Strict
 from .db import identity, notify_work
 from .services import request_db, services_for
 
 router = APIRouter(prefix="/v1", tags=["Lint clients"])
+
+
+class LintFinding(LineRange):
+    confidence: float | None = Field(ge=0, le=1)
+
+
+class RuleResult(Strict):
+    rule_id: str
+    pair_id: int
+    ranges: list[LintFinding]
+
+
+class PendingLintResult(Strict):
+    id: str
+    version: str
+    status: Literal["pending", "failed"]
+
+
+class ReadyLintResult(Strict):
+    id: str
+    version: str
+    status: Literal["ready"] = "ready"
+    results: list[RuleResult]
 
 
 def digest(text: str) -> str:
@@ -157,7 +182,8 @@ async def lint(body: LintRequest, request: Request, key_id: int = Depends(client
                 await notify_work(conn, "lint", [(batch_run_id,)])
         result = await read_result(conn, trace_id, key_id)
     return JSONResponse(
-        result, status_code=202 if result["status"] == "pending" else 200
+        result.model_dump(mode="json"),
+        status_code=202 if result.status == "pending" else 200,
     )
 
 
@@ -171,11 +197,14 @@ async def result(trace_id: str, request: Request, key_id: int = Depends(client_k
     async with request_db(request, readonly=True) as conn:
         response = await read_result(conn, trace_id, key_id)
     return JSONResponse(
-        response, status_code=202 if response["status"] == "pending" else 200
+        response.model_dump(mode="json"),
+        status_code=202 if response.status == "pending" else 200,
     )
 
 
-async def read_result(conn, trace_id, key_id):
+async def read_result(
+    conn, trace_id: str, key_id: int
+) -> PendingLintResult | ReadyLintResult:
     rows = await conn.fetch(
         """
         SELECT tr.rule_id,r.id,r.stage,r.pair_id,t.version,f.file_label FROM traces t
@@ -188,28 +217,28 @@ async def read_result(conn, trace_id, key_id):
     )
     if not rows:
         raise HTTPException(404, "Lint job not found")
-    identity = {"id": trace_id, "version": rows[0]["version"]}
+    version = rows[0]["version"]
     unconfirmed = [row for row in rows if row["file_label"] is not False]
     if any(row["stage"] == "failed" for row in unconfirmed):
-        return {**identity, "status": "failed"}
+        return PendingLintResult(id=trace_id, version=version, status="failed")
     if any(row["stage"] != "ready" for row in unconfirmed):
-        return {**identity, "status": "pending"}
+        return PendingLintResult(id=trace_id, version=version, status="pending")
     by_run = await result_ranges(conn, [row["id"] for row in rows])
-    return {
-        **identity,
-        "status": "ready",
-        "results": [
-            {
-                "rule_id": row["rule_id"],
-                "pair_id": row["pair_id"],
-                "ranges": by_run.get(row["id"], []),
-            }
+    return ReadyLintResult(
+        id=trace_id,
+        version=version,
+        results=[
+            RuleResult(
+                rule_id=row["rule_id"],
+                pair_id=row["pair_id"],
+                ranges=by_run.get(row["id"], []),
+            )
             for row in rows
         ],
-    }
+    )
 
 
-async def result_ranges(conn, run_ids):
+async def result_ranges(conn, run_ids: list[int]) -> dict[int, list[LintFinding]]:
     ranges = await conn.fetch(
         """
         SELECT r.id AS run_id, labels.start, labels.end, labels.confidence
@@ -232,10 +261,12 @@ async def result_ranges(conn, run_ids):
     """,
         run_ids,
     )
-    by_run = {}
+    by_run: dict[int, list[LintFinding]] = {}
     for row in ranges:
         by_run.setdefault(row["run_id"], []).append(
-            {"start": row["start"], "end": row["end"], "confidence": row["confidence"]}
+            LintFinding(
+                start=row["start"], end=row["end"], confidence=row["confidence"]
+            )
         )
     return by_run
 

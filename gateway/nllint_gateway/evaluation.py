@@ -6,10 +6,10 @@ from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
-from pydantic import Field, StringConstraints
+from pydantic import Field, JsonValue, StringConstraints, TypeAdapter
 
 from .auth import Principal, operator
-from .contracts import Strict
+from .contracts import LineRange, Strict
 from .review import TraceSelection, check_reviewer, decode_identity, training_records
 from .services import ReviewServices, principal_for, services_for
 from .trace_search import RULE_VERSION_ID
@@ -33,6 +33,26 @@ class Reference(Strict):
         ge=1,
         description="Use a past file annotation from this run’s pair and the selected source.",
     )
+
+
+class FrozenVerdict(Strict):
+    violates: bool | None = None
+    ranges: list[LineRange] | None = None
+    labeler_identity: dict[str, JsonValue] | None = None
+    annotation_event_id: int | None = None
+
+
+class EvalReference(FrozenVerdict):
+    key_id: int
+    file_hash: str
+    file_path: str
+    rule_path: str
+    prompt_hash: str
+    routing_version: str
+    rule_version: str
+
+
+SCORED_RANGES = TypeAdapter(list[LineRange])
 
 
 class NewEvalSet(Strict):
@@ -88,7 +108,9 @@ async def resolve_member(conn, example: Reference | TraceSelection):
     return row
 
 
-async def freeze_reference(conn, example: Reference, source: AnnotationSource, row):
+async def freeze_reference(
+    conn, example: Reference, source: AnnotationSource, row
+) -> FrozenVerdict:
     if example.annotation_event_id is not None:
         event = await conn.fetchrow(
             """
@@ -114,27 +136,25 @@ async def freeze_reference(conn, example: Reference, source: AnnotationSource, r
         raise HTTPException(
             422, f"Run {example.run_id} has no matching {source_name} file annotation"
         )
-    return {
-        "violates": expected,
-        "ranges": [] if expected is False else None,
-        "labeler_identity": identity,
-        "annotation_event_id": example.annotation_event_id,
-    }
+    return FrozenVerdict(
+        violates=expected,
+        ranges=[] if expected is False else None,
+        labeler_identity=identity,
+        annotation_event_id=example.annotation_event_id,
+    )
 
 
-def member_reference(member):
-    return {
-        field: member[field]
-        for field in (
-            "key_id",
-            "file_hash",
-            "file_path",
-            "rule_path",
-            "prompt_hash",
-            "routing_version",
-            "rule_version",
-        )
-    }
+def member_reference(member, verdict: FrozenVerdict | None = None) -> EvalReference:
+    return EvalReference(
+        key_id=member["key_id"],
+        file_hash=member["file_hash"],
+        file_path=member["file_path"],
+        rule_path=member["rule_path"],
+        prompt_hash=member["prompt_hash"],
+        routing_version=member["routing_version"],
+        rule_version=member["rule_version"],
+        **(verdict.model_dump() if verdict is not None else {}),
+    )
 
 
 async def create_set(body: NewEvalSet, principal: Principal, services: ReviewServices):
@@ -163,24 +183,31 @@ async def create_set(body: NewEvalSet, principal: Principal, services: ReviewSer
                 raise HTTPException(
                     422, "Each trace and rule run may appear once per dataset"
                 )
-            reference = member_reference(member)
-            if source is not None:
-                reference.update(await freeze_reference(conn, example, source, member))
-            members[key] = reference
-        versions = {ref["rule_version"] for ref in members.values()}
+            verdict = (
+                await freeze_reference(conn, example, source, member)
+                if source is not None
+                else None
+            )
+            members[key] = member_reference(member, verdict)
+        versions = {ref.rule_version for ref in members.values()}
         if source is not None:
             if len(versions) != 1:
                 raise HTTPException(
                     422,
                     "Choose one baseline rule revision when freezing expected answers",
                 )
-            targets = {(ref["key_id"], ref["file_path"]) for ref in members.values()}
+            targets = {(ref.key_id, ref.file_path) for ref in members.values()}
             if len(targets) != len(members):
                 raise HTTPException(422, "Choose one reference per file and API key")
         await conn.executemany(
             "INSERT INTO eval_examples(set_id,trace_id,run_id,reference) VALUES ($1,$2,$3,$4::jsonb)",
             [
-                (row["id"], trace_id, run_id, json.dumps(reference))
+                (
+                    row["id"],
+                    trace_id,
+                    run_id,
+                    reference.model_dump_json(exclude_unset=True),
+                )
                 for (trace_id, run_id), reference in members.items()
             ],
         )
@@ -225,7 +252,12 @@ async def append_examples(
         for example in body.examples:
             member = await resolve_member(conn, example)
             members.append(
-                {**example.model_dump(), "reference": member_reference(member)}
+                {
+                    **example.model_dump(),
+                    "reference": member_reference(member).model_dump(
+                        mode="json", exclude_unset=True
+                    ),
+                }
             )
         added = await conn.fetchval(
             """
@@ -306,8 +338,8 @@ async def score_set(
     if not rows:
         raise HTTPException(404, "Evaluation set not found")
 
-    references = [json.loads(row["reference"]) for row in rows]
-    if len({ref["rule_version"] for ref in references}) != 1:
+    references = [EvalReference.model_validate_json(row["reference"]) for row in rows]
+    if len({ref.rule_version for ref in references}) != 1:
         raise HTTPException(
             422, "Scoring requires a dataset from one baseline rule revision"
         )
@@ -317,14 +349,14 @@ async def score_set(
     results = []
     exact_range_examples = 0
     for row, reference in zip(rows, references, strict=True):
-        expected = reference.get("violates")
-        expected_ranges = reference.get("ranges")
-        if "violates" not in reference and check_reviewer(
+        expected = reference.violates
+        expected_ranges = reference.ranges
+        if "violates" not in reference.model_fields_set and check_reviewer(
             decode_identity(row["current_identity"]), query.annotation_source
         ):
             expected = row["current_label"]
             expected_ranges = [] if expected is False else None
-        predicted_ranges = json.loads(row["ranges"])
+        predicted_ranges = SCORED_RANGES.validate_json(row["ranges"])
         stage = row["stage"]
         predicted = (
             bool(predicted_ranges)
@@ -350,12 +382,8 @@ async def score_set(
             )
             if expected_ranges is not None:
                 exact_range_examples += 1
-                expected_spans = {
-                    (span["start"], span["end"]) for span in expected_ranges
-                }
-                predicted_spans = {
-                    (span["start"], span["end"]) for span in predicted_ranges
-                }
+                expected_spans = {(span.start, span.end) for span in expected_ranges}
+                predicted_spans = {(span.start, span.end) for span in predicted_ranges}
                 range_counts.update(
                     tp=len(expected_spans & predicted_spans),
                     fp=len(predicted_spans - expected_spans),
@@ -372,7 +400,7 @@ async def score_set(
                     "reference_run_id": row["reference_run_id"],
                     "reference_trace_id": row["reference_trace_id"],
                     "run_id": row["run_id"],
-                    "path": reference["file_path"],
+                    "path": reference.file_path,
                     "project": row["project"],
                     "trace_id": row["trace_id"],
                     "range_mismatch": ranges_differ,

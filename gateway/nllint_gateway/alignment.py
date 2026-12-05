@@ -1,14 +1,14 @@
 """Content-stable human references and verdict scoring."""
 
-import json
 from dataclasses import dataclass
 from typing import get_args
 
 from fastapi import APIRouter, HTTPException, Request
-from pydantic import Field
+from pydantic import AliasChoices, Field, TypeAdapter
 
+from .agentic import AgentEvaluation
 from .auth import Principal
-from .contracts import Strict
+from .contracts import LineRange, Strict
 from .services import ReviewServices, principal_for, services_for
 from .trace_search import HOSTED_CONFIG_MATCH, SPLIT_SQL, EvalSplit
 
@@ -27,6 +27,36 @@ class Alignment(Scope):
     labeler_id: int | None = Field(default=None, ge=1)
     split: EvalSplit = "test"
     threshold: float = Field(default=0.8, ge=0, le=1)
+
+
+class HumanRangeLabel(LineRange):
+    decision: bool
+
+
+class FrozenExample(Strict):
+    run_id: int
+    expected: bool
+    ranges: list[HumanRangeLabel]
+
+
+class FrozenExamples(Strict):
+    train: list[FrozenExample] = Field(default_factory=list)
+    validation: list[FrozenExample] = Field(default_factory=list)
+    test: list[FrozenExample] = Field(default_factory=list)
+
+
+class ReviewerPromptJob(Strict):
+    examples: FrozenExamples
+    reflection_model: str
+    evaluation_budget: int = Field(
+        default=40,
+        ge=20,
+        le=150,
+        validation_alias=AliasChoices("evaluation_budget", "max_metric_calls"),
+    )
+
+
+HUMAN_RANGE_LABELS = TypeAdapter(list[HumanRangeLabel])
 
 
 @dataclass
@@ -114,15 +144,13 @@ def readiness(rows):
     }
 
 
-def annotation_score(reference, actual):
-    ranges = {(r["start"], r["end"]) for r in actual["ranges"]}
-    verdict = float(reference["expected"] == actual["violates"])
-    known = reference["ranges"]
+def annotation_score(reference: FrozenExample, actual: AgentEvaluation):
+    ranges = {(r.start, r.end) for r in actual.ranges}
+    verdict = float(reference.expected == actual.violates)
+    known = reference.ranges
     if not known:
         return verdict
-    exact = sum(
-        ((r["start"], r["end"]) in ranges) == r["decision"] for r in known
-    ) / len(known)
+    exact = sum(((r.start, r.end) in ranges) == r.decision for r in known) / len(known)
     return (verdict + exact) / 2
 
 
@@ -177,8 +205,8 @@ async def score_alignment(
     }
 
 
-def freeze_examples(rows):
-    examples = {split: [] for split in SPLITS}
+def freeze_examples(rows) -> FrozenExamples:
+    examples: dict[EvalSplit, list[FrozenExample]] = {split: [] for split in SPLITS}
     seen = set()
     for row in rows:
         file_hash, split = row["file_hash"], row["split"]
@@ -188,13 +216,13 @@ def freeze_examples(rows):
             continue
         seen.add(file_hash)
         examples[split].append(
-            {
-                "run_id": row["run_id"],
-                "expected": row["expected"],
-                "ranges": json.loads(row["human_ranges"]),
-            }
+            FrozenExample(
+                run_id=row["run_id"],
+                expected=row["expected"],
+                ranges=HUMAN_RANGE_LABELS.validate_json(row["human_ranges"]),
+            )
         )
-    return examples
+    return FrozenExamples.model_validate(examples)
 
 
 @router.post("/evals/alignment")

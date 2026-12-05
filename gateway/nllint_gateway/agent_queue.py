@@ -2,6 +2,7 @@
 
 import json
 import logging
+from collections.abc import Sequence
 from hashlib import sha256
 from typing import Annotated
 from uuid import UUID
@@ -9,7 +10,7 @@ from uuid import UUID
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import Field, model_validator
 
-from . import agentic
+from . import agentic, alignment
 from .auth import Principal
 from .contracts import Strict
 from .db import claim_worker_slot, notify_work
@@ -121,7 +122,7 @@ async def create_request(
         )
 
 
-async def get_labeler(conn, labeler_id):
+async def get_labeler(conn, labeler_id: int) -> agentic.LabelerSnapshot:
     labeler = await conn.fetchrow(
         """SELECT id,name,model,max_tool_calls,instructions,configured_via,reasoning_effort
         FROM agentic_labelers WHERE id=$1 AND deleted_at IS NULL FOR UPDATE""",
@@ -129,16 +130,16 @@ async def get_labeler(conn, labeler_id):
     )
     if labeler is None:
         raise HTTPException(404, "Agent labeler not found")
-    return labeler
+    return agentic.LabelerSnapshot.model_validate(dict(labeler))
 
 
 async def enqueue(
     conn,
-    labeler,
-    actor,
-    ids,
+    labeler: agentic.LabelerSnapshot,
+    actor: Principal,
+    ids: Sequence[int | None],
     *,
-    reviewer_prompt_job=None,
+    reviewer_prompt_job: alignment.ReviewerPromptJob | None = None,
     idempotency_key=None,
     request_fingerprint=None,
 ):
@@ -148,11 +149,13 @@ async def enqueue(
             labeler_id,labeler,origin,key_id,optimization,idempotency_key,request_fingerprint
         ) VALUES ($1,$2::jsonb,$3,$4,$5::jsonb,$6,$7) RETURNING id
         """,
-        labeler["id"],
-        json.dumps(dict(labeler)),
+        labeler.id,
+        labeler.model_dump_json(),
         actor.origin,
         actor.key_id,
-        json.dumps(reviewer_prompt_job) if reviewer_prompt_job is not None else None,
+        reviewer_prompt_job.model_dump_json()
+        if reviewer_prompt_job is not None
+        else None,
         idempotency_key,
         request_fingerprint,
     )
@@ -294,13 +297,19 @@ class AgentWorker:
 
     async def perform(self, conn, job, user_id):
         actor = Principal(user_id, job["origin"], job["key_id"])
-        labeler = json.loads(job["labeler"])
+        labeler = agentic.LabelerSnapshot.model_validate_json(job["labeler"])
         if job["reviewer_prompt_job"] is not None:
             from .reviewer_prompt_optimization import optimize_reviewer_prompt
 
-            return await optimize_reviewer_prompt(
-                json.loads(job["reviewer_prompt_job"]), labeler, actor, self.services
+            result = await optimize_reviewer_prompt(
+                alignment.ReviewerPromptJob.model_validate_json(
+                    job["reviewer_prompt_job"]
+                ),
+                labeler,
+                actor,
+                self.services,
             )
+            return result.model_dump()
         run_id = job["run_id"]
         result, started = await agentic.evaluate_run(
             run_id, labeler, actor, self.services

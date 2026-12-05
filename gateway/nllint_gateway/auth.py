@@ -1,4 +1,3 @@
-import json
 import re
 from base64 import urlsafe_b64decode, urlsafe_b64encode
 from dataclasses import replace
@@ -6,13 +5,14 @@ from hashlib import sha256
 from hmac import compare_digest, digest
 from secrets import token_urlsafe
 from time import time
+from typing import ClassVar
 from urllib.parse import urlencode, urlsplit
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import RedirectResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from .db import Database
 from .services import Principal as Principal
@@ -65,21 +65,53 @@ def sign(value: str, audience: str, settings: Settings) -> str:
     return digest(key.encode(), f"{audience}:{value}".encode(), "sha256").hex()
 
 
-def pack(claims, audience: str, request: Request) -> str:
-    value = urlsafe_b64encode(json.dumps(claims).encode()).decode()
-    return f"{value}.{sign(value, audience, services_for(request.app).settings)}"
+class SignedClaims(BaseModel):
+    model_config = ConfigDict(strict=True)
+    audience: ClassVar[str]
+    exp: int
 
 
-def unpack(payload: str, audience: str, request: Request):
+class SessionClaims(SignedClaims):
+    audience: ClassVar[str] = "session"
+    id: int
+
+
+class OAuthClaims(SignedClaims):
+    audience: ClassVar[str] = "oauth"
+    nonce: str
+    verifier: str
+    destination: str
+    dev_challenge: str | None = None
+
+
+class DevSessionClaims(SignedClaims):
+    audience: ClassVar[str] = "dev-session"
+    id: int
+    challenge: str
+    origin: str
+
+
+def pack(claims: SignedClaims, request: Request) -> str:
+    value = urlsafe_b64encode(claims.model_dump_json().encode()).decode()
+    return f"{value}.{sign(value, claims.audience, services_for(request.app).settings)}"
+
+
+def unpack[Claims: SignedClaims](
+    payload: str, claims_type: type[Claims], request: Request
+) -> Claims | None:
     if len(payload) > 4096 or "." not in payload:
         return None
     value, mac = payload.rsplit(".", 1)
     if not compare_digest(
-        mac.encode(), sign(value, audience, services_for(request.app).settings).encode()
+        mac.encode(),
+        sign(value, claims_type.audience, services_for(request.app).settings).encode(),
     ):
         return None
-    claims = json.loads(urlsafe_b64decode(value))
-    return claims if claims["exp"] > time() else None
+    try:
+        claims = claims_type.model_validate_json(urlsafe_b64decode(value))
+    except ValueError:
+        return None
+    return claims if claims.exp > time() else None
 
 
 async def operator(
@@ -98,15 +130,15 @@ async def operator(
         await services_for(request.app).db.register(0)
         request.state.principal = Principal(0, "api")
         return 0
-    session = unpack(request.cookies.get(SESSION, ""), "session", request)
-    if session is not None and settings.allows(session["id"]):
+    session = unpack(request.cookies.get(SESSION, ""), SessionClaims, request)
+    if session is not None and settings.allows(session.id):
         if (
             request.method not in {"GET", "HEAD"}
             and request.headers.get("X-NLLint-UI") != "1"
         ):
             raise HTTPException(403, "Missing control-plane header")
-        request.state.principal = Principal(session["id"], "webapp")
-        return session["id"]
+        request.state.principal = Principal(session.id, "webapp")
+        return session.id
     raise HTTPException(401, "Sign in required")
 
 
@@ -124,14 +156,16 @@ def cookie(response, request, name, value, max_age, path, *, secure=None):
     )
 
 
-async def issue_session(request, response, user_id, *, secure=None):
+async def issue_session(
+    request: Request, response: Response, user_id: int, *, secure: bool | None = None
+):
     await services_for(request.app).db.register(user_id)
-    claims = {"id": user_id, "exp": int(time()) + SESSION_SECONDS}
+    claims = SessionClaims(id=user_id, exp=int(time()) + SESSION_SECONDS)
     cookie(
         response,
         request,
         SESSION,
-        pack(claims, "session", request),
+        pack(claims, request),
         SESSION_SECONDS,
         "/api",
         secure=secure,
@@ -241,16 +275,14 @@ async def github_start(request: Request):
     response = RedirectResponse(
         "https://github.com/login/oauth/authorize?" + urlencode(params), status_code=303
     )
-    claims = {
-        "nonce": nonce,
-        "verifier": verifier,
-        "destination": destination,
-        "dev_challenge": dev_challenge,
-        "exp": int(time()) + 600,
-    }
-    cookie(
-        response, request, OAUTH_STATE, pack(claims, "oauth", request), 600, CALLBACK
+    claims = OAuthClaims(
+        nonce=nonce,
+        verifier=verifier,
+        destination=destination,
+        dev_challenge=dev_challenge,
+        exp=int(time()) + 600,
     )
+    cookie(response, request, OAUTH_STATE, pack(claims, request), 600, CALLBACK)
     return response
 
 
@@ -263,13 +295,13 @@ async def github_callback(request: Request, code: str = "", state: str = ""):
         raise HTTPException(
             401, "GitHub did not return an authorization code. Start sign-in again."
         )
-    claims = unpack(request.cookies.get(OAUTH_STATE, ""), "oauth", request)
+    claims = unpack(request.cookies.get(OAUTH_STATE, ""), OAuthClaims, request)
     if not claims:
         raise HTTPException(
             401,
             "The sign-in cookie is missing or expired. Start sign-in again in the same browser.",
         )
-    if not compare_digest(state.encode(), claims["nonce"].encode()):
+    if not compare_digest(state.encode(), claims.nonce.encode()):
         raise HTTPException(
             401, "This sign-in attempt has been superseded. Start sign-in again."
         )
@@ -282,7 +314,7 @@ async def github_callback(request: Request, code: str = "", state: str = ""):
                     "client_secret": settings.github_client_secret.get_secret_value(),
                     "code": code,
                     "redirect_uri": settings.nllint_app_url + CALLBACK,
-                    "code_verifier": claims["verifier"],
+                    "code_verifier": claims.verifier,
                 },
                 headers={"Accept": "application/json"},
             )
@@ -303,17 +335,14 @@ async def github_callback(request: Request, code: str = "", state: str = ""):
         raise HTTPException(502, "GitHub sign-in failed") from error
     if not settings.allows(user_id):
         raise HTTPException(403, "This GitHub account is outside the gateway allowlist")
-    if (
-        dev_challenge := claims.get("dev_challenge")
-    ) and settings.nllint_remote_dev_origin:
+    if (dev_challenge := claims.dev_challenge) and settings.nllint_remote_dev_origin:
         ticket = pack(
-            {
-                "id": user_id,
-                "challenge": dev_challenge,
-                "origin": settings.nllint_remote_dev_origin,
-                "exp": int(time()) + 60,
-            },
-            "dev-session",
+            DevSessionClaims(
+                id=user_id,
+                challenge=dev_challenge,
+                origin=settings.nllint_remote_dev_origin,
+                exp=int(time()) + 60,
+            ),
             request,
         )
         response = RedirectResponse(
@@ -324,7 +353,7 @@ async def github_callback(request: Request, code: str = "", state: str = ""):
         )
         response.delete_cookie(OAUTH_STATE, path=CALLBACK)
         return response
-    destination = (settings.nllint_dev_ui_url or "") + claims["destination"]
+    destination = (settings.nllint_dev_ui_url or "") + claims.destination
     response = RedirectResponse(destination, status_code=303)
     response.delete_cookie(OAUTH_STATE, path=CALLBACK)
     await issue_session(request, response, user_id)
@@ -346,15 +375,15 @@ async def exchange_dev_session(body: DevExchange, request: Request, response: Re
         or request.headers.get("X-NLLint-UI") != "1"
     ):
         raise HTTPException(403, "Remote Vite sign-in is unavailable for this origin")
-    claims = unpack(body.ticket, "dev-session", request)
+    claims = unpack(body.ticket, DevSessionClaims, request)
     challenge = (
         urlsafe_b64encode(sha256(body.verifier.encode()).digest()).rstrip(b"=").decode()
     )
     if (
         not claims
-        or claims["origin"] != origin
-        or not settings.allows(claims["id"])
-        or not compare_digest(challenge, claims["challenge"])
+        or claims.origin != origin
+        or not settings.allows(claims.id)
+        or not compare_digest(challenge, claims.challenge)
     ):
         raise HTTPException(401, "Remote Vite sign-in expired or could not be verified")
-    await issue_session(request, response, claims["id"], secure=False)
+    await issue_session(request, response, claims.id, secure=False)

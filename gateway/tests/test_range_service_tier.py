@@ -6,8 +6,8 @@ from unittest.mock import Mock
 import httpx
 from pydantic import ValidationError
 
-from nllint_gateway.providers import Providers
-from nllint_gateway.routing import RoutingEdit
+from nllint_gateway.providers import Providers, RangeCandidateInput, RangeCandidateTrace
+from nllint_gateway.routing import RangeRoute, RoutingEdit
 
 
 class RangeServiceTierTest(IsolatedAsyncioTestCase):
@@ -24,17 +24,18 @@ class RangeServiceTierTest(IsolatedAsyncioTestCase):
         async with httpx.AsyncClient(transport=httpx.MockTransport(reply)) as http:
             provider.http = http
             for expected in ("flex", "fast", None):
-                route = {
-                    "model": "openai/gpt-6-luna",
-                    "base_url": "https://example.test/v1",
-                    "api_key": "mock",
-                }
-                if expected is not None:
-                    route["service_tier"] = expected
                 await provider.candidates(
                     "test",
-                    {"source": "print(1)", "rule": "test", "prompt": "", "pair_id": 1},
-                    route,
+                    RangeCandidateInput(
+                        source="print(1)", rule="test", project_instructions=""
+                    ),
+                    RangeRoute(
+                        model="openai/gpt-6-luna",
+                        base_url="https://example.test/v1",
+                        api_key="mock",
+                        service_tier=expected,
+                    ),
+                    trace=RangeCandidateTrace(pair_id=1),
                 )
 
     def test_only_range_routes_accept_supported_tiers(self):

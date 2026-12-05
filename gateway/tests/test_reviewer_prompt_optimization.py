@@ -1,11 +1,20 @@
 import json
 import unittest
-from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
+from nllint_gateway.agentic import (
+    AgentEvaluation,
+    AgentFeedback,
+    AgentIdentity,
+    LabelerSnapshot,
+)
+from nllint_gateway.alignment import FrozenExamples, ReviewerPromptJob
 from nllint_gateway.auth import Principal
+from nllint_gateway.contracts import LineRange
 from nllint_gateway.reviewer_prompt_optimization import optimize_reviewer_prompt
+from nllint_gateway.services import ReviewServices
+from pydantic import SecretStr
 
 
 class ReviewerPromptOptimizationTest(unittest.IsolatedAsyncioTestCase):
@@ -20,23 +29,17 @@ class ReviewerPromptOptimizationTest(unittest.IsolatedAsyncioTestCase):
         async def predict(run_id, labeler, *_args, feedback, exclude_test_context):
             self.assertEqual(feedback, run_id == 0)
             self.assertEqual(exclude_test_context, run_id != 2)
-            revised = labeler["instructions"] == "improved"
+            revised = labeler.instructions == "improved"
             evaluated.append((run_id, revised))
             improved = revised and (run_id != 1 or improves_validation)
-            return {
-                "violates": improved,
-                "ranges": [{"start": 1, "end": 1}] if improved else [],
-                **(
-                    {
-                        "feedback": {
-                            "rule": "Example rule",
-                            "source": f"exercise-{run_id}",
-                        }
-                    }
-                    if feedback
-                    else {}
-                ),
-            }, None
+            return AgentEvaluation(
+                labeler_id=labeler.id,
+                ranges=[LineRange(start=1, end=1)] if improved else [],
+                labeler_identity=AgentIdentity(type="BOT"),
+                feedback=AgentFeedback(rule="Example rule", source=f"exercise-{run_id}")
+                if feedback
+                else None,
+            ), None
 
         reflection_calls = []
 
@@ -57,12 +60,9 @@ class ReviewerPromptOptimizationTest(unittest.IsolatedAsyncioTestCase):
             ]
             for number, split in enumerate(("train", "validation", "test"))
         }
-        services = SimpleNamespace(
-            wait_for_agent_capacity=AsyncMock(),
-            settings=SimpleNamespace(
-                openrouter_api_key=SimpleNamespace(get_secret_value=lambda: "mock"),
-            ),
-        )
+        services = Mock(spec=ReviewServices)
+        services.wait_for_agent_capacity = AsyncMock()
+        services.settings = Mock(openrouter_api_key=SecretStr("mock"))
         real_client = httpx.AsyncClient
         with (
             patch("nllint_gateway.agentic.evaluate_run", side_effect=predict),
@@ -74,20 +74,18 @@ class ReviewerPromptOptimizationTest(unittest.IsolatedAsyncioTestCase):
             ),
         ):
             result = await optimize_reviewer_prompt(
-                {
-                    "examples": examples,
-                    "reflection_model": "mock",
-                    "evaluation_budget": 40,
-                },
-                {"instructions": "", "model": "mock"},
+                ReviewerPromptJob(
+                    examples=FrozenExamples.model_validate(examples),
+                    reflection_model="mock",
+                    evaluation_budget=40,
+                ),
+                LabelerSnapshot(id=1, name="Reviewer", model="mock"),
                 Principal(0, "cli"),
                 services,
             )
-        self.assertEqual(result["test_baseline"], 0)
-        self.assertEqual(result["test_candidate"], int(improves_validation))
-        self.assertEqual(
-            result["instructions"], "improved" if improves_validation else ""
-        )
+        self.assertEqual(result.test_baseline, 0)
+        self.assertEqual(result.test_candidate, int(improves_validation))
+        self.assertEqual(result.instructions, "improved" if improves_validation else "")
         expected = [(1, False), (0, False), (1, True), (2, False)]
         if improves_validation:
             expected.append((2, True))

@@ -126,15 +126,19 @@ export function BuildDataset({api, selection, onError}: {
   </TraceSelectionPanel>;
 }
 
-const fileLabels: Record<string, string> = {
+const fileLabels = {
   tp: 'True positives', fp: 'False positives', tn: 'True negatives', fn: 'False negatives',
   missing: 'Missing', failed: 'Failed', incomplete: 'Incomplete', unlabeled: 'Unlabeled',
-};
+} satisfies Record<Score['examples'][number]['outcome'], string>;
 
-const metricLabels: Record<string, string> = {precision: 'Precision', recall: 'Recall', f1: 'F1'};
-function Metrics({values}: {values: Record<string, number | null>}) {
-  return <p>{Object.entries(values).map(([metric, value]) =>
-    `${metricLabels[metric]} ${value === null ? '—' : `${(value * 100).toFixed(1)}%`}`).join(' · ')}</p>;
+const fileOutcomes = ['tp', 'fp', 'tn', 'fn', 'missing', 'failed', 'incomplete'] as const;
+const rangeOutcomes = ['tp', 'fp', 'fn'] as const;
+const metricLabels = [['precision', 'Precision'], ['recall', 'Recall'], ['f1', 'F1']] as const;
+function Metrics({values}: {values: Score['file_metrics']}) {
+  return <p>{metricLabels.map(([metric, label]) => {
+    const value = values[metric];
+    return `${label} ${value === null ? '—' : `${(value * 100).toFixed(1)}%`}`;
+  }).join(' · ')}</p>;
 }
 function spans(items: Span[] | null) {
   return items?.length ? items.map(item => `L${item.start}${item.end === item.start ? '' : `–${item.end}`}`).join(', ') : '';
@@ -235,14 +239,14 @@ export function Datasets({api, onError}: {api: Api; onError: (message: string) =
     {score && <section>
       <h2>File outcomes</h2>
       {score.unlabeled > 0 && <p>{score.unlabeled} examples had no matching file annotation and were excluded from scoring.</p>}
-      <dl className="eval-counts">{Object.entries(score.file_counts).map(([key, count]) =>
-        <div key={key}><dt>{fileLabels[key]}</dt><dd>{count}</dd>{baselineScore && <small>Baseline {baselineScore.file_counts[key]}</small>}</div>)}</dl>
+      <dl className="eval-counts">{fileOutcomes.map(key =>
+        <div key={key}><dt>{fileLabels[key]}</dt><dd>{score.file_counts[key]}</dd>{baselineScore && <small>Baseline {baselineScore.file_counts[key]}</small>}</div>)}</dl>
       <Metrics values={score.file_metrics}/>
       {baselineScore && <div className="muted">Baseline <Metrics values={baselineScore.file_metrics}/></div>}
       <h2>Exact range outcomes</h2>
       <p>{score.exact_range_examples} evaluated examples with complete reference ranges</p>
-      <dl className="eval-counts">{Object.entries(score.exact_range_counts).map(([key, count]) =>
-        <div key={key}><dt>{fileLabels[key]}</dt><dd>{count}</dd>{baselineScore && <small>Baseline {baselineScore.exact_range_counts[key]}</small>}</div>)}</dl>
+      <dl className="eval-counts">{rangeOutcomes.map(key =>
+        <div key={key}><dt>{fileLabels[key]}</dt><dd>{score.exact_range_counts[key]}</dd>{baselineScore && <small>Baseline {baselineScore.exact_range_counts[key]}</small>}</div>)}</dl>
       <Metrics values={score.exact_range_metrics}/>
       {baselineScore && <div className="muted">Baseline <Metrics values={baselineScore.exact_range_metrics}/></div>}
       {score.examples.length > 0 && <table><thead><tr><th>File</th><th>Outcome</th><th>Expected</th><th>Pipeline</th></tr></thead><tbody>
@@ -250,7 +254,7 @@ export function Datasets({api, onError}: {api: Api; onError: (message: string) =
           <td>{example.trace_id && example.run_id
             ? <Link to={gatewayQuery(tracePath(example.project, example.trace_id), {run: example.run_id, mode: 'ranges'})}>{example.path}</Link>
             : example.path}</td>
-          <td>{example.range_mismatch && ['tp', 'tn'].includes(example.outcome) ? 'Range mismatch' : fileLabels[example.outcome] ?? example.outcome}</td>
+          <td>{example.range_mismatch && ['tp', 'tn'].includes(example.outcome) ? 'Range mismatch' : fileLabels[example.outcome]}</td>
           <td>{example.expected === null ? 'Unlabeled' : example.expected ? 'Violation' : 'No violation'} <small>{spans(example.expected_ranges)}</small></td>
           <td>{example.predicted == null ? 'Unavailable' : example.predicted ? 'Violation' : 'No violation'} <small>{spans(example.predicted_ranges)}</small></td>
         </tr>)}
@@ -263,10 +267,10 @@ export function Datasets({api, onError}: {api: Api; onError: (message: string) =
 const splits = evaluationSplits;
 type Split = typeof splits[number];
 type Alignment = z.infer<typeof alignmentSchema>;
-const systems: Record<string, string> = {
-  pipeline_file: 'Pipeline file check', pipeline_ranges: 'Pipeline findings',
-  agent_review: 'MCP / CLI review', hosted: 'Hosted agent',
-};
+const systems = [
+  ['pipeline_file', 'Pipeline file check'], ['pipeline_ranges', 'Pipeline findings'],
+  ['agent_review', 'MCP / CLI review'], ['hosted', 'Hosted agent'],
+] as const;
 const noRefresh = () => {};
 
 export function AlignmentPanel({api, projects, labelers, onError}: {
@@ -339,7 +343,7 @@ export function AlignmentPanel({api, projects, labelers, onError}: {
       </span>
     </div>
     <table><thead><tr><th>System</th><th>Agreement</th><th>Coverage</th><th>False positives</th><th>False negatives</th></tr></thead>
-      <tbody>{Object.entries(systems).map(([key, name]) => {
+      <tbody>{systems.map(([key, name]) => {
         const score = measured?.scores?.[key];
         return <tr key={key}><td>{name}</td><td>{score?.accuracy == null ? '—' : probability(score.accuracy)}</td>
           <td>{score ? `${score.compared} / ${score.total}` : '—'}</td>

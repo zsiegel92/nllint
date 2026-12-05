@@ -6,7 +6,7 @@
     {
       "match": ["**/*.py", "**/*.ts", "**/*.tsx"],
       "exclude": ["**/*.d.ts"],
-      "warn": { "validate-network-data": 0.8 }
+      "warn": { "validate-network-data": 0.8, "avoid-dictly-typed-data": 0.8 }
     },
     {
       "match": ["**/*.py", "**/*.ts", "**/*.tsx", "**/*.rs", "**/*.sql", "**/*.sh"],

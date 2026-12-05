@@ -15,9 +15,12 @@ import httpx
 from blake3 import blake3
 from cryptography.fernet import Fernet
 from fastapi.testclient import TestClient
+from nllint_gateway.agentic import AgentEvaluation, AgentIdentity
 from nllint_gateway.contracts import LineRange
 from nllint_gateway.main import app
-from nllint_gateway.providers import Providers
+from nllint_gateway.provider_requests import ProviderRequestOptions
+from nllint_gateway.providers import Decision, Providers
+from nllint_gateway.reviewer_prompt_optimization import ReviewerPromptResult
 from pydantic_ai.messages import ModelResponse, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import FunctionModel
 
@@ -65,35 +68,35 @@ class GatewayTest(unittest.TestCase):
                 },
             )
 
-        async def decisions(
-            _, batch, state, instructions, stage, metadata, route, *, audit=None
-        ):
-            calls.append((stage, len(instructions), route["model"]))
+        async def decisions(_, batch, state, instructions, route, *, trace, audit=None):
+            calls.append((trace.stage, len(instructions), route.model))
             assert audit is not None
             await audit.record(
-                {"model": route["model"], "questions": instructions}, fake_response
+                ProviderRequestOptions(model=route.model),
+                fake_response,
+                question_count=len(instructions),
             )
             return {
-                key: (
+                key: Decision(
                     ("detect" in instruction)
-                    if stage == "file-candidates"
+                    if trace.stage == "file-candidates"
                     else key == "2",
                     0.95,
-                    route["model"],
+                    route.model,
                 )
                 for key, instruction in instructions.items()
             }
 
-        async def candidates(_, batch, pair, route, *, audit=None):
-            calls.append(("ranges", pair["rule_path"], route["model"]))
+        async def candidates(_, batch, candidate, route, *, trace, audit=None):
+            calls.append(("ranges", candidate.rule, route.model))
             assert audit is not None
             await audit.record(
-                {"model": route["model"], "service_tier": route["service_tier"]},
+                ProviderRequestOptions(
+                    model=route.model, service_tier=route.service_tier
+                ),
                 fake_response,
             )
-            return [LineRange(start=2, end=3), LineRange(start=5, end=5)], route[
-                "model"
-            ]
+            return [LineRange(start=2, end=3), LineRange(start=5, end=5)], route.model
 
         with (
             patch.dict(os.environ, env),
@@ -1125,12 +1128,11 @@ class GatewayTest(unittest.TestCase):
             )
             # Finish an older evaluation after the winning label has been committed.
             winner = status["items"][0]["result"]
-            stale = {
-                "labeler_id": labeler["id"],
-                "ranges": [],
-                "violates": False,
-                "labeler_identity": {},
-            }
+            stale = AgentEvaluation(
+                labeler_id=labeler["id"],
+                ranges=[],
+                labeler_identity=AgentIdentity(type="BOT"),
+            )
             run_id = second["run_id"]
             with patch(
                 "nllint_gateway.agentic.evaluate_run",
@@ -1147,7 +1149,7 @@ class GatewayTest(unittest.TestCase):
                     client, key, queued["id"], disagreements_only=True
                 )
                 self.assertEqual(completed["items"][0]["result"], winner)
-                for field in stale:
+                for field in ("labeler_id", "ranges", "violates", "labeler_identity"):
                     self.assertEqual(direct[field], winner[field])
             already_labeled = mcp_tool(
                 "request_agent_annotations",
@@ -1449,20 +1451,18 @@ class GatewayTest(unittest.TestCase):
         project = "accelerated-fixture"
         confidence = {"low.py": 0.2, "mid.py": 0.55, "high.py": 0.6, "outside.py": 0.9}
 
-        async def decisions(
-            _, batch, state, instructions, stage, metadata, route, *, audit=None
-        ):
+        async def decisions(_, batch, state, instructions, route, *, trace, audit=None):
             return {
-                key: (
-                    metadata["file"] in ("mid.py", "high.py"),
-                    confidence[metadata["file"]],
-                    route["model"],
+                key: Decision(
+                    trace.file in ("mid.py", "high.py"),
+                    confidence[trace.file],
+                    route.model,
                 )
                 for key in instructions
             }
 
-        async def candidates(_, batch, pair, route, *, audit=None):
-            return [LineRange(start=2, end=2)], route["model"]
+        async def candidates(_, batch, candidate, route, *, trace, audit=None):
+            return [LineRange(start=2, end=2)], route.model
 
         traces = {}
         with (
@@ -1726,11 +1726,18 @@ class GatewayTest(unittest.TestCase):
             "nllint_gateway.reviewer_prompt_optimization.optimize_reviewer_prompt",
             new_callable=AsyncMock,
         ) as optimize:
-            optimize.return_value = {
-                "instructions": "candidate",
-                "test_baseline": 0,
-                "test_candidate": 1,
-            }
+            optimize.return_value = ReviewerPromptResult(
+                instructions="candidate",
+                baseline_instructions="",
+                validation_baseline=0,
+                validation_candidate=1,
+                validation_count=10,
+                test_baseline=0,
+                test_candidate=1,
+                test_count=10,
+                model="mock",
+                reflection_model="mock",
+            )
             request = self.json(
                 client.post(
                     "/v1/reviewer-prompt-optimizations", headers=key, json=body
@@ -1741,7 +1748,7 @@ class GatewayTest(unittest.TestCase):
             self.assertEqual(status["items"][0]["result"]["instructions"], "candidate")
             call = optimize.await_args
             assert call is not None
-            examples = call.args[0]["examples"]
+            examples = call.args[0].examples.model_dump()
             self.assertEqual(
                 {split: len(items) for split, items in examples.items()}, counts
             )

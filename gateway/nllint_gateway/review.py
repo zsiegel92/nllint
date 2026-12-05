@@ -502,7 +502,9 @@ async def read_run(run_id: int, principal: Principal, services: ReviewServices):
         **review_cell(row, labels),
         **dict(source),
         "ranges": ranges,
-        "effective_ranges": effective.get(run_id, []),
+        "effective_ranges": [
+            region.model_dump() for region in effective.get(run_id, [])
+        ],
         "langfuse_url": langfuse_url,
     }
 
@@ -547,14 +549,14 @@ async def provider_requests(run_id: int, request: Request):
     return {
         "settings_version_id": snapshot["id"],
         "settings_version": snapshot["version"],
-        "settings": {
-            kind: {
-                key: route[key]
-                for key in ("base_url", "model", "service_tier")
-                if key in route
-            }
-            for kind, route in settings.items()
-        },
+        "settings": settings.model_dump(
+            mode="json",
+            include={
+                "decision": {"base_url", "model"},
+                "ranges": {"base_url", "model", "service_tier"},
+            },
+            exclude_unset=True,
+        ),
         "requests": requests,
     }
 

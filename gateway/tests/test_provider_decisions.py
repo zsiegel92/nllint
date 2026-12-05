@@ -1,42 +1,88 @@
+import json
 from contextlib import nullcontext
 from unittest import IsolatedAsyncioTestCase
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import Mock
 
 import httpx
 
-from nllint_gateway.providers import IncompleteDecisionResponse, Providers
+from nllint_gateway.provider_requests import (
+    AdjudicationState,
+    CandidateSnippet,
+    SourceFile,
+)
+from nllint_gateway.providers import (
+    AdjudicationTrace,
+    Decision,
+    IncompleteDecisionResponse,
+    Providers,
+)
+from nllint_gateway.routing import ProviderRoute
 
 
 class ProviderDecisionsTest(IsolatedAsyncioTestCase):
     async def test_response_must_answer_every_requested_question(self):
         provider = Providers.__new__(Providers)
         provider.observation = Mock(return_value=nullcontext())
-        request = httpx.Request("POST", "https://example.test/v1/systemone")
-        provider.post = AsyncMock(
-            side_effect=[
-                httpx.Response(200, request=request, json={"answers": {}}),
-                httpx.Response(
-                    200,
-                    request=request,
-                    json={
-                        "answers": {
-                            "requested": {"choice": "yes", "confidence": 0.9},
-                            "extra": {"choice": "no", "confidence": 0.7},
-                        }
-                    },
-                ),
+        responses = iter(
+            [
+                {"answers": {}},
+                {
+                    "answers": {
+                        "requested": {"choice": "yes", "confidence": 0.9},
+                        "extra": {"choice": "no", "confidence": 0.7},
+                    }
+                },
             ]
         )
+
+        def reply(request: httpx.Request):
+            self.assertEqual(str(request.url), "https://example.test/v1/systemone")
+            self.assertEqual(request.headers["Authorization"], "Bearer mock")
+            self.assertEqual(
+                json.loads(request.content),
+                {
+                    "model": "test",
+                    "state": {
+                        "file": {"source": "print(1)"},
+                        "rule": "Test rule",
+                        "project_instructions": "",
+                        "candidates": {
+                            "1": {"start": 1, "end": 1, "snippet": "print(1)"}
+                        },
+                    },
+                    "questions": {
+                        "requested": {
+                            "type": "choice",
+                            "instructions": "Review this file.",
+                            "criteria": {
+                                "yes": "The supplied code contains an instance of the stated violation.",
+                                "no": "The supplied code does not contain an instance of the stated violation.",
+                            },
+                        },
+                    },
+                },
+            )
+            return httpx.Response(200, json=next(responses))
+
         args = (
             "batch",
-            {},
+            AdjudicationState(
+                file=SourceFile(source="print(1)"),
+                rule="Test rule",
+                project_instructions="",
+                candidates={"1": CandidateSnippet(start=1, end=1, snippet="print(1)")},
+            ),
             {"requested": "Review this file."},
-            "file",
-            {},
-            {"model": "test"},
+            ProviderRoute(
+                base_url="https://example.test", model="test", api_key="mock"
+            ),
         )
-        with self.assertRaises(IncompleteDecisionResponse):
-            await provider.decisions(*args)
-        self.assertEqual(
-            await provider.decisions(*args), {"requested": (True, 0.9, "test")}
-        )
+        trace = AdjudicationTrace(file="test.py", rule="test.md", pair_id=1)
+        async with httpx.AsyncClient(transport=httpx.MockTransport(reply)) as http:
+            provider.http = http
+            with self.assertRaises(IncompleteDecisionResponse):
+                await provider.decisions(*args, trace=trace)
+            self.assertEqual(
+                await provider.decisions(*args, trace=trace),
+                {"requested": Decision(True, 0.9, "test")},
+            )
