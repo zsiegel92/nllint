@@ -87,7 +87,7 @@ function markerState(range: Range): keyof typeof markerLabels {
 }
 
 export type ReviewDecision = {
-  name: string; decision: Label; confidence?: number | null; text?: string;
+  name: string; decision: Label; confidence?: number | null; text?: string; reason?: string;
 };
 
 function rangeDecisions({cell, range}: Marker): ReviewDecision[] {
@@ -97,7 +97,8 @@ function rangeDecisions({cell, range}: Marker): ReviewDecision[] {
   return [
     {name: 'Pipeline', decision: checked?.model_decision ?? (pipelineMissed ? false : null),
       confidence: checked?.confidence, text: pipelineMissed ? 'No flagged range' : checked?.model_decision == null ? 'Unchecked' : undefined},
-    {name: 'MCP', decision: mcp?.annotation ?? null, confidence: mcp?.labeler_identity?.confidence},
+    {name: 'MCP', decision: mcp?.annotation ?? null, confidence: mcp?.labeler_identity?.confidence,
+      reason: mcp?.labeler_identity?.reason},
     ...cell.agentic_labels.map(agent => {
       const decision = agent.ranges.some(item => item.start === range.start && item.end === range.end);
       return {name: agent.labeler_identity.name ?? 'Hosted agent', decision, text: decision ? undefined : 'No flagged range'};
@@ -107,12 +108,12 @@ function rangeDecisions({cell, range}: Marker): ReviewDecision[] {
 
 export function ReviewDecisions({decisions}: {decisions: ReviewDecision[]}) {
   return <dl className="review-decisions">
-    {decisions.map(({name, decision, confidence, text}, index) => <div key={index}>
+    {decisions.map(({name, decision, confidence, text, reason}, index) => <div key={index}>
       <dt>{name}</dt>
       <dd><span className={`badge ${decision === null ? 'neutral' : decision ? 'violation' : 'clear'}`}>
         {text ?? (decision === null ? 'No result' : label(decision))}
         {confidence != null && ` · ${probability(confidence)}`}
-      </span></dd>
+      </span>{reason && <p>{reason}</p>}</dd>
     </div>)}
   </dl>;
 }

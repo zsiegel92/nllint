@@ -17,6 +17,7 @@ The gateway serves an interactive REST reference at `/docs` and its OpenAPI docu
 
 | Action | REST | MCP |
 | --- | --- | --- |
+| Find project names | `GET /v1/projects` | `list_projects` |
 | Search traces | `POST /v1/traces/search` | `search_traces(query)` |
 | Read the saved file | `GET /v1/traces/{trace_id}/source` | `read_source` |
 | Read one rule run | `GET /v1/runs/{run_id}` | `read_run` |
@@ -47,6 +48,8 @@ Set `decision` to `true` for a violation, `false` for no violation, or `null` to
 
 MCP writes have bot attribution. REST defaults to bot attribution for bearer-key requests. Bot writes return a conflict if they would replace a human or legacy annotation, or if a negative file decision would suppress a human or legacy confirmed range. The gateway records the write channel and signs browser annotations.
 
+Interactive MCP reviewers should follow relevant definitions, callers, tests, and schema in the checkout. Consult Git history when it explains the design or helps find the traced revision. The saved source and rule determine the annotation target. Verify that any evidence from the checkout applies to that revision, and include the evidence behind your judgment in `identity.reason`. Related traces can supply context when a checkout is unavailable.
+
 ## Get a second opinion and compare rule revisions
 
 - Create or update a named OpenRouter labeler with `POST /v1/agentic-labelers` or `configure_labeler`. Use `GET /v1/agentic-labelers` or `list_labelers` to find its ID.
@@ -58,10 +61,10 @@ MCP writes have bot attribution. REST defaults to bot attribution for bearer-key
 
 ## Accelerated annotation
 
-1. Use `request_agent_annotations` to queue a low-confidence sample, for example `{"request":{"labeler_id":5,"sample":{"project":"demo","limit":10},"below_confidence":0.65}}`. Poll `agent_annotation_request` with the returned ID.
-2. Call `accelerated_annotation_candidates` with `{"query":{"project":"demo","request_id":123}}` to find completed disagreements from that request. Omit `request_id` to search saved hosted results across requests. Candidates are exact ranges with no current annotation, ordered by descending pipeline file-check confidence. Advance `offset` by `limit` when `more` is true.
-3. Call `read_run` with the candidate's `run_id` to read source, the rule, and all decisions and ranges. Use `pair_id`, `start_line`, and `end_line` to submit an independent judgment through `annotate_range`.
-4. Call `accelerated_annotation_candidates` with `{"query":{"project":"demo","reviewer":"human"}}` to preview the human queue and get `human_review_url`. This link opens Accelerated annotation with the project selected.
+1. Call `sample_annotation_candidates` with `{"sample":{"project":"demo"}}`. The REST equivalent is `POST /v1/annotation-batches` with `{"project":"demo"}`. Both queue up to eight completed runs in ascending confidence order, using the built-in labeler by default. Set `limit`, `below_confidence`, `labeler_id`, `path`, `rule`, or `key_id` to adjust the sample. Reuse an optional `idempotency_key` UUID when retrying the same submission.
+2. Call `annotation_batch` with `{"request_id":123,"wait_seconds":15}` or `GET /v1/annotation-batches/123?wait_seconds=15`. The response includes batch counts, a candidate preview, and `human_review_url` for this batch. `wait_seconds` defaults to zero and allows up to 20 seconds. Query again with the same ID if `done` is false. Use `agent_annotation_request` for full verdicts and per-run errors.
+3. For agent review, call `accelerated_annotation_candidates` with `{"query":{"request_id":123}}`. It returns exact unannotated ranges where the hosted reviewer disagrees with the pipeline. Advance `offset` by `limit` when `more` is true. Call `read_run` for the source and rule, then use `pair_id`, `start_line`, and `end_line` to submit an independent judgment through `annotate_range`. Use `require_unannotated: true` to guard against a concurrent annotation. Include a short explanation in `identity.reason` for the human reviewer.
+4. Share the batch's `human_review_url` for handoff. To browse across batches, call `accelerated_annotation_candidates` with `{"query":{"project":"demo","reviewer":"human"}}`.
 
 For REST, send the query object to `POST /v1/accelerated-annotation/search`. It accepts the same project, key, rule, path, source, split, and confidence filters as trace search. Pass `reviewer: "human"` to use the same queue as the browser. Human candidates are exact ranges where at least one agent disagrees with the pipeline. A completed hosted review that omits a pipeline-positive range counts as a negative verdict for that range. Filter with `disagreement` using `both`, `mcp-only`, or `hosted-only`. The default `leverage` sort uses that order and breaks ties by descending file-check confidence. You can also sort by `confidence-desc`, `confidence-asc`, or `newest`.
 

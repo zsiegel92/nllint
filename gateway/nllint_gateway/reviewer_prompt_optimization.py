@@ -57,7 +57,7 @@ async def queue_reviewer_prompt_optimization(
     body: ReviewerPromptOptimization, actor: Principal, services: ReviewServices
 ):
     async with services.db.tenant(actor.user_id) as conn:
-        labeler = await agent_queue.get_labeler(conn, body.labeler_id)
+        labeler = await agentic.get_labeler(conn, body.labeler_id, for_update=True)
         rows = await alignment.human_references(conn, body)
         if not alignment.readiness(rows)["ready"]:
             raise HTTPException(

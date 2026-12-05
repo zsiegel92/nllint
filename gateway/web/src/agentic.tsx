@@ -60,14 +60,14 @@ export function AgentRequestResults({request, reviewLink}: {
   </table></div>;
 }
 
-export function useAgentRequest(api: Api, id: number | null, refresh: () => void, onError: (message: string) => void) {
+export function useAgentRequest(api: Api, id: number | null, refresh: () => void, onError: (message: string) => void, includeItems = true) {
   const [status, setStatus] = useState<AgentRequest>();
   useEffect(() => {
     if (id === null) return;
     let active = true;
     let timer: number;
     function poll() {
-      api.json(`/agent-requests/${id}`, agentRequestSchema).then(next => {
+      api.json(`/agent-requests/${id}?include_items=${includeItems}`, agentRequestSchema).then(next => {
         if (!active) return;
         setStatus(next);
         if (next.done) refresh();
@@ -79,6 +79,6 @@ export function useAgentRequest(api: Api, id: number | null, refresh: () => void
     }
     poll();
     return () => {active = false; window.clearTimeout(timer);};
-  }, [api, id, refresh, onError]);
+  }, [api, id, includeItems, refresh, onError]);
   return status?.id === id ? status : undefined;
 }

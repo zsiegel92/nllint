@@ -1,9 +1,10 @@
 import type {z} from 'zod';
 import {candidatePageSchema} from './api-schemas';
 import {parseAsInteger, parseAsString, parseAsStringLiteral, useQueryStates} from 'nuqs';
-import {useEffect, useRef, useState} from 'react';
+import {useCallback, useEffect, useRef, useState} from 'react';
 import {Link} from 'react-router';
 import {probability} from './api';
+import {useAgentRequest} from './agentic';
 import type {Api, Key, Labeler, Project, Run} from './api';
 import {languageForPath, RuleDefinition} from './code';
 import {SourceReview} from './source-review';
@@ -30,6 +31,7 @@ const reviewFilters = {
   key: parseAsInteger,
   rules: navigation.rules,
   filterAgent: navigation.filterAgent,
+  agentRequest: navigation.agentRequest,
   disagreement: parseAsStringLiteral(disagreementOptions.map(option => option.value)),
   sort: parseAsStringLiteral(sortOptions.map(option => option.value)).withDefault('leverage'),
 };
@@ -45,17 +47,25 @@ function candidateKey(candidate: Candidate) {
 export function AcceleratedAnnotation({api, projects, keys, labelers, onError}: {
   api: Api; projects: Project[]; keys: Key[]; labelers: Labeler[]; onError: (message: string) => void;
 }) {
-  const [{project, key, rules, filterAgent, disagreement, sort}, setFilters] =
+  const [{project, key, rules, filterAgent, agentRequest, disagreement, sort}, setFilters] =
     useQueryStates(reviewFilters, {history: 'push'});
+  const [requestRevision, setRequestRevision] = useState(0);
+  const refreshAfterRequest = useCallback(() => setRequestRevision(value => value + 1), []);
+  const request = useAgentRequest(api, agentRequest, refreshAfterRequest, onError, false);
   const scope = new URLSearchParams();
   if (project) scope.set('project', project);
   if (key !== null) scope.set('key_id', String(key));
   const search = JSON.stringify({
-    reviewer: 'human', project, key_id: key, rule_version: rules, agent_labeler_id: filterAgent, disagreement, sort,
+    reviewer: 'human', project, key_id: key, rule_version: rules, agent_labeler_id: filterAgent,
+    request_id: agentRequest, disagreement, sort,
   });
 
   return <>
     <div className="page-heading"><h1>Accelerated annotation</h1></div>
+    {agentRequest !== null && <div className="matrix-bar">
+      <span role="status">Request #{agentRequest}{request ? ` · ${request.counts.completed} completed · ${request.counts.pending} pending${request.counts.failed ? ` · ${request.counts.failed} failed` : ''}` : ' · Loading status…'}</span>
+      <button className="quiet" type="button" onClick={() => void setFilters({agentRequest: null})}>Show all requests</button>
+    </div>}
     <Disclosure label="Review filters" defaultOpen={Boolean(project || key || rules.length || filterAgent || disagreement || sort !== 'leverage')}>
       <SelectTable>
         <SelectColumn label="Disagreement" clearable value={disagreement} options={[...disagreementOptions]}
@@ -72,11 +82,14 @@ export function AcceleratedAnnotation({api, projects, keys, labelers, onError}: 
           options={labelers.map(item => ({value: item.id, label: item.name}))} onChange={filterAgent => void setFilters({filterAgent})}/>
       </SelectTable>
     </Disclosure>
-    <AnnotationQueue key={search} api={api} search={search} onError={onError}/>
+    <AnnotationQueue key={search} api={api} search={search} onError={onError}
+      requestPending={agentRequest !== null && !request?.done} requestRevision={requestRevision}/>
   </>;
 }
 
-function AnnotationQueue({api, search, onError}: {api: Api; search: string; onError: (message: string) => void}) {
+function AnnotationQueue({api, search, onError, requestPending, requestRevision}: {
+  api: Api; search: string; onError: (message: string) => void; requestPending: boolean; requestRevision: number;
+}) {
   const [batch, setBatch] = useState<CandidatePage>();
   const [offset, setOffset] = useState(0);
   const [revision, setRevision] = useState(0);
@@ -94,7 +107,7 @@ function AnnotationQueue({api, search, onError}: {api: Api; search: string; onEr
       .then(result => {if (active) setBatch(result);})
       .catch(error => {if (active) {setFailed(true); onError(error.message);}});
     return () => {active = false;};
-  }, [api, offset, onError, revision, search]);
+  }, [api, offset, onError, requestRevision, revision, search]);
 
   useEffect(() => {
     if (!candidate && batch?.more) {
@@ -137,7 +150,7 @@ function AnnotationQueue({api, search, onError}: {api: Api; search: string; onEr
       error={sourceError} busy={busy} onSave={save}/>
       : failed ? <p className="empty">Could not load review candidates.</p>
       : !batch || batch.more ? <p className="empty" role="status">Loading review queue…</p>
-      : <p className="empty" role="status">No eligible disagreements remaining.</p>}
+      : <p className="empty" role="status">{requestPending ? 'Waiting for the hosted reviewer…' : 'No eligible disagreements remaining.'}</p>}
     <div className="annotation-actions" ref={actions} tabIndex={-1} role="group" aria-label="Annotate or skip" onKeyDown={event => {
       if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || event.repeat || !run || busy) return;
       if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
@@ -180,7 +193,8 @@ function AnnotationCard({candidate, run, error, busy, onSave}: {
           onDecisionSwipe={onSave} regionDecisions={[
             {name: 'Pipeline', decision: candidate.pipeline_decision, confidence: checked?.confidence,
               text: !candidate.pipeline_decision && checked?.model_decision == null ? 'No flagged range' : undefined},
-            {name: 'MCP', decision: candidate.mcp_decision},
+            {name: 'MCP', decision: candidate.mcp_decision,
+              reason: candidate.mcp_decision === null ? undefined : checked?.labeler_identity?.reason},
             {name: candidate.hosted_labeler_name ?? 'Hosted agent', decision: candidate.hosted_decision,
               text: candidate.hosted_decision === false ? 'No flagged range' : undefined},
           ]}/>

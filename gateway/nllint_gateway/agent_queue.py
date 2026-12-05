@@ -15,7 +15,7 @@ from .auth import Principal
 from .contracts import Strict
 from .db import claim_worker_slot, notify_work
 from .services import ReviewServices, principal_for, services_for
-from .trace_search import PIPELINE_DIFFERENCE, TraceSearch, search_rows
+from .trace_search import PIPELINE_DIFFERENCE, TraceSearch, sample_runs
 
 router = APIRouter()
 LOG = logging.getLogger(__name__)
@@ -23,7 +23,9 @@ MAX_RUNS = 250
 
 
 class AgentRequest(Strict):
-    labeler_id: int = Field(ge=1)
+    labeler_id: int | None = Field(
+        default=None, ge=1, description="Defaults to the built-in reviewer."
+    )
     idempotency_key: UUID | None = Field(
         default=None,
         description="Reuse this UUID with the same request after a timeout.",
@@ -70,10 +72,11 @@ async def create_request(
 ):
     async with services.db.tenant(actor.user_id) as conn:
         # Serialize sample selection for this labeler against other requests.
-        labeler = await get_labeler(conn, body.labeler_id)
+        labeler = await agentic.get_labeler(conn, body.labeler_id, for_update=True)
         fingerprint = None
         if body.idempotency_key is not None:
             spec = body.model_dump(mode="json", exclude={"idempotency_key"})
+            spec["labeler_id"] = labeler.id
             fingerprint = sha256(json.dumps(spec, sort_keys=True).encode()).hexdigest()
             previous = await conn.fetchrow(
                 """SELECT j.id,j.request_fingerprint,ARRAY(
@@ -81,7 +84,7 @@ async def create_request(
                         WHERE i.request_id=j.id ORDER BY i.position
                     ) AS run_ids
                     FROM agent_requests j WHERE j.labeler_id=$1 AND j.idempotency_key=$2""",
-                body.labeler_id,
+                labeler.id,
                 body.idempotency_key,
             )
             if previous is not None:
@@ -91,18 +94,19 @@ async def create_request(
                     )
                 return {
                     "id": previous["id"],
+                    "labeler_id": labeler.id,
                     "run_ids": previous["run_ids"],
                     "total": len(previous["run_ids"]),
                 }
         if body.sample is not None:
-            rows = await search_rows(
+            rows = await sample_runs(
                 conn,
                 body.sample,
-                sample_labeler=body.labeler_id,
+                labeler_id=labeler.id,
                 below=body.below_confidence,
-                sample_trace_ids=body.sample_trace_ids,
-                sample_priority_trace_ids=body.sample_priority_trace_ids,
-                sample_all_on_page=body.sample_all_on_page,
+                trace_ids=body.sample_trace_ids,
+                priority_trace_ids=body.sample_priority_trace_ids,
+                all_on_page=body.sample_all_on_page,
             )
             ids = [row["id"] for row in rows]
         else:
@@ -120,17 +124,6 @@ async def create_request(
             idempotency_key=body.idempotency_key,
             request_fingerprint=fingerprint,
         )
-
-
-async def get_labeler(conn, labeler_id: int) -> agentic.LabelerSnapshot:
-    labeler = await conn.fetchrow(
-        """SELECT id,name,model,max_tool_calls,instructions,configured_via,reasoning_effort
-        FROM agentic_labelers WHERE id=$1 AND deleted_at IS NULL FOR UPDATE""",
-        labeler_id,
-    )
-    if labeler is None:
-        raise HTTPException(404, "Agent labeler not found")
-    return agentic.LabelerSnapshot.model_validate(dict(labeler))
 
 
 async def enqueue(
@@ -167,13 +160,20 @@ async def enqueue(
         await notify_work(conn, "agent", [(request_id, i) for i in range(len(ids))])
     return {
         "id": request_id,
+        "labeler_id": labeler.id,
         "run_ids": [run_id for run_id in ids if run_id is not None],
         "total": len(ids),
     }
 
 
 async def get_request(
-    request_id, actor, services, *, disagreements_only=False, cancel=False
+    request_id,
+    actor,
+    services,
+    *,
+    disagreements_only=False,
+    cancel=False,
+    include_items=True,
 ):
     async with services.db.tenant(actor.user_id, readonly=not cancel) as conn:
         request = await conn.fetchrow(
@@ -194,9 +194,10 @@ async def get_request(
                 request_id,
             )
         rows = await conn.fetch(
-            """SELECT i.run_id,i.status,i.result::text,r.batch_id AS trace_id,f.file_path,tr.rule_id,q.confidence AS file_confidence
+            """SELECT i.run_id,i.status,CASE WHEN $3 THEN i.result::text END AS result,
+                      r.batch_id AS trace_id,f.file_path,tr.rule_id,q.confidence AS file_confidence
             FROM agent_request_items i
-            LEFT JOIN runs r ON r.id=i.run_id
+            LEFT JOIN runs r ON $3 AND r.id=i.run_id
             LEFT JOIN file_rules f ON f.id=r.pair_id
             LEFT JOIN trace_runs tr ON tr.run_id=r.id AND tr.trace_id=r.batch_id
             LEFT JOIN questions q ON q.run_id=r.id AND q.stage='file'
@@ -204,11 +205,14 @@ async def get_request(
             ORDER BY CASE WHEN $2 THEN q.confidence END DESC NULLS LAST,i.position""",
             request_id,
             disagreements_only,
+            include_items,
         )
     counts = dict.fromkeys(("pending", "completed", "failed", "cancelled"), 0)
     items = []
     for row in rows:
         counts[row["status"]] += 1
+        if not include_items:
+            continue
         result = json.loads(row["result"]) if row["result"] else None
         if not disagreements_only or (result and result.get("pipeline_disagrees")):
             items.append({**dict(row), "result": result})
@@ -226,12 +230,18 @@ async def submit(body: AgentRequest, request: Request):
 
 
 @router.get("/agent-requests/{request_id}")
-async def status(request_id: int, request: Request, disagreements_only: bool = False):
+async def status(
+    request_id: int,
+    request: Request,
+    disagreements_only: bool = False,
+    include_items: bool = True,
+):
     return await get_request(
         request_id,
         principal_for(request),
         services_for(request.app),
         disagreements_only=disagreements_only,
+        include_items=include_items,
     )
 
 

@@ -1,6 +1,7 @@
 import json
 from collections import defaultdict
 from typing import Literal
+from urllib.parse import urlencode
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
@@ -93,7 +94,15 @@ async def revoke_key(key_id: int, request: Request):
 
 @router.get("/projects")
 async def projects(request: Request, key_id: int | None = None):
-    async with request_db(request, readonly=True) as conn:
+    return await list_projects(
+        principal_for(request), services_for(request.app), key_id
+    )
+
+
+async def list_projects(
+    principal: Principal, services: ReviewServices, key_id: int | None = None
+):
+    async with services.db.tenant(principal.user_id, readonly=True) as conn:
         return [
             dict(row)
             for row in await conn.fetch(
@@ -409,6 +418,19 @@ async def find_accelerated(
         ],
         "more": len(rows) > body.limit,
     }
+
+
+def human_review_url(
+    settings: Settings, *, project: str | None = None, request_id: int | None = None
+):
+    origin = settings.nllint_dev_ui_url or settings.nllint_app_url
+    scope = {}
+    if project is not None:
+        scope["project"] = project
+    if request_id is not None:
+        scope["agentRequest"] = str(request_id)
+    query = "?" + urlencode(scope) if scope else ""
+    return f"{origin.rstrip('/')}/accelerated-annotation{query}"
 
 
 @router.get("/traces/{trace_id}/source")

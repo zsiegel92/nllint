@@ -1493,7 +1493,8 @@ class GatewayTest(unittest.TestCase):
 
         sample = {
             "labeler_id": labeler_id,
-            "sample": {"project": project, "limit": 2},
+            "project": project,
+            "limit": 2,
             "below_confidence": 0.65,
             "idempotency_key": "d85df769-c397-44df-af80-e435ee5864ef",
         }
@@ -1511,12 +1512,41 @@ class GatewayTest(unittest.TestCase):
             ),
         ):
             request = mcp_tool(
-                "request_agent_annotations",
-                {"request": sample},
+                "sample_annotation_candidates",
+                {"sample": sample},
             )
             self.assertEqual(
                 request["run_ids"],
                 [traces[path]["run_id"] for path in ("low.py", "mid.py")],
+            )
+            self.assertEqual(
+                request["human_review_url"],
+                f"http://127.0.0.1/accelerated-annotation?agentRequest={request['id']}",
+            )
+            batch = mcp_tool(
+                "annotation_batch",
+                {"request_id": request["id"], "wait_seconds": 10, "limit": 1},
+            )
+            self.assertTrue(batch["done"])
+            self.assertEqual(
+                batch["counts"],
+                {"completed": 2, "pending": 0, "failed": 0, "cancelled": 0},
+            )
+            self.assertEqual(batch["human_review_url"], request["human_review_url"])
+            self.assertEqual(len(batch["candidates"]), 1)
+            self.assertTrue(batch["more"])
+            compact = self.json(
+                client.get(f"/api/agent-requests/{request['id']}?include_items=false")
+            )
+            self.assertEqual(compact["counts"], batch["counts"])
+            self.assertEqual(compact["items"], [])
+            self.assertEqual(
+                batch,
+                self.json(
+                    client.get(
+                        f"/v1/annotation-batches/{request['id']}?limit=1", headers=key
+                    )
+                ),
             )
             status = self.wait_for_request(
                 client, key, request["id"], disagreements_only=True
@@ -1525,16 +1555,36 @@ class GatewayTest(unittest.TestCase):
                 [item["file_path"] for item in status["items"]], ["mid.py", "low.py"]
             )
             self.assertEqual(
-                request, mcp_tool("request_agent_annotations", {"request": sample})
+                request,
+                self.json(
+                    client.post("/v1/annotation-batches", headers=key, json=sample), 202
+                ),
             )
             self.assertEqual(
                 client.post(
-                    "/v1/agent-requests",
+                    "/v1/annotation-batches",
                     headers=key,
                     json={**sample, "below_confidence": 0.95},
                 ).status_code,
                 409,
             )
+
+        projects = self.json(client.get("/v1/projects", headers=key))
+        self.assertEqual(projects, mcp_tool("list_projects", {})["result"])
+        self.assertIn(project, [entry["name"] for entry in projects])
+        built_in = next(
+            labeler
+            for labeler in mcp_tool("list_labelers", {})["result"]
+            if labeler["built_in"]
+        )
+        empty = mcp_tool(
+            "sample_annotation_candidates",
+            {"sample": {"project": project, "path": "missing-test-file"}},
+        )
+        self.assertEqual((empty["total"], empty["labeler_id"]), (0, built_in["id"]))
+        empty_batch = mcp_tool("annotation_batch", {"request_id": empty["id"]})
+        self.assertTrue(empty_batch["done"])
+        self.assertEqual(empty_batch["candidates"], [])
 
         query = {"project": project, "request_id": request["id"]}
         tool = "accelerated_annotation_candidates"
@@ -1569,6 +1619,8 @@ class GatewayTest(unittest.TestCase):
                     "start": line,
                     "end": line,
                     "decision": decision,
+                    "require_unannotated": True,
+                    "identity": {"reason": "Independent review of this test range."},
                 },
             )
         remaining = mcp_tool(tool, {"query": query})["candidates"]
@@ -1619,6 +1671,24 @@ class GatewayTest(unittest.TestCase):
             ["mid.py", "mid.py", "low.py", "low.py"],
         )
         pair_id = traces["low.py"]["pair_id"]
+        read = mcp_tool("read_run", {"run_id": traces["low.py"]["run_id"]})
+        checked = next(row for row in read["ranges"] if row["start"] == row["end"] == 1)
+        self.assertEqual(
+            checked["labeler_identity"]["reason"],
+            "Independent review of this test range.",
+        )
+        overwrite = {
+            "start": 1,
+            "end": 1,
+            "decision": False,
+            "require_unannotated": True,
+        }
+        self.assertEqual(
+            client.put(
+                f"/v1/pairs/{pair_id}/range", headers=key, json=overwrite
+            ).status_code,
+            409,
+        )
         annotation = f"/api/pairs/{pair_id}/range"
         body = {"start": 1, "end": 1, "decision": False, "expected_mcp_decision": True}
         self.json(client.put(annotation, headers=UI, json=body))

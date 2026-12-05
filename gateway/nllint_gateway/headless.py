@@ -10,6 +10,7 @@ from . import (
     agent_queue,
     agentic,
     alignment,
+    annotation_workflow,
     evaluation,
     review,
     reviewer_prompt_optimization,
@@ -21,6 +22,9 @@ from .services import principal_for, request_db, services_for
 
 router = APIRouter(prefix="/v1", dependencies=[Depends(client_key)])
 
+router.add_api_route(
+    "/projects", review.projects, methods=["GET"], tags=["Trace review"]
+)
 router.add_api_route(
     "/traces/search",
     review.search_traces,
@@ -171,6 +175,7 @@ router.add_api_route(
 )
 
 router.include_router(agent_queue.router, tags=["Agent labelers"])
+router.include_router(annotation_workflow.router)
 router.include_router(alignment.router, tags=["Evaluation sets"])
 router.include_router(reviewer_prompt_optimization.router, tags=["Agent labelers"])
 

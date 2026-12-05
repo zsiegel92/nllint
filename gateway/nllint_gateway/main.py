@@ -20,6 +20,7 @@ from . import (
     agent_queue,
     agentic,
     alignment,
+    annotation_workflow,
     auth,
     evaluation,
     headless,
@@ -141,6 +142,7 @@ def create_app(dispatch: DispatchJobs | None = None) -> FastAPI:
     app.include_router(agentic.router)
     for router in (
         agent_queue.router,
+        annotation_workflow.router,
         alignment.router,
         reviewer_prompt_optimization.router,
     ):

@@ -13,7 +13,7 @@ export const identitySchema = z.object({
   type: z.enum(['HUMAN', 'BOT']), origin: z.string(), invoked_via: z.string().optional(),
   configured_via: z.string().optional(), harness_version: z.string().optional(),
   name: z.string().optional(), model: z.string().optional(), user_id: count.optional(),
-  confidence: confidence.optional(),
+  confidence: confidence.optional(), reason: z.string().optional(),
 });
 export const labelerSchema = z.object({
   id, name: z.string(), model: z.string(), max_tool_calls: count, instructions: z.string(),

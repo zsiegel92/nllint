@@ -41,6 +41,23 @@ class LabelerSnapshot(Labeler):
     configured_via: str | None = None
 
 
+async def get_labeler(conn, labeler_id: int | None, *, for_update: bool = False):
+    lock = "FOR UPDATE" if for_update else ""
+    row = await conn.fetchrow(
+        f"""SELECT id,name,model,max_tool_calls,instructions,configured_via,reasoning_effort
+            FROM agentic_labelers WHERE deleted_at IS NULL
+              AND (id=$1 OR ($1 IS NULL AND built_in))
+            ORDER BY id LIMIT 1 {lock}""",
+        labeler_id,
+    )
+    if row is None:
+        detail = "No built-in reviewer is available. Choose a saved labeler ID."
+        if labeler_id is not None:
+            detail = "Agent labeler not found"
+        raise HTTPException(404, detail)
+    return LabelerSnapshot.model_validate(dict(row))
+
+
 class Labeling(Strict):
     labeler_id: int = Field(ge=1)
 
@@ -211,16 +228,8 @@ async def run_labeler(
     run_id: int, labeler_id: int, principal: Principal, services: ReviewServices
 ):
     async with services.db.tenant(principal.user_id, readonly=True) as conn:
-        labeler = await conn.fetchrow(
-            """SELECT id,name,model,max_tool_calls,instructions,configured_via,reasoning_effort
-            FROM agentic_labelers WHERE id=$1 AND deleted_at IS NULL""",
-            labeler_id,
-        )
-    if labeler is None:
-        raise HTTPException(404, "Agentic labeler not found")
-    result, started_at = await evaluate_run(
-        run_id, LabelerSnapshot.model_validate(dict(labeler)), principal, services
-    )
+        labeler = await get_labeler(conn, labeler_id)
+    result, started_at = await evaluate_run(run_id, labeler, principal, services)
     async with services.db.tenant(principal.user_id) as conn:
         return await save_label(conn, run_id, result, started_at)
 

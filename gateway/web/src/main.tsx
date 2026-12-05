@@ -490,6 +490,7 @@ function Workspace({api, logout, section, project, traceId, models}: {
                       <span role="status">{agentStatus ? `Request #${agentStatus.id} · ${agentStatus.counts.completed} completed · ${agentStatus.counts.pending} pending${agentStatus.counts.failed ? ` · ${agentStatus.counts.failed} failed` : ''}${agentStatus.counts.cancelled ? ` · ${agentStatus.counts.cancelled} cancelled` : ''}` : `Loading request #${query.agentRequest}…`}</span>
                       {agentStatus && !agentStatus.done && <button type="button" disabled={stoppingAgent}
                         onClick={() => void stopAgentBatch()}>Cancel queued runs</button>}
+                      <Link to={gatewayQuery(sectionPaths.accelerated, {agentRequest: query.agentRequest})}>Review disagreements</Link>
                       {Boolean(agentStatus?.counts.failed) && <details><summary>Request errors</summary><ul>
                         {agentStatus?.items.filter(item => item.status === 'failed').map(item => <li key={item.run_id}>Run {item.run_id} · {item.result?.error}</li>)}
                       </ul></details>}

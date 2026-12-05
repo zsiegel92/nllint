@@ -2,7 +2,6 @@
 
 import asyncio
 from typing import Annotated, Any
-from urllib.parse import urlencode
 
 from fastapi import HTTPException
 from mcp.server.fastmcp import Context, FastMCP
@@ -13,6 +12,7 @@ from . import (
     agent_queue,
     agentic,
     alignment,
+    annotation_workflow,
     evaluation,
     review,
     reviewer_prompt_optimization,
@@ -35,8 +35,13 @@ def make_mcp(services: review.ReviewServices):
             "within a trace. Search by project and use matching_run_ids to find runs to inspect. "
             "Use the pair_id from read_run to annotate a file or range. Saved labeler results "
             "are second opinions. Explicit annotations can change CLI and editor diagnostics. "
-            "For accelerated annotation, queue a low-confidence sample with request_agent_annotations, "
-            "then use accelerated_annotation_candidates to find disagreements worth labeling. "
+            "Annotate the saved source against the saved rule. When a checkout is available, use "
+            "your workspace tools to inspect definitions, callers, tests, and Git history as needed "
+            "before judging. Verify that the context applies to the saved revision, and cite the "
+            "evidence that determined your verdict in identity.reason. Use related traces if you "
+            "lack a checkout. Leave unresolved cases for human review. "
+            "For accelerated annotation, use sample_annotation_candidates, then annotation_batch "
+            "to check progress and get a batch-specific human review link. "
             "Save an evaluation set to score later rule revisions against fixed answers."
         ),
     )
@@ -49,6 +54,11 @@ def make_mcp(services: review.ReviewServices):
         if not isinstance(actor, Principal) or actor.key_id is None:
             raise HTTPException(401, "Valid gateway API key required")
         return actor
+
+    @mcp.tool()
+    async def list_projects(ctx: Context) -> list[dict[str, Any]]:
+        """List your projects. Use their names as the project filter in trace and annotation tools."""
+        return await review.list_projects(principal(ctx), services)
 
     @mcp.tool()
     async def search_traces(query: TraceSearch, ctx: Context) -> dict[str, Any]:
@@ -64,21 +74,49 @@ def make_mcp(services: review.ReviewServices):
     ) -> dict[str, Any]:
         """Find ranges where the hosted reviewer disagrees with the pipeline, highest file-check confidence first.
 
-        Queue a low-confidence sample with request_agent_annotations, poll agent_annotation_request,
-        then pass the request_id here or search across completed results by project and labeler.
-        Use read_run on each run_id for source, rule and ranges before calling annotate_range
-        with the pair_id and candidate bounds. Then use reviewer="human" with the project to preview
-        the human disagreement queue. Share human_review_url to open that project's full queue.
+        Pass the ID from sample_annotation_candidates to focus on one batch, or search
+        completed results by project and labeler. For progress and a human handoff, use annotation_batch.
+        Use read_run for the saved source, rule, and bounds. Investigate relevant code in your
+        checkout, including callers and history when they clarify the rule. Use reviewer="human" to preview
+        the human disagreement queue. Share human_review_url to open the batch or project queue.
         """
         result = await review.find_accelerated(query, principal(ctx), services)
-        if query.reviewer == "human" and query.project:
-            settings = services.settings
-            origin = settings.nllint_dev_ui_url or settings.nllint_app_url
-            scope = urlencode({"project": query.project})
-            result["human_review_url"] = (
-                f"{origin.rstrip('/')}/accelerated-annotation?{scope}"
+        if query.reviewer == "human":
+            result["human_review_url"] = review.human_review_url(
+                services.settings, project=query.project, request_id=query.request_id
             )
         return result
+
+    @mcp.tool()
+    async def sample_annotation_candidates(
+        sample: annotation_workflow.AnnotationSample, ctx: Context
+    ) -> dict[str, Any]:
+        """Queue the lowest-confidence completed runs in a project for a hosted second opinion.
+
+        Defaults to up to eight runs and the built-in labeler. Skips runs already
+        reviewed or pending for that labeler configuration. Returns immediately with
+        an ID for annotation_batch. Reuse the same idempotency_key UUID on retry.
+        """
+        return await annotation_workflow.sample_candidates(
+            sample, principal(ctx), services
+        )
+
+    @mcp.tool()
+    async def annotation_batch(
+        request_id: int,
+        ctx: Context,
+        wait_seconds: annotation_workflow.WaitSeconds = 0,
+        limit: annotation_workflow.CandidateLimit = 8,
+    ) -> dict[str, Any]:
+        """Check a batch's counts and preview disputed ranges ready for human review.
+
+        Optionally wait up to 20 seconds for completion. If done is false, call again
+        with the same request ID. Share human_review_url for the full batch queue.
+        Use agent_annotation_request for per-run errors or full hosted verdicts.
+        """
+        return await annotation_workflow.batch_status(
+            request_id, principal(ctx), services, wait_seconds=wait_seconds, limit=limit
+        )
 
     @mcp.tool()
     async def read_source(trace_id: str, ctx: Context) -> dict[str, Any]:
@@ -87,7 +125,11 @@ def make_mcp(services: review.ReviewServices):
 
     @mcp.tool()
     async def read_run(run_id: int, ctx: Context) -> dict[str, Any]:
-        """Read a run by run_id. Returns the source, rule text, pipeline decisions, agent results, and current annotations."""
+        """Read saved source, rule text, pipeline decisions, agent results, and current annotations.
+
+        Use the saved revision for the annotation target. Inspect surrounding code, callers,
+        tests, and history in your checkout when they bear on the verdict.
+        """
         return await review.read_run(run_id, principal(ctx), services)
 
     @mcp.tool()
@@ -124,11 +166,14 @@ def make_mcp(services: review.ReviewServices):
         decision: bool | None,
         ctx: Context,
         identity: BotIdentity | None = None,
+        require_unannotated: bool = False,
     ) -> dict[str, bool | None]:
         """Annotate one range using pair_id and inclusive, one-based start and end lines.
 
         True confirms a violation, false rejects the range, and null clears the annotation.
-        Human and legacy annotations are protected from replacement.
+        Use require_unannotated for a first pass over shared candidates, and put
+        the reason for your verdict in identity.reason. Human and legacy annotations
+        are protected from replacement.
         """
         return await review.write_range_annotation(
             pair_id,
@@ -136,6 +181,7 @@ def make_mcp(services: review.ReviewServices):
                 start=start,
                 end=end,
                 decision=decision,
+                require_unannotated=require_unannotated,
                 labeler_type="BOT",
                 labeler_identity=identity,
             ),

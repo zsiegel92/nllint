@@ -100,10 +100,11 @@ class HumanIdentity(Strict):
 
 class BotIdentity(Strict):
     confidence: float | None = Field(default=None, ge=0, le=1)
-    type: Literal["BOT"]
+    type: Literal["BOT"] = "BOT"
     model: str | None = Field(default=None, max_length=200)
     harness_version: str | None = Field(default=None, max_length=120)
     name: str | None = Field(default=None, max_length=120)
+    reason: str | None = Field(default=None, min_length=1, max_length=1000)
 
 
 class Attribution(Strict):

@@ -71,13 +71,16 @@ def reviewer_matches(identity: str) -> str:
         {identity}->>'origin'=options.reviewer_origin)"""
 
 
-# Compare saved results with the labeler configuration that produced them.
-HOSTED_CONFIG_MATCH = """
-    a.labeler_identity->>'model'=l.model
-    AND coalesce(a.labeler_identity->>'instructions','')=l.instructions
-    AND (a.labeler_identity->>'max_tool_calls')::int=l.max_tool_calls
-"""
+def labeler_config_matches(snapshot: str) -> str:
+    return f"""(
+        {snapshot}->>'model'=l.model
+        AND coalesce({snapshot}->>'instructions','')=l.instructions
+        AND ({snapshot}->>'max_tool_calls')::int=l.max_tool_calls
+        AND ({snapshot}->>'reasoning_effort') IS NOT DISTINCT FROM l.reasoning_effort
+    )"""
 
+
+HOSTED_CONFIG_MATCH = labeler_config_matches("a.labeler_identity")
 
 PIPELINE_POSITIVE_RANGE = (
     "j.run_id=r.id AND j.stage='adjudication' AND j.decision AND q.decision"
@@ -416,16 +419,56 @@ def search_scope(search: TraceSearch, *, pipeline_only=False, exclude_test=False
     return eligible, args
 
 
+async def sample_runs(
+    conn,
+    search: TraceSearch,
+    *,
+    labeler_id: int,
+    below: float,
+    trace_ids: list[str],
+    priority_trace_ids: list[str],
+    all_on_page: bool,
+):
+    eligible, args = search_scope(search)
+    return await conn.fetch(
+        f"""
+        {OPTIONS}
+        SELECT r.id, q.confidence
+        FROM {TRACES} JOIN ({RUNS}) ON tr.trace_id=t.id
+        CROSS JOIN options
+        WHERE {TRACE_SCOPE} AND {SOURCE_SCOPE} AND ({eligible})
+        AND r.stage='ready' AND q.decision IS NOT NULL
+        AND ($17::double precision = 1 OR q.confidence < $17)
+        AND (cardinality($18::text[])=0 OR t.id=ANY($18::text[]))
+        AND NOT EXISTS (
+            SELECT 1 FROM agentic_labels a JOIN agentic_labelers l ON l.id=a.labeler_id
+            WHERE a.run_id=r.id AND a.labeler_id=$16 AND {HOSTED_CONFIG_MATCH}
+        )
+        AND NOT EXISTS (
+            SELECT 1 FROM agent_request_items i JOIN agent_requests j ON j.id=i.request_id
+            JOIN agentic_labelers l ON l.id=j.labeler_id
+            WHERE i.run_id=r.id AND i.status='pending' AND j.labeler_id=$16
+            AND {labeler_config_matches("j.labeler")}
+        )
+        GROUP BY r.id,q.confidence
+        ORDER BY bool_or(t.id=ANY($19::text[])) DESC,q.confidence ASC,r.id
+        LIMIT $5 OFFSET $6
+        """,
+        *args[:4],
+        None if all_on_page else search.limit,
+        *args[5:],
+        labeler_id,
+        below,
+        trace_ids,
+        priority_trace_ids,
+    )
+
+
 async def search_rows(
     conn,
     search: TraceSearch,
     *,
     pipeline_only=False,
-    sample_labeler=None,
-    below=1.0,
-    sample_trace_ids=(),
-    sample_priority_trace_ids=(),
-    sample_all_on_page=False,
     exclude_test=False,
 ):
     eligible, args = search_scope(
@@ -470,40 +513,6 @@ async def search_rows(
         WHERE {TRACE_SCOPE} AND scored.matching_run_ids IS NOT NULL
         ORDER BY {TRACE_SORTS[search.sort].order_by} LIMIT $5 OFFSET $6
         """
-    if sample_labeler is not None:
-        return await conn.fetch(
-            f"""
-            {OPTIONS}
-            SELECT r.id, q.confidence
-            FROM {TRACES} JOIN ({RUNS}) ON tr.trace_id=t.id
-            CROSS JOIN options
-            WHERE {TRACE_SCOPE} AND {SOURCE_SCOPE} AND ({eligible})
-            AND r.stage='ready' AND q.decision IS NOT NULL
-            AND ($17::double precision = 1 OR q.confidence < $17)
-            AND (cardinality($18::text[])=0 OR t.id=ANY($18::text[]))
-            AND NOT EXISTS (
-                SELECT 1 FROM agentic_labels a JOIN agentic_labelers l ON l.id=a.labeler_id
-                WHERE a.run_id=r.id AND a.labeler_id=$16 AND ({HOSTED_CONFIG_MATCH})
-            )
-            AND NOT EXISTS (
-                SELECT 1 FROM agent_request_items i JOIN agent_requests j ON j.id=i.request_id
-                JOIN agentic_labelers l ON l.id=j.labeler_id
-                WHERE i.run_id=r.id AND i.status='pending' AND j.labeler_id=$16
-                AND j.labeler->>'model'=l.model AND j.labeler->>'instructions'=l.instructions
-                AND (j.labeler->>'max_tool_calls')::int=l.max_tool_calls
-            )
-            GROUP BY r.id,q.confidence
-            ORDER BY bool_or(t.id=ANY($19::text[])) DESC,q.confidence ASC,r.id
-            LIMIT $5 OFFSET $6
-            """,
-            *args[:4],
-            None if sample_all_on_page else search.limit,
-            *args[5:],
-            sample_labeler,
-            below,
-            sample_trace_ids,
-            sample_priority_trace_ids,
-        )
     return await conn.fetch(sql, *args)
 
 
@@ -536,9 +545,7 @@ HOSTED_RESULTS = """
     SELECT a.labeler_id,a.ranges,a.labeler_identity FROM agentic_labels a
     WHERE $16::bigint IS NULL AND a.run_id=r.id
     UNION ALL
-    SELECT j.labeler_id,i.result->'ranges',i.result->'labeler_identity'
-    FROM agent_request_items i JOIN agent_requests j ON j.id=i.request_id
-    WHERE i.request_id=$16 AND i.run_id=r.id AND i.status='completed' AND i.result ? 'ranges'
+    SELECT a.labeler_id,a.ranges,a.labeler_identity FROM requested_reviews a WHERE a.run_id=r.id
 """
 # A completed hosted review reports all of its positive spans. An omitted span
 # is a negative hosted decision, whereas a missing review has no decision.
@@ -620,7 +627,12 @@ async def accelerated_rows(conn, query: AcceleratedSearch):
         order = ACCELERATED_SORTS["confidence-desc"]
     return await conn.fetch(
         f"""
-        {OPTIONS}, candidates AS (
+        {OPTIONS}, requested_reviews AS (
+            SELECT i.run_id,j.labeler_id,i.result->'ranges' AS ranges,
+                   i.result->'labeler_identity' AS labeler_identity
+            FROM agent_request_items i JOIN agent_requests j ON j.id=i.request_id
+            WHERE i.request_id=$16::bigint AND i.status='completed' AND i.result ? 'ranges'
+        ), candidates AS (
             SELECT t.id AS trace_id,t.file_path,t.created_at,p.name AS project,tr.rule_id,
                    f.rule_path,r.id AS run_id,f.id AS pair_id,q.confidence AS file_confidence,
                    (t.id=r.batch_id) AS original_trace,
@@ -632,6 +644,7 @@ async def accelerated_rows(conn, query: AcceleratedSearch):
             CROSS JOIN options
             {RANGE_COMPARISONS}
             WHERE {TRACE_SCOPE} AND {SOURCE_SCOPE} AND ({eligible})
+              AND ($16::bigint IS NULL OR r.id IN (SELECT run_id FROM requested_reviews))
               AND r.stage='ready' AND q.decision IS NOT NULL
               AND comparison.disagreement IS NOT NULL AND ({where})
               AND ($17::text IS NULL OR comparison.disagreement=$17)
