@@ -226,13 +226,6 @@ fn init(path: &Path) -> anyhow::Result<()> {
         "config path must end in .jsonc: {}",
         path.display()
     );
-    let old_path = path.with_extension("json");
-    ensure!(
-        !old_path.exists(),
-        "rename {} to {} before running init",
-        old_path.display(),
-        path.display()
-    );
     let root = path.parent().context("config path has no parent")?;
     let mut config = Config::default();
     config.rule_sets = vec![nllint::config::RuleSet {

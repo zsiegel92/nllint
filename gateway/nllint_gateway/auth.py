@@ -243,7 +243,6 @@ async def github_start(request: Request):
         "/api-keys",
         "/agentic-labelers",
         "/datasets",
-        "/eval-sets",
     } and not path.startswith(("/traces/", "/pipelines/", "/find-ranges/")):
         destination = "/"
     callback_host = urlsplit(settings.nllint_app_url).hostname

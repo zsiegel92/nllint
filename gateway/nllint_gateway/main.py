@@ -179,7 +179,6 @@ def create_app(dispatch: DispatchJobs | None = None) -> FastAPI:
         @app.get("/pipelines/{path:path}", include_in_schema=False)
         @app.get("/accelerated-annotation", include_in_schema=False)
         @app.get("/datasets", include_in_schema=False)
-        @app.get("/eval-sets", include_in_schema=False)
         @app.get("/agentic-labelers", include_in_schema=False)
         @app.get("/api-keys", include_in_schema=False)
         @app.get("/find-ranges/{path:path}", include_in_schema=False)

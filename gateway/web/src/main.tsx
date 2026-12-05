@@ -16,7 +16,7 @@ import {createRoot} from 'react-dom/client';
 import {useQueryStates} from 'nuqs';
 import {BrowserRouter, Link, matchRoutes, Navigate, useLocation, useNavigate} from 'react-router';
 import {NuqsAdapter} from 'nuqs/adapters/react-router/v7';
-import {closedReview, findRangesPath, gatewayQuery, modelsPath, navigation, rangeParam, routes, sectionPaths, tracePath} from './navigation';
+import {closedReview, gatewayQuery, modelsPath, navigation, rangeParam, routes, sectionPaths, tracePath} from './navigation';
 import {Api} from './api';
 import type {Cell, Key, Label, Labeler, Project, Range, ReviewMode, Run, Trace, TraceSelection} from './api';
 import type {Section} from './navigation';
@@ -40,7 +40,6 @@ function base64Url(bytes: Uint8Array): string {
 }
 function App() {
   const location = useLocation();
-  const navigate = useNavigate();
   const matched = matchRoutes([...routes], location)?.at(-1);
   const [authenticated, setAuthenticated] = useState<boolean>();
   const api = useMemo(() => new Api(), []);
@@ -69,26 +68,13 @@ function App() {
     }
     checkSession().catch(error => {setLoginError(error.message); setAuthenticated(false);});
   }, [api]);
-  useEffect(() => {
-    const params = new URLSearchParams(location.search);
-    const legacyMode = params.get('review');
-    const oldAdjudication = params.get('mode') === 'adjudication';
-    if (legacyMode === null && !oldAdjudication && !params.has('context')) return;
-    if (oldAdjudication || (!params.has('mode') && legacyMode === 'adjudication')) params.set('mode', 'ranges');
-    else if (!params.has('mode') && (legacyMode === 'files' || legacyMode === 'ranges')) params.set('mode', legacyMode);
-    for (const key of ['review', 'context', 'ruleHistory', 'providerRequests']) params.delete(key);
-    void navigate({pathname: location.pathname, search: params.toString(), hash: location.hash}, {replace: true});
-  }, [location.pathname, location.search, location.hash, navigate]);
   if (authenticated === undefined) return <main className="entry"><p role="status">Checking session…</p></main>;
   if (!authenticated) return <Login api={api} initialError={loginError} login={() => setAuthenticated(true)}/>;
   if (!matched) return <main className="entry"><section className="entry-card">
     <h1>Page not found</h1><Link to="/traces">Back to traces</Link>
   </section></main>;
-  if (matched.route.id === 'home') return <LegacyHome api={api}/>;
+  if (matched.route.id === 'home') return <Navigate replace to={sectionPaths.traces}/>;
   if (matched.route.id === 'find') return <FindRanges api={api} run={matched.params.runId ?? ''}/>;
-  if (matched.route.id === 'legacy-datasets') {
-    return <Navigate replace to={{pathname: sectionPaths.datasets, search: location.search, hash: location.hash}}/>;
-  }
   const section: Section = matched.route.id === 'accelerated' ? 'accelerated' : matched.route.id === 'datasets' ? 'datasets' : matched.route.id === 'labelers' ? 'labelers' : matched.route.id === 'keys' ? 'keys'
     : matched.route.id === 'projects' || matched.route.id === 'models' ? 'projects' : 'traces';
   return <Workspace api={api} section={section} project={matched.params.projectId ?? ''}
@@ -147,39 +133,6 @@ function Login({api, login, initialError}: {api: Api; login: () => void; initial
   </form></main>;
 }
 
-function LegacyHome({api}: {api: Api}) {
-  const {search} = useLocation();
-  const navigate = useNavigate();
-  const [error, setError] = useState('');
-  useEffect(() => {
-    let active = true;
-    async function redirect() {
-      const params = new URLSearchParams(search);
-      const section = params.get('section');
-      const traceId = params.get('traceId');
-      const project = params.get('project') ?? '';
-      const models = params.get('models');
-      const findRun = params.get('findRun');
-      for (const name of ['section', 'traceId', 'project', 'models', 'findRun']) params.delete(name);
-      let path = tracePath(project);
-      if (findRun) path = findRangesPath(encodeURIComponent(findRun));
-      else if (section === 'keys') path = sectionPaths.keys;
-      else if (section === 'projects') path = models && /^\d+$/.test(models) ? modelsPath(models) : sectionPaths.projects;
-      else if (traceId) {
-        const result = await api.json(`/traces?${new URLSearchParams({trace_id: traceId})}`, tracesSchema);
-        if (!result.traces[0]) throw new Error('Trace not found');
-        path = tracePath(result.traces[0].project, traceId);
-      }
-      if (active) void navigate(params.size ? `${path}?${params}` : path, {replace: true});
-    }
-    redirect().catch(error => {if (active) setError(error.message);});
-    return () => {active = false;};
-  }, [api, navigate, search]);
-  return <main className="entry"><section className="entry-card">
-    {error ? <><p role="alert">{error}</p><Link to="/traces">Back to traces</Link></> : <p role="status">Opening view…</p>}
-  </section></main>;
-}
-
 function FindRanges({api, run}: {api: Api; run: string}) {
   const navigate = useNavigate();
   const [error, setError] = useState('');
@@ -221,7 +174,7 @@ function Workspace({api, logout, section, project, traceId, models}: {
 }) {
   const navigate = useNavigate();
   const [query, setQuery] = useQueryStates(navigation, {history: 'push'});
-  const {mode, stages, key, rule, rules} = query;
+  const {mode, stages, key, rules} = query;
   const page = Math.max(0, query.page);
   const selectedTrace = query.reviewTrace ?? (query.run ? traceId : undefined);
   const [selection, setSelection] = useState<TraceSelection[]>([]);
@@ -269,10 +222,9 @@ function Workspace({api, logout, section, project, traceId, models}: {
     if (key) params.set('key_id', key);
     if (project) params.set('project', project);
     if (traceId) params.set('trace_id', traceId);
-    if (rule.trim()) params.set('rule', rule.trim());
     for (const version of rules) params.append('rule_version', version);
     return params;
-  }, [key, project, traceId, rule, rules]);
+  }, [key, project, traceId, rules]);
   const ruleScope = new URLSearchParams();
   if (project) ruleScope.set('project', project);
   if (key) ruleScope.set('key_id', key);
@@ -329,13 +281,13 @@ function Workspace({api, logout, section, project, traceId, models}: {
   const traces = data?.traces ?? [];
   const visibleTrace = tracePage?.traces.find(trace => trace.id === selectedTrace);
   useEffect(() => {
-    if (section !== 'traces' || !selectedTrace || (visibleTrace && !rule)) return;
+    if (section !== 'traces' || !selectedTrace || visibleTrace) return;
     let active = true;
     api.json(`/traces?${new URLSearchParams({trace_id: selectedTrace})}`, tracesSchema)
       .then(result => {if (active) setFallbackTrace(result.traces[0]);})
       .catch(error => {if (active) setError(error.message);});
     return () => {active = false;};
-  }, [api, reload, rule, section, selectedTrace, visibleTrace]);
+  }, [api, reload, section, selectedTrace, visibleTrace]);
 
   const agentStatus = useAgentRequest(api, section === 'traces' ? query.agentRequest : null, refresh, setError);
   const agentBusy = submittingRuns !== null || Boolean(query.agentRequest && !agentStatus?.done);
@@ -413,7 +365,7 @@ function Workspace({api, logout, section, project, traceId, models}: {
       setStoppingAgent(false);
     }
   }
-  const active = visibleTrace && !rule ? visibleTrace : fallbackTrace?.id === selectedTrace ? fallbackTrace : undefined;
+  const active = visibleTrace ?? (fallbackTrace?.id === selectedTrace ? fallbackTrace : undefined);
   const current = active?.cells.find(cell => cell.run_id === query.run);
   const language = query.syntax && isLanguage(query.syntax) ? query.syntax : undefined;
   const open = (trace: Trace, cell: Cell | undefined, view: ReviewMode, range?: Range) => {
@@ -526,7 +478,7 @@ function Workspace({api, logout, section, project, traceId, models}: {
               openFile={trace => open(trace, undefined, 'files')}
               traceLink={trace => gatewayQuery(tracePath(trace.project, trace.id), {...query, ...closedReview, page: null})}
               selectedRules={rules} onRule={version => void setQuery({
-                rules: rules.includes(version) ? rules.filter(id => id !== version) : [...rules, version], rule: null, page: null,
+                rules: rules.includes(version) ? rules.filter(id => id !== version) : [...rules, version], page: null,
               })}/>
           </div>
             : <p role="status">Loading traces…</p>}

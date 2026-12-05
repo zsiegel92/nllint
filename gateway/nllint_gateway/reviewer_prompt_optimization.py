@@ -6,7 +6,7 @@ from statistics import mean
 
 import httpx
 from fastapi import APIRouter, HTTPException, Request
-from pydantic import AliasChoices, Field
+from pydantic import Field
 
 from . import agent_queue, agentic, alignment
 from .upstream import ChatResponse
@@ -28,7 +28,6 @@ class ReviewerPromptOptimization(alignment.Scope):
         default=40,
         ge=20,
         le=150,
-        validation_alias=AliasChoices("evaluation_budget", "max_metric_calls"),
         description="Maximum reviewer evaluations during training and validation. Held-out scoring runs afterward.",
     )
 
@@ -249,7 +248,6 @@ async def optimize_reviewer_prompt(
     )
 
 
-@router.post("/agent-optimizations", status_code=202, include_in_schema=False)
 @router.post("/reviewer-prompt-optimizations", status_code=202)
 async def submit_reviewer_prompt_optimization(
     body: ReviewerPromptOptimization, request: Request
