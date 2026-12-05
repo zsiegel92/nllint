@@ -333,12 +333,30 @@ CREATE TABLE IF NOT EXISTS eval_sets (
 CREATE TABLE IF NOT EXISTS eval_examples (
     user_id bigint NOT NULL DEFAULT nllint_user_id() REFERENCES users(id),
     set_id bigint NOT NULL,
+    trace_id text,
     run_id bigint NOT NULL,
     reference jsonb NOT NULL,
-    PRIMARY KEY (set_id,run_id),
     FOREIGN KEY (user_id,set_id) REFERENCES eval_sets(user_id,id),
-    FOREIGN KEY (user_id,run_id) REFERENCES runs(user_id,id)
+    FOREIGN KEY (user_id,run_id) REFERENCES runs(user_id,id),
+    CONSTRAINT eval_examples_trace_run_fk
+        FOREIGN KEY (trace_id,run_id) REFERENCES trace_runs(trace_id,run_id)
 );
+
+-- Older evaluation examples use the run's original trace when trace_id is NULL.
+ALTER TABLE eval_examples ADD COLUMN IF NOT EXISTS trace_id text;
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint WHERE conrelid='eval_examples'::regclass
+        AND conname='eval_examples_trace_run_fk'
+    ) THEN
+        ALTER TABLE eval_examples ADD CONSTRAINT eval_examples_trace_run_fk
+            FOREIGN KEY (trace_id,run_id) REFERENCES trace_runs(trace_id,run_id);
+    END IF;
+END $$;
+CREATE UNIQUE INDEX IF NOT EXISTS eval_examples_membership
+    ON eval_examples (set_id,run_id,coalesce(trace_id,''));
+ALTER TABLE eval_examples DROP CONSTRAINT IF EXISTS eval_examples_pkey;
 
 -- These tables contain control-plane indexes only and are readable through the functions below.
 CREATE TABLE IF NOT EXISTS api_key_directory (

@@ -8,6 +8,7 @@
     "build": "tsc --noEmit && vite build"
   },
   "dependencies": {
+    "@base-ui/react": "^1.9.0",
     "@radix-ui/react-alert-dialog": "^1.2.2",
     "@radix-ui/react-collapsible": "^1.2.1",
     "@radix-ui/react-toggle-group": "^1.2.1",

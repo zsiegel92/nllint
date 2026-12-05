@@ -203,6 +203,29 @@ class GatewayTest(unittest.TestCase):
             first, second = trace["cells"]
             self.assertTrue(first["ranges_checked"])
             self.assertFalse(second["ranges_checked"])
+            unlabeled_dataset = self.json(
+                client.post(
+                    "/api/eval-sets",
+                    headers=UI,
+                    json={
+                        "name": "Unlabeled selection",
+                        "examples": [{"trace_id": trace_id, "run_id": first["run_id"]}],
+                    },
+                ),
+                201,
+            )
+            self.assertFalse(unlabeled_dataset["frozen"])
+            self.assertEqual(
+                unlabeled_dataset["baseline_rule_version"], first["rule_version"]
+            )
+            score_path = f"/api/eval-sets/{unlabeled_dataset['id']}/score"
+            unlabeled_score = self.json(
+                client.post(
+                    score_path, headers=UI, json={"rule_version": first["rule_version"]}
+                )
+            )
+            self.assertEqual(unlabeled_score["unlabeled"], 1)
+            self.assertIsNone(unlabeled_score["examples"][0]["expected"])
             response = client.get("/api/export/all", params={"trace_id": trace_id})
             records = [json.loads(line) for line in response.text.splitlines()]
             positive, negative = sorted(records, key=lambda row: row["rule_id"])
@@ -643,6 +666,98 @@ class GatewayTest(unittest.TestCase):
                 "traces"
             ][0]
             candidate_version = revised_view["cells"][0]["rule_version"]
+            members = [
+                {"trace_id": trace_id, "run_id": first["run_id"]},
+                {"trace_id": trace_id, "run_id": second["run_id"]},
+                {"trace_id": revised_id, "run_id": second["run_id"]},
+            ]
+            self.assertEqual(
+                client.post(
+                    dataset_path,
+                    headers=UI,
+                    json={
+                        "name": "Rule collection",
+                        "examples": [members[0], members[0]],
+                    },
+                ).status_code,
+                422,
+            )
+            collection = self.json(
+                client.post(
+                    dataset_path,
+                    headers=UI,
+                    json={"name": "Rule collection", "examples": members},
+                ),
+                201,
+            )
+            self.assertEqual(collection["examples"], 3)
+            self.assertIsNone(collection["baseline_rule_version"])
+            append_path = f"/api/eval-sets/{collection['id']}/examples"
+            new_member = {
+                "trace_id": revised_id,
+                "run_id": revised_view["cells"][0]["run_id"],
+            }
+            invalid_member = {"trace_id": renamed, "run_id": first["run_id"]}
+            self.assertEqual(
+                client.post(
+                    append_path,
+                    headers=UI,
+                    json={"examples": [new_member, invalid_member]},
+                ).status_code,
+                404,
+            )
+            append_body = {"examples": [members[0], new_member, new_member]}
+            appended = self.json(client.post(append_path, headers=UI, json=append_body))
+            self.assertEqual((appended["added"], appended["examples"]), (1, 4))
+            retried = self.json(client.post(append_path, headers=UI, json=append_body))
+            self.assertEqual((retried["added"], retried["examples"]), (0, 4))
+            members.append(new_member)
+            saved = mcp_tool("list_eval_examples", {"set_id": collection["id"]})
+            expected_members = {(item["trace_id"], item["run_id"]) for item in members}
+            self.assertEqual(
+                {(item["trace_id"], item["run_id"]) for item in saved["examples"]},
+                expected_members,
+            )
+            self.assertEqual(
+                {item["rule_id"] for item in saved["examples"]}, {"a", "b"}
+            )
+            self.assertTrue(
+                all("violates" not in item["reference"] for item in saved["examples"])
+            )
+
+            export_path = f"/v1/eval-sets/{collection['id']}/export"
+            for origin, labeled in (
+                (None, set()),
+                ("human", {second["run_id"]}),
+                ("mcp", {first["run_id"]}),
+            ):
+                download = client.get(
+                    export_path,
+                    headers=key,
+                    params={"reviewer_origin": origin} if origin else None,
+                )
+                self.assertEqual(download.status_code, 200)
+                rows = [json.loads(line) for line in download.text.splitlines()]
+                self.assertEqual(
+                    {(item["trace_id"], item["run_id"]) for item in rows},
+                    expected_members,
+                )
+                self.assertEqual(
+                    {item["run_id"] for item in rows if item["file_label"] is not None},
+                    labeled,
+                )
+            scored_later = self.json(
+                client.post(
+                    score_path,
+                    headers=UI,
+                    json={
+                        "rule_version": first["rule_version"],
+                        "annotation_source": "mcp",
+                    },
+                )
+            )
+            self.assertEqual(scored_later["unlabeled"], 0)
+            self.assertEqual(scored_later["file_counts"]["tp"], 1)
             partial = mcp_tool(
                 "score_eval_set",
                 {
@@ -734,6 +849,26 @@ class GatewayTest(unittest.TestCase):
                 dataset_rows[0]["reference"]["labeler_identity"]["origin"], "mcp"
             )
             self.assertEqual(dataset_rows[1]["reference"]["ranges"], [])
+
+            appended_frozen = self.json(
+                client.post(
+                    f"/api/eval-sets/{dataset['id']}/examples",
+                    headers=UI,
+                    json={"examples": [members[0], members[1]]},
+                )
+            )
+            self.assertEqual(
+                (appended_frozen["added"], appended_frozen["examples"]), (1, 3)
+            )
+            self.assertFalse(appended_frozen["frozen"])
+            self.assertTrue(appended_frozen["has_frozen"])
+            mixed_export = client.get(dataset["export_path"], headers=key)
+            self.assertEqual(mixed_export.status_code, 200)
+            mixed_rows = [json.loads(line) for line in mixed_export.text.splitlines()]
+            self.assertCountEqual(
+                [row for row in mixed_rows if "violates" in row["reference"]],
+                dataset_rows,
+            )
 
             selected = client.post(
                 "/v1/export/selection",
@@ -1292,6 +1427,14 @@ class GatewayTest(unittest.TestCase):
 
             self.assertEqual(
                 client.get(dataset["export_path"], headers=other_key).status_code, 404
+            )
+            self.assertEqual(
+                client.post(
+                    f"/v1/eval-sets/{collection['id']}/examples",
+                    headers=other_key,
+                    json={"examples": members[:1]},
+                ).status_code,
+                404,
             )
             self.wait(client, other_key, self.submit(client, other_key, data))
             self.assertNotEqual(

@@ -1,4 +1,4 @@
-"""Save expected answers and score rule revisions on the same source."""
+"""Save trace and rule selections and score rule revisions on the same source."""
 
 import json
 from collections import Counter
@@ -10,7 +10,7 @@ from pydantic import Field, StringConstraints
 
 from .auth import Principal, operator
 from .contracts import Strict
-from .review import check_reviewer, decode_identity
+from .review import TraceSelection, check_reviewer, decode_identity, training_records
 from .services import ReviewServices, principal_for, services_for
 from .trace_search import RULE_VERSION_ID
 
@@ -21,7 +21,13 @@ AnnotationSource = Literal["human", "mcp"]
 
 
 class Reference(Strict):
-    run_id: int = Field(ge=1, description="Run from the baseline rule revision.")
+    run_id: int = Field(ge=1, description="Selected rule run.")
+    trace_id: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=128,
+        description="Trace containing this run. Defaults to the run's original trace.",
+    )
     annotation_event_id: int | None = Field(
         default=None,
         ge=1,
@@ -33,8 +39,15 @@ class NewEvalSet(Strict):
     name: Annotated[
         str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)
     ]
-    annotation_source: AnnotationSource = "human"
+    annotation_source: AnnotationSource | None = Field(
+        default=None,
+        description="Optionally freeze expected file decisions from this source.",
+    )
     examples: list[Reference] = Field(min_length=1, max_length=250)
+
+
+class AddDatasetExamples(Strict):
+    examples: list[TraceSelection] = Field(min_length=1, max_length=250)
 
 
 class Evaluation(Strict):
@@ -47,26 +60,35 @@ class Evaluation(Strict):
         le=1,
         description="Minimum confidence for a pipeline range to count as a finding.",
     )
+    annotation_source: AnnotationSource = Field(
+        default="human",
+        description="Current file annotations to use for datasets without frozen answers.",
+    )
     examples: Literal["errors", "all", "none"] = "errors"
     offset: int = Field(default=0, ge=0)
     limit: int = Field(default=20, ge=1, le=100)
 
 
-async def freeze_reference(conn, example: Reference, source: AnnotationSource):
+async def resolve_member(conn, example: Reference | TraceSelection):
     row = await conn.fetchrow(
         f"""
-        SELECT f.id AS pair_id,f.file_label,f.labeler_identity::text,
+        SELECT tr.trace_id,f.id AS pair_id,f.file_label,f.labeler_identity::text,
                f.key_id,f.file_hash,f.file_path,f.rule_path,f.prompt_hash,r.version AS routing_version,
                {RULE_VERSION_ID} AS rule_version
         FROM runs r JOIN file_rules f ON f.id=r.pair_id
-        JOIN trace_runs tr ON tr.run_id=r.id AND tr.trace_id=r.batch_id
+        JOIN trace_runs tr ON tr.run_id=r.id AND tr.trace_id=coalesce($2::text,r.batch_id)
         WHERE r.id=$1
     """,
         example.run_id,
+        example.trace_id,
     )
     if row is None:
-        raise HTTPException(404, f"Run {example.run_id} not found")
+        scope = f" in trace {example.trace_id}" if example.trace_id is not None else ""
+        raise HTTPException(404, f"Run {example.run_id} not found{scope}")
+    return row
 
+
+async def freeze_reference(conn, example: Reference, source: AnnotationSource, row):
     if example.annotation_event_id is not None:
         event = await conn.fetchrow(
             """
@@ -97,25 +119,32 @@ async def freeze_reference(conn, example: Reference, source: AnnotationSource):
         "ranges": [] if expected is False else None,
         "labeler_identity": identity,
         "annotation_event_id": example.annotation_event_id,
-        **{
-            field: row[field]
-            for field in (
-                "key_id",
-                "file_hash",
-                "file_path",
-                "rule_path",
-                "prompt_hash",
-                "routing_version",
-                "rule_version",
-            )
-        },
+    }
+
+
+def member_reference(member):
+    return {
+        field: member[field]
+        for field in (
+            "key_id",
+            "file_hash",
+            "file_path",
+            "rule_path",
+            "prompt_hash",
+            "routing_version",
+            "rule_version",
+        )
     }
 
 
 async def create_set(body: NewEvalSet, principal: Principal, services: ReviewServices):
-    ids = {example.run_id for example in body.examples}
-    if len(ids) != len(body.examples):
-        raise HTTPException(422, "Each run may appear once per evaluation set")
+    source = body.annotation_source
+    if source is None and any(
+        example.annotation_event_id is not None for example in body.examples
+    ):
+        raise HTTPException(
+            422, "Choose an annotation source to freeze a past file decision"
+        )
     async with services.db.tenant(principal.user_id) as conn:
         row = await conn.fetchrow(
             """
@@ -125,45 +154,103 @@ async def create_set(body: NewEvalSet, principal: Principal, services: ReviewSer
             body.name,
         )
         if row is None:
-            raise HTTPException(409, "An evaluation set with this name already exists")
-        references = [
-            (
-                example.run_id,
-                await freeze_reference(conn, example, body.annotation_source),
-            )
-            for example in body.examples
-        ]
-        if len({ref["rule_version"] for _, ref in references}) != 1:
-            raise HTTPException(
-                422, "Choose one baseline rule revision per evaluation set"
-            )
-        targets = {(ref["key_id"], ref["file_path"]) for _, ref in references}
-        if len(targets) != len(references):
-            raise HTTPException(422, "Choose one reference per file and API key")
+            raise HTTPException(409, "A dataset with this name already exists")
+        members = {}
+        for example in body.examples:
+            member = await resolve_member(conn, example)
+            key = (member["trace_id"], example.run_id)
+            if key in members:
+                raise HTTPException(
+                    422, "Each trace and rule run may appear once per dataset"
+                )
+            reference = member_reference(member)
+            if source is not None:
+                reference.update(await freeze_reference(conn, example, source, member))
+            members[key] = reference
+        versions = {ref["rule_version"] for ref in members.values()}
+        if source is not None:
+            if len(versions) != 1:
+                raise HTTPException(
+                    422,
+                    "Choose one baseline rule revision when freezing expected answers",
+                )
+            targets = {(ref["key_id"], ref["file_path"]) for ref in members.values()}
+            if len(targets) != len(members):
+                raise HTTPException(422, "Choose one reference per file and API key")
         await conn.executemany(
-            "INSERT INTO eval_examples(set_id,run_id,reference) VALUES ($1,$2,$3::jsonb)",
+            "INSERT INTO eval_examples(set_id,trace_id,run_id,reference) VALUES ($1,$2,$3,$4::jsonb)",
             [
-                (row["id"], run_id, json.dumps(reference))
-                for run_id, reference in references
+                (row["id"], trace_id, run_id, json.dumps(reference))
+                for (trace_id, run_id), reference in members.items()
             ],
         )
     return {
         **dict(row),
-        "examples": len(ids),
-        "baseline_rule_version": references[0][1]["rule_version"],
+        "examples": len(members),
+        "baseline_rule_version": next(iter(versions)) if len(versions) == 1 else None,
+        "frozen": source is not None,
+        "has_frozen": source is not None,
     }
+
+
+DATASET_SUMMARY = """
+    SELECT s.id,s.name,s.created_at,count(e.run_id) AS examples,
+           CASE WHEN count(DISTINCT e.reference->>'rule_version')=1
+                THEN min(e.reference->>'rule_version') END AS baseline_rule_version,
+           bool_and(e.reference ? 'violates') AS frozen,
+           bool_or(e.reference ? 'violates') AS has_frozen
+    FROM eval_sets s JOIN eval_examples e ON e.set_id=s.id
+"""
 
 
 async def list_sets(principal: Principal, services: ReviewServices):
     async with services.db.tenant(principal.user_id, readonly=True) as conn:
-        return [
-            dict(row)
-            for row in await conn.fetch("""
-            SELECT s.id,s.name,s.created_at,count(e.run_id) AS examples,
-                   min(e.reference->>'rule_version') AS baseline_rule_version
-            FROM eval_sets s JOIN eval_examples e ON e.set_id=s.id GROUP BY s.id ORDER BY s.id DESC
-        """)
-        ]
+        rows = await conn.fetch(DATASET_SUMMARY + " GROUP BY s.id ORDER BY s.id DESC")
+    return [dict(row) for row in rows]
+
+
+async def append_examples(
+    set_id: int,
+    body: AddDatasetExamples,
+    principal: Principal,
+    services: ReviewServices,
+):
+    async with services.db.tenant(principal.user_id) as conn:
+        if not await conn.fetchval(
+            "SELECT EXISTS (SELECT 1 FROM eval_sets WHERE id=$1)", set_id
+        ):
+            raise HTTPException(404, "Dataset not found")
+
+        members = []
+        for example in body.examples:
+            member = await resolve_member(conn, example)
+            members.append(
+                {**example.model_dump(), "reference": member_reference(member)}
+            )
+        added = await conn.fetchval(
+            """
+            WITH inserted AS (
+                INSERT INTO eval_examples(set_id,trace_id,run_id,reference)
+                SELECT $1,m.trace_id,m.run_id,m.reference
+                FROM jsonb_to_recordset($2::jsonb) AS m(trace_id text,run_id bigint,reference jsonb)
+                JOIN runs r ON r.id=m.run_id
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM eval_examples e WHERE e.set_id=$1 AND e.run_id=m.run_id
+                    AND coalesce(e.trace_id,r.batch_id)=m.trace_id
+                )
+                ORDER BY m.trace_id,m.run_id
+                ON CONFLICT DO NOTHING RETURNING 1
+            )
+            SELECT count(*) FROM inserted
+            """,
+            set_id,
+            json.dumps(members),
+        )
+        dataset = await conn.fetchrow(
+            DATASET_SUMMARY + " WHERE s.id=$1 GROUP BY s.id", set_id
+        )
+    assert dataset is not None
+    return {**dict(dataset), "added": added}
 
 
 def metrics(counts):
@@ -182,6 +269,8 @@ async def score_set(
         rows = await conn.fetch(
             f"""
             SELECT e.run_id AS reference_run_id,e.reference::text,
+                   coalesce(e.trace_id,original.batch_id) AS reference_trace_id,
+                   base.file_label AS current_label,base.labeler_identity::text AS current_identity,
                    candidate.id AS run_id,candidate.stage,candidate.batch_id AS trace_id,p.name AS project,
                    gate.decision AS file_decision,gate.confidence,
                    coalesce((
@@ -206,7 +295,7 @@ async def score_set(
                 ORDER BY r.id DESC LIMIT 1
             ) candidate ON true
             LEFT JOIN questions gate ON gate.run_id=candidate.id AND gate.stage='file'
-            WHERE e.set_id=$1 ORDER BY e.run_id
+            WHERE e.set_id=$1 ORDER BY e.run_id,e.trace_id
         """,
             set_id,
             query.rule_version,
@@ -217,15 +306,35 @@ async def score_set(
     if not rows:
         raise HTTPException(404, "Evaluation set not found")
 
+    references = [json.loads(row["reference"]) for row in rows]
+    if len({ref["rule_version"] for ref in references}) != 1:
+        raise HTTPException(
+            422, "Scoring requires a dataset from one baseline rule revision"
+        )
+
     counts = Counter()
     range_counts = Counter()
     results = []
     exact_range_examples = 0
-    for row in rows:
-        reference = json.loads(row["reference"])
+    for row, reference in zip(rows, references, strict=True):
+        expected = reference.get("violates")
+        expected_ranges = reference.get("ranges")
+        if "violates" not in reference and check_reviewer(
+            decode_identity(row["current_identity"]), query.annotation_source
+        ):
+            expected = row["current_label"]
+            expected_ranges = [] if expected is False else None
         predicted_ranges = json.loads(row["ranges"])
         stage = row["stage"]
-        if stage != "ready" or row["file_decision"] is None:
+        predicted = (
+            bool(predicted_ranges)
+            if stage == "ready" and row["file_decision"] is not None
+            else None
+        )
+        ranges_differ = False
+        if expected is None:
+            outcome = "unlabeled"
+        elif predicted is None:
             outcome = (
                 "missing"
                 if stage is None
@@ -233,21 +342,16 @@ async def score_set(
                 if stage == "failed"
                 else "incomplete"
             )
-            predicted = None
-            ranges_differ = False
         else:
-            predicted = bool(predicted_ranges)
-            expected = reference["violates"]
             outcome = (
                 ("tp" if predicted else "fn")
                 if expected
                 else ("fp" if predicted else "tn")
             )
-            ranges_differ = False
-            if reference["ranges"] is not None:
+            if expected_ranges is not None:
                 exact_range_examples += 1
                 expected_spans = {
-                    (span["start"], span["end"]) for span in reference["ranges"]
+                    (span["start"], span["end"]) for span in expected_ranges
                 }
                 predicted_spans = {
                     (span["start"], span["end"]) for span in predicted_ranges
@@ -266,6 +370,7 @@ async def score_set(
             results.append(
                 {
                     "reference_run_id": row["reference_run_id"],
+                    "reference_trace_id": row["reference_trace_id"],
                     "run_id": row["run_id"],
                     "path": reference["file_path"],
                     "project": row["project"],
@@ -275,9 +380,9 @@ async def score_set(
                     "stage": stage,
                     "file_gate": row["file_decision"],
                     "file_confidence": row["confidence"],
-                    "expected": reference["violates"],
+                    "expected": expected,
                     "predicted": predicted,
-                    "expected_ranges": reference["ranges"],
+                    "expected_ranges": expected_ranges,
                     "predicted_ranges": predicted_ranges
                     if predicted is not None
                     else None,
@@ -295,6 +400,7 @@ async def score_set(
             key: counts[key]
             for key in ("tp", "fp", "tn", "fn", "missing", "failed", "incomplete")
         },
+        "unlabeled": counts["unlabeled"],
         "exact_range_counts": {key: range_counts[key] for key in ("tp", "fp", "fn")},
         "examples": results[query.offset : query.offset + query.limit],
         "more": len(results) > query.offset + query.limit,
@@ -328,10 +434,12 @@ async def get_examples(
             raise HTTPException(404, "Evaluation set not found")
         rows = await conn.fetch(
             """
-            SELECT e.run_id,e.reference::text,t.id AS trace_id,p.name AS project
-            FROM eval_examples e JOIN runs r ON r.id=e.run_id JOIN traces t ON t.id=r.batch_id
+            SELECT e.run_id,e.reference::text,t.id AS trace_id,tr.rule_id,p.name AS project
+            FROM eval_examples e JOIN runs r ON r.id=e.run_id
+            JOIN trace_runs tr ON (tr.trace_id,tr.run_id)=(coalesce(e.trace_id,r.batch_id),r.id)
+            JOIN traces t ON t.id=tr.trace_id
             JOIN projects p ON p.id=t.project_id
-            WHERE e.set_id=$1 ORDER BY e.run_id OFFSET $2 LIMIT $3
+            WHERE e.set_id=$1 ORDER BY e.run_id,t.id OFFSET $2 LIMIT $3
         """,
             set_id,
             offset,
@@ -351,14 +459,15 @@ async def dataset_records(set_id: int, principal: Principal, services: ReviewSer
     async with services.db.tenant(principal.user_id, readonly=True) as conn:
         async for row in conn.cursor(
             """
-            SELECT e.run_id,e.reference::text,p.name AS project,s.body AS source,t.body AS rule,
+            SELECT e.run_id,tr.trace_id,tr.rule_id,e.reference::text,p.name AS project,s.body AS source,t.body AS rule,
                    prompt.body AS prompt
             FROM eval_examples e JOIN runs r ON r.id=e.run_id
+            JOIN trace_runs tr ON (tr.trace_id,tr.run_id)=(coalesce(e.trace_id,r.batch_id),r.id)
             JOIN file_rules f ON f.id=r.pair_id JOIN projects p ON p.id=f.project_id
             JOIN texts s ON (s.key_id,s.hash)=(f.key_id,f.file_hash)
             JOIN texts t ON (t.key_id,t.hash)=(f.key_id,f.rule_hash)
             JOIN texts prompt ON (prompt.key_id,prompt.hash)=(f.key_id,f.prompt_hash)
-            WHERE e.set_id=$1 ORDER BY e.run_id
+            WHERE e.set_id=$1 ORDER BY e.run_id,tr.trace_id
         """,
             set_id,
             prefetch=8,
@@ -382,6 +491,13 @@ async def add_eval_set(body: NewEvalSet, request: Request):
     return await create_set(body, principal_for(request), services_for(request.app))
 
 
+@router.post("/eval-sets/{set_id}/examples")
+async def add_eval_examples(set_id: int, body: AddDatasetExamples, request: Request):
+    return await append_examples(
+        set_id, body, principal_for(request), services_for(request.app)
+    )
+
+
 @router.post("/eval-sets/{set_id}/score")
 async def evaluate(set_id: int, body: Evaluation, request: Request):
     return await score_set(
@@ -390,17 +506,49 @@ async def evaluate(set_id: int, body: Evaluation, request: Request):
 
 
 @router.get("/eval-sets/{set_id}/export")
-async def export_set(set_id: int, request: Request):
+async def export_set(
+    set_id: int, request: Request, reviewer_origin: AnnotationSource | None = None
+):
     principal = principal_for(request)
     services = services_for(request.app)
     async with services.db.tenant(principal.user_id, readonly=True) as conn:
-        if not await conn.fetchval(
-            "SELECT EXISTS (SELECT 1 FROM eval_sets WHERE id=$1)", set_id
+        members = await conn.fetch(
+            """
+            SELECT coalesce(e.trace_id,r.batch_id) AS trace_id,e.run_id,
+                   e.reference ? 'violates' AS frozen
+            FROM eval_examples e JOIN runs r ON r.id=e.run_id
+            WHERE e.set_id=$1
+            """,
+            set_id,
+        )
+        if not members:
+            raise HTTPException(404, "Dataset not found")
+
+    async def records():
+        if reviewer_origin is None and any(row["frozen"] for row in members):
+            async for line in dataset_records(set_id, principal, services):
+                yield line
+            return
+        selection = json.dumps(
+            [{"trace_id": row["trace_id"], "run_id": row["run_id"]} for row in members]
+        )
+        async for row in training_records(
+            request,
+            None,
+            None,
+            None,
+            None,
+            [],
+            False,
+            False,
+            selection=selection,
+            include_review=reviewer_origin is not None,
+            reviewer_origin=reviewer_origin,
         ):
-            raise HTTPException(404, "Evaluation set not found")
+            yield json.dumps(row, ensure_ascii=False) + "\n"
 
     return StreamingResponse(
-        dataset_records(set_id, principal, services),
+        records(),
         media_type="application/x-ndjson",
         headers={
             "Content-Disposition": f'attachment; filename="nllint-eval-{set_id}.jsonl"'

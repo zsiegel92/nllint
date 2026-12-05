@@ -405,8 +405,32 @@ td > :is(.stage-card, .annotation-verdict) + :is(.stage-card, .annotation-verdic
 .dataset-table thead th:last-child { border-start-end-radius: 7px; }
 .dataset-download { padding: .35rem .65rem; border-radius: 6px; text-decoration: none; }
 .dataset-download:hover { text-decoration: underline; }
-.dataset-annotation-source { display: flex; flex-wrap: wrap; gap: .25rem 1rem; min-width: 0; margin: 0; padding: .3rem .45rem; border: 1px solid var(--line); border-radius: 6px; }
-.dataset-annotation-source legend { padding-inline: .2rem; color: var(--muted); font-size: .84rem; font-weight: 650; }
+.dataset-save-form > :is(label, .dataset-picker) { flex: 1 0 100%; }
+.dataset-picker { position: relative; min-width: 0; }
+[data-slot="combobox-input-group"] { position: relative; margin-top: .25rem; }
+[data-slot="combobox-input"] { width: 100%; padding-right: 2.1rem; }
+[data-slot="combobox-trigger"] {
+  position: absolute; inset: 50% .23rem auto auto; translate: 0 -50%;
+  display: grid; place-items: center; padding: .25rem; border-color: transparent; color: var(--muted);
+}
+[data-slot="combobox-positioner"] { z-index: 8; }
+[data-slot="combobox-content"] {
+  width: var(--anchor-width); max-width: var(--available-width);
+  border: 1px solid var(--line); border-radius: 6px; background: var(--panel); box-shadow: 0 4px 14px var(--shadow);
+}
+[data-slot="combobox-list"] { max-height: min(14rem, var(--available-height)); overflow: auto; padding: .24rem; }
+[data-slot="combobox-item"] {
+  display: flex; align-items: center; gap: .4rem; position: relative;
+  padding: .35rem 1.7rem .35rem .5rem; border-radius: 4px; cursor: pointer; overflow-wrap: anywhere;
+}
+[data-slot="combobox-item"] svg { flex-shrink: 0; }
+[data-slot="combobox-item-indicator"] { position: absolute; right: .45rem; display: flex; }
+[data-slot="combobox-item"][data-selected] { background: var(--selected); color: var(--on-selected); }
+[data-slot="combobox-item"][data-create] { color: var(--brand); font-weight: 650; }
+[data-slot="combobox-item"][data-highlighted] { background: var(--hover); outline: 1px solid var(--control-border); outline-offset: -1px; }
+[data-slot="combobox-separator"] { height: 1px; margin: .25rem .15rem; border: 0; background: var(--line); }
+[data-slot="combobox-separator"]:first-child { display: none; }
+.dataset-export-options { display: flex; flex-wrap: wrap; align-items: center; gap: .45rem; }
 .trace-run-cell { position: relative; padding-bottom: 2.65rem; }
 .trace-table td > .trace-cell-actions {
   position: absolute; inset: auto .65rem .5rem; display: flex; justify-content: space-between; margin: 0;

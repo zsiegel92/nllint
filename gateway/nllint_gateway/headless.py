@@ -128,14 +128,21 @@ router.add_api_route(
     methods=["POST"],
     status_code=201,
     tags=["Evaluation sets"],
-    summary="Save an evaluation set with fixed expected answers",
+    summary="Save selected trace and rule runs as a dataset",
 )
 router.add_api_route(
     "/eval-sets/{set_id}/examples",
     evaluation.eval_examples,
     methods=["GET"],
     tags=["Evaluation sets"],
-    summary="List frozen evaluation examples",
+    summary="List saved dataset members",
+)
+router.add_api_route(
+    "/eval-sets/{set_id}/examples",
+    evaluation.add_eval_examples,
+    methods=["POST"],
+    tags=["Evaluation sets"],
+    summary="Add selected trace and rule runs to an existing dataset",
 )
 router.add_api_route(
     "/eval-sets/{set_id}/score",

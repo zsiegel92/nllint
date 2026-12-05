@@ -17,11 +17,12 @@ function TraceSelectionIcon() {
   return <ListPlus size={17} aria-hidden="true"/>;
 }
 
-export function TraceSelectionPanel({title, selection, detailsTitle, children}: {
+export function TraceSelectionPanel({title, selection, detailsTitle, children, onOpenChange}: {
   title: string; selection: TraceSelectionActions; detailsTitle: string; children: ReactNode;
+  onOpenChange?: (open: boolean) => void;
 }) {
   const count = selection.items.length;
-  return <Disclosure label={<span className="icon-label"><TraceSelectionIcon/>
+  return <Disclosure onOpenChange={onOpenChange} label={<span className="icon-label"><TraceSelectionIcon/>
     <span>{title}{count > 0 && <span className="action-title-count"> ({count} selected)</span>}</span>
   </span>}>
     <div className="selection-controls">

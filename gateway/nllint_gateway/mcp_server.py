@@ -240,7 +240,7 @@ def make_mcp(services: review.ReviewServices):
         offset: Annotated[int, Field(ge=0)] = 0,
         limit: Annotated[int, Field(ge=1, le=100)] = 20,
     ) -> dict[str, Any]:
-        """List source paths, baseline run IDs, and expected answers for rerunning an evaluation. Omits source text."""
+        """List dataset members with trace, rule, and run IDs and any frozen expected answers. Omits source text."""
         return await evaluation.get_examples(
             set_id, principal(ctx), services, offset, limit
         )
@@ -249,10 +249,11 @@ def make_mcp(services: review.ReviewServices):
     async def create_eval_set(
         dataset: evaluation.NewEvalSet, ctx: Context
     ) -> dict[str, Any]:
-        """Save runs from one rule revision with a copy of their expected answers.
+        """Save selected runs as a dataset with or without annotations.
 
-        Choose annotation_source "human" (default) or "mcp". Use the current file
-        annotation or specify a matching past annotation_event_id for a run.
+        Pass trace_id alongside run_id to retain the exact trace for a reused run.
+        To freeze expected answers for one rule revision, explicitly set annotation_source
+        to "human" or "mcp". Use the current label or a matching past annotation_event_id.
         Returns a set ID and a REST path for downloading its JSONL.
         """
         result = await evaluation.create_set(dataset, principal(ctx), services)
@@ -262,9 +263,10 @@ def make_mcp(services: review.ReviewServices):
     async def score_eval_set(
         set_id: int, query: evaluation.Evaluation, ctx: Context
     ) -> dict[str, Any]:
-        """Score a rule revision on the same source using saved expected answers.
+        """Score a rule revision on the same source using frozen answers or current annotations.
 
-        Rerun lint on the set's files first. Scores use raw pipeline ranges that meet the
+        Set annotation_source to "human" (default) or "mcp" for a dataset without frozen answers.
+        Unlabeled members are reported separately. Rerun lint on the set's files first. Scores use raw pipeline ranges that meet the
         threshold. Pass examples='none' for counts and metrics without the example rows.
         """
         return await evaluation.score_set(set_id, query, principal(ctx), services)
