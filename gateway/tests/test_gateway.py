@@ -102,7 +102,63 @@ class GatewayTest(unittest.TestCase):
             TestClient(app, base_url="http://127.0.0.1") as client,
         ):
             self.assertEqual(client.get("/api/keys").status_code, 401)
-            self.login(client, user)
+            self.login(client, user, destination="/datasets")
+            defaults = self.json(client.get("/api/agentic-labelers"))
+            self.assertEqual(len(defaults), 1)
+            default_labeler = defaults[0]
+            self.assertTrue(default_labeler["built_in"])
+            self.assertEqual(default_labeler["name"], "gpt-sol-6.2-low")
+            self.assertEqual(default_labeler["model"], "openai/gpt-6.2-sol")
+            self.assertEqual(default_labeler["reasoning_effort"], "low")
+            self.assertEqual(
+                default_labeler["instructions"],
+                "Thoroughly adjudicate this potential code smell. "
+                "Use as few lookups as possible but be sure to understand the context!",
+            )
+            custom_labeler = self.json(
+                client.post(
+                    "/api/agentic-labelers",
+                    headers=UI,
+                    json={"name": default_labeler["name"], "model": "example/custom"},
+                ),
+                201,
+            )
+            self.assertFalse(custom_labeler["built_in"])
+            self.assertEqual(
+                self.json(client.get("/api/agentic-labelers")),
+                [default_labeler, custom_labeler],
+            )
+            custom_path = f"/api/agentic-labelers/{custom_labeler['id']}"
+            edits = {
+                "name": "Renamed reviewer",
+                "model": "example/updated",
+                "reasoning_effort": "medium",
+                "max_tool_calls": 2,
+                "instructions": "Review the changed rules.",
+            }
+            self.assertEqual(
+                client.post(
+                    "/api/agentic-labelers?create_only=true",
+                    headers=UI,
+                    json={**edits, "name": custom_labeler["name"]},
+                ).status_code,
+                409,
+            )
+            self.assertEqual(
+                client.put(
+                    f"/api/agentic-labelers/{default_labeler['id']}",
+                    headers=UI,
+                    json=edits,
+                ).status_code,
+                404,
+            )
+            updated_labeler = self.json(client.put(custom_path, headers=UI, json=edits))
+            self.assertEqual(updated_labeler["id"], custom_labeler["id"])
+            self.assertEqual({field: updated_labeler[field] for field in edits}, edits)
+            self.assertEqual(
+                self.json(client.get("/api/agentic-labelers")),
+                [default_labeler, updated_labeler],
+            )
             self.assertEqual(
                 client.post("/api/keys", json={"name": "blocked"}).status_code, 403
             )
@@ -408,12 +464,17 @@ class GatewayTest(unittest.TestCase):
                         "model": "example/reasoning",
                         "max_tool_calls": 1,
                         "instructions": "Review parser contracts.",
+                        "reasoning_effort": "high",
                     }
                 },
             )
             self.assertEqual(labeler["configured_via"], "mcp")
+            self.assertEqual(labeler["reasoning_effort"], "high")
 
             def mock_agent(messages, info):
+                self.assertEqual(
+                    info.model_settings["openrouter_reasoning"], {"effort": "high"}
+                )
                 if info.function_tools:
                     return ModelResponse(
                         parts=[
@@ -468,14 +529,78 @@ class GatewayTest(unittest.TestCase):
             self.assertEqual(agent_summary["ranges"], [])
             self.assertNotIn("instructions", agent_summary["labeler_identity"])
 
+            dataset_path = "/api/eval-sets"
+            for example in (
+                {"run_id": first["run_id"]},
+                {"run_id": first["run_id"], "labeler_id": labeler["id"]},
+                {"run_id": first["run_id"], "ranges": [{"start": 1, "end": 1}]},
+            ):
+                self.assertEqual(
+                    client.post(
+                        dataset_path,
+                        headers=UI,
+                        json={
+                            "name": "Missing MCP reference",
+                            "annotation_source": "mcp",
+                            "examples": [example],
+                        },
+                    ).status_code,
+                    422,
+                )
+            self.json(
+                client.post(
+                    dataset_path,
+                    headers=UI,
+                    json={
+                        "name": "Human annotations",
+                        "annotation_source": "human",
+                        "examples": [{"run_id": second["run_id"]}],
+                    },
+                ),
+                201,
+            )
+            self.assertEqual(
+                client.post(
+                    dataset_path,
+                    headers=UI,
+                    json={
+                        "name": "Mismatched source",
+                        "annotation_source": "mcp",
+                        "examples": [{"run_id": second["run_id"]}],
+                    },
+                ).status_code,
+                422,
+            )
+            for cell, decision in ((first, True), (renamed_view["cells"][0], False)):
+                mcp_tool(
+                    "annotate_file",
+                    {
+                        "pair_id": cell["pair_id"],
+                        "run_id": cell["run_id"],
+                        "decision": decision,
+                    },
+                )
+            self.assertEqual(
+                client.post(
+                    dataset_path,
+                    headers=UI,
+                    json={
+                        "name": "Mismatched source",
+                        "annotation_source": "human",
+                        "examples": [{"run_id": first["run_id"]}],
+                    },
+                ).status_code,
+                422,
+            )
             dataset = mcp_tool(
                 "create_eval_set",
                 {
                     "dataset": {
                         "name": "parser-calibration",
+                        "annotation_source": "mcp",
                         "examples": [
-                            {"run_id": first["run_id"], "labeler_id": labeler["id"]},
-                            {"run_id": renamed_run, "ranges": []},
+                            {"run_id": first["run_id"]},
+                            {"run_id": renamed_run},
                         ],
                     }
                 },
@@ -503,7 +628,7 @@ class GatewayTest(unittest.TestCase):
                 },
             )
             self.assertEqual(
-                baseline["exact_range_counts"], {"tp": 0, "fp": 2, "fn": 1}
+                baseline["exact_range_counts"], {"tp": 0, "fp": 1, "fn": 0}
             )
             revised = {
                 **data,
@@ -566,6 +691,7 @@ class GatewayTest(unittest.TestCase):
 
             def clean_agent(_, info):
                 self.assertFalse(info.function_tools)
+                self.assertNotIn("openrouter_reasoning", info.model_settings)
                 return ModelResponse(
                     parts=[ToolCallPart(info.output_tools[0].name, {"ranges": []})]
                 )
@@ -605,7 +731,7 @@ class GatewayTest(unittest.TestCase):
             self.assertEqual(exported_set.status_code, 200)
             dataset_rows = [json.loads(line) for line in exported_set.text.splitlines()]
             self.assertEqual(
-                dataset_rows[0]["reference"]["labeler_identity"]["origin"], "agentic"
+                dataset_rows[0]["reference"]["labeler_identity"]["origin"], "mcp"
             )
             self.assertEqual(dataset_rows[1]["reference"]["ranges"], [])
 
@@ -911,7 +1037,61 @@ class GatewayTest(unittest.TestCase):
                 client, key, labeler["id"], data["rules"][1], mcp_tool
             )
 
+            labeler_path = f"/api/agentic-labelers/{labeler['id']}"
+            before_delete = self.json(client.get("/api/agentic-labelers"))
+            trace_query = {"query": {"trace_id": trace_id, "summary_only": True}}
+            previous_trace = mcp_tool("search_traces", trace_query)
+            self.assertEqual(
+                client.delete(
+                    f"/api/agentic-labelers/{default_labeler['id']}", headers=UI
+                ).status_code,
+                404,
+            )
+            self.assertEqual(client.delete(labeler_path, headers=UI).status_code, 204)
+            self.assertEqual(client.delete(labeler_path, headers=UI).status_code, 204)
+            self.assertEqual(
+                self.json(client.get("/api/agentic-labelers")),
+                [item for item in before_delete if item["id"] != labeler["id"]],
+            )
+            self.assertEqual(
+                client.put(labeler_path, headers=UI, json=edits).status_code, 404
+            )
+            self.assertEqual(
+                client.post(
+                    f"/api/runs/{first['run_id']}/agentic-label",
+                    headers=UI,
+                    json={"labeler_id": labeler["id"]},
+                ).status_code,
+                404,
+            )
+            self.assertEqual(
+                client.post(
+                    "/api/agent-requests",
+                    headers=UI,
+                    json={"labeler_id": labeler["id"], "run_ids": [first["run_id"]]},
+                ).status_code,
+                404,
+            )
+            self.assertEqual(mcp_tool("search_traces", trace_query), previous_trace)
+            replacement = self.json(
+                client.post(
+                    "/api/agentic-labelers?create_only=true",
+                    headers=UI,
+                    json={"name": labeler["name"], "model": labeler["model"]},
+                ),
+                201,
+            )
+            self.assertNotEqual(replacement["id"], labeler["id"])
+
             self.login(client, other)
+            other_labelers = self.json(client.get("/api/agentic-labelers"))
+            self.assertEqual(len(other_labelers), 1)
+            self.assertNotEqual(other_labelers[0]["id"], default_labeler["id"])
+            self.assertTrue(other_labelers[0]["built_in"])
+            self.assertEqual(
+                client.put(custom_path, headers=UI, json=edits).status_code, 404
+            )
+            self.assertEqual(client.delete(custom_path, headers=UI).status_code, 404)
             other_key = self.key(client)
             self.assertEqual(self.json(client.get("/api/traces"))["traces"], [])
             self.assertEqual(
@@ -1074,10 +1254,11 @@ class GatewayTest(unittest.TestCase):
             self.assertLess(monotonic(), deadline)
             sleep(0.05)
 
-    def login(self, client, user):
+    def login(self, client, user, destination="/?traceId=example"):
         client.cookies.clear()
         start = client.get(
-            "/api/session/github/start?next=%2F%3FtraceId%3Dexample",
+            "/api/session/github/start",
+            params={"next": destination},
             follow_redirects=False,
         )
         params = parse_qs(urlsplit(start.headers["location"]).query)
@@ -1106,7 +1287,7 @@ class GatewayTest(unittest.TestCase):
                 params={"code": "mock", "state": params["state"][0]},
                 follow_redirects=False,
             )
-        self.assertEqual(done.headers["location"], "/?traceId=example")
+        self.assertEqual(done.headers["location"], destination)
         self.assertEqual(self.json(client.get("/api/session"))["user_id"], str(user))
 
     async def assert_rls(self, user, other, project_id):

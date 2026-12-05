@@ -1,13 +1,14 @@
 import asyncio
 import json
 import logging
-from typing import Annotated
+from typing import Annotated, Literal
 
 import httpx
+from asyncpg import UniqueViolationError
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import Field, StringConstraints
 from pydantic_ai import Agent, ModelRetry, UsageLimits
-from pydantic_ai.models.openrouter import OpenRouterModel
+from pydantic_ai.models.openrouter import OpenRouterModel, OpenRouterModelSettings
 from pydantic_ai.providers.openrouter import OpenRouterProvider
 
 from .auth import Principal, operator
@@ -29,6 +30,9 @@ class Labeler(Strict):
         default=4, ge=0, le=12, description="Maximum context lookups for one run."
     )
     instructions: str = Field(default="", max_length=8000)
+    reasoning_effort: (
+        Literal["none", "minimal", "low", "medium", "high", "xhigh"] | None
+    ) = None
 
 
 class Labeling(Strict):
@@ -55,38 +59,91 @@ async def list_labelers(principal: Principal, services: ReviewServices):
         return [
             dict(row)
             for row in await conn.fetch(
-                "SELECT id,name,model,max_tool_calls,instructions,configured_via FROM agentic_labelers ORDER BY name,id"
+                """SELECT id,name,model,max_tool_calls,instructions,configured_via,reasoning_effort,built_in
+                FROM agentic_labelers WHERE deleted_at IS NULL
+                ORDER BY built_in DESC,name,id"""
             )
         ]
 
 
 @router.post("/agentic-labelers", status_code=201)
-async def save_labeler(body: Labeler, request: Request):
+async def save_labeler(body: Labeler, request: Request, create_only: bool = False):
     return await configure_labeler(
-        body, principal_for(request), services_for(request.app)
+        body, principal_for(request), services_for(request.app), create_only=create_only
     )
 
 
 async def configure_labeler(
-    body: Labeler, principal: Principal, services: ReviewServices
+    body: Labeler, principal: Principal, services: ReviewServices, *, create_only=False
 ):
     async with services.db.tenant(principal.user_id) as conn:
         row = await conn.fetchrow(
             """
-            INSERT INTO agentic_labelers(name,model,max_tool_calls,instructions,configured_via) VALUES ($1,$2,$3,$4,$5)
-            ON CONFLICT (user_id,name) DO UPDATE
+            INSERT INTO agentic_labelers(name,model,max_tool_calls,instructions,configured_via,reasoning_effort)
+            VALUES ($1,$2,$3,$4,$5,$6)
+            ON CONFLICT (user_id,name,built_in) WHERE deleted_at IS NULL DO UPDATE
             SET model=EXCLUDED.model,max_tool_calls=EXCLUDED.max_tool_calls,
-                instructions=EXCLUDED.instructions,configured_via=EXCLUDED.configured_via
-            RETURNING id,name,model,max_tool_calls,instructions,configured_via
+                instructions=EXCLUDED.instructions,configured_via=EXCLUDED.configured_via,
+                reasoning_effort=EXCLUDED.reasoning_effort
+            WHERE NOT $7::boolean
+            RETURNING id,name,model,max_tool_calls,instructions,configured_via,reasoning_effort,built_in
         """,
             body.name,
             body.model,
             body.max_tool_calls,
             body.instructions,
             principal.origin,
+            body.reasoning_effort,
+            create_only,
         )
-        assert row is not None  # UPSERT ... RETURNING
-        return dict(row)
+    if row is None:
+        raise HTTPException(409, "A custom labeler already uses this name.")
+    return dict(row)
+
+
+@router.put("/agentic-labelers/{labeler_id}")
+async def update_labeler(labeler_id: int, body: Labeler, request: Request):
+    principal = principal_for(request)
+    services = services_for(request.app)
+    try:
+        async with services.db.tenant(principal.user_id) as conn:
+            row = await conn.fetchrow(
+                """
+                UPDATE agentic_labelers
+                SET name=$2,model=$3,max_tool_calls=$4,instructions=$5,configured_via=$6,reasoning_effort=$7
+                WHERE id=$1 AND NOT built_in AND deleted_at IS NULL
+                RETURNING id,name,model,max_tool_calls,instructions,configured_via,reasoning_effort,built_in
+                """,
+                labeler_id,
+                body.name,
+                body.model,
+                body.max_tool_calls,
+                body.instructions,
+                principal.origin,
+                body.reasoning_effort,
+            )
+    except UniqueViolationError as error:
+        raise HTTPException(409, "A custom labeler already uses this name.") from error
+    if row is None:
+        raise HTTPException(404, "Editable labeler not found.")
+    return dict(row)
+
+
+@router.delete("/agentic-labelers/{labeler_id}", status_code=204)
+async def delete_labeler(labeler_id: int, request: Request):
+    principal = principal_for(request)
+    services = services_for(request.app)
+    async with services.db.tenant(principal.user_id) as conn:
+        # Keep the labeler ID available to historical results and queued requests.
+        deleted = await conn.fetchval(
+            """
+            UPDATE agentic_labelers SET deleted_at=coalesce(deleted_at,now())
+            WHERE id=$1 AND NOT built_in RETURNING id
+            """,
+            labeler_id,
+        )
+    if deleted is None:
+        raise HTTPException(404, "Editable labeler not found.")
 
 
 @router.post("/runs/{run_id}/agentic-label")
@@ -104,7 +161,8 @@ async def run_labeler(
 ):
     async with services.db.tenant(principal.user_id, readonly=True) as conn:
         labeler = await conn.fetchrow(
-            "SELECT * FROM agentic_labelers WHERE id=$1", labeler_id
+            "SELECT * FROM agentic_labelers WHERE id=$1 AND deleted_at IS NULL",
+            labeler_id,
         )
     if labeler is None:
         raise HTTPException(404, "Agentic labeler not found")
@@ -165,6 +223,7 @@ async def evaluate_run(
         "resolved_model": outcome.response.model_name,
         "harness_version": HARNESS_VERSION,
         "max_tool_calls": labeler["max_tool_calls"],
+        "reasoning_effort": labeler.get("reasoning_effort"),
         "labeler_id": labeler["id"],
         "instructions": labeler["instructions"],
         "configured_via": labeler["configured_via"],
@@ -324,6 +383,10 @@ async def run_agent(
             end = region.end
         return output
 
+    model_settings = OpenRouterModelSettings(parallel_tool_calls=False)
+    if (effort := labeler.get("reasoning_effort")) is not None:
+        model_settings["openrouter_reasoning"] = {"effort": effort}
+
     return await agent.run(
         json.dumps(
             {
@@ -334,5 +397,5 @@ async def run_agent(
             }
         ),
         usage_limits=UsageLimits(tool_calls_limit=limit, request_limit=limit + 4),
-        model_settings={"parallel_tool_calls": False},
+        model_settings=model_settings,
     )

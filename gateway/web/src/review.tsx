@@ -1,17 +1,19 @@
 import {AgentResults} from './agentic';
 import {useEffect, useMemo, useState} from 'react';
 import * as ToggleGroup from '@radix-ui/react-toggle-group';
-import {Eye, Pencil} from 'lucide-react';
+import {Eye, FilePenLine, Pencil} from 'lucide-react';
 import {Link} from 'react-router';
 import {CodeBlock, highlightLines, languageForPath} from './code';
 import type {Language} from './code';
 import {Disclosure} from './disclosure';
 import {findRangesPath, rangeParam} from './navigation';
 import {ReviewStages} from './stage-selector';
+import {TraceSelectionToggle} from './trace-selection';
+import {TooltipButton} from './tooltip-button';
 import {AnnotationVerdict, LabelButtons, RangeLink, rangeStatus, SourceReview} from './source-review';
 import type {SaveRange} from './source-review';
 import {Api, attribution, label, probability} from './api';
-import type {AnnotationEvent, Cell, History, Label, Mode, ProviderHistory, Range, ReviewMode, Run, Trace, TraceSelection} from './api';
+import type {AnnotationEvent, Cell, History, Label, Labeler, Mode, ProviderHistory, Range, ReviewMode, Run, Trace, TraceSelection} from './api';
 
 function Verdict({decision, confidence}: {decision: Label; confidence?: number | null}) {
   return <span className={`badge ${decision === null ? 'neutral' : decision ? 'violation' : 'clear'}`}>
@@ -55,8 +57,8 @@ function RangeResults({trace, cell, stages, open, language}: {
   return <section className="stage-card">
     <div className="stage-card-heading">
       <strong>Ranges</strong>
-      <button type="button" className="icon-action" aria-label={`Review ranges for ${cell.rule_id}`}
-        onClick={() => open(trace, cell, 'ranges')}><Eye size={15} aria-hidden="true"/></button>
+      <TooltipButton className="icon-action" tooltip="Review ranges" aria-label={`Review ranges for ${cell.rule_id}`}
+        onClick={() => open(trace, cell, 'ranges')}><Eye size={15} aria-hidden="true"/></TooltipButton>
     </div>
     {inProgress && <small><Stage cell={cell}/></small>}
     {noCandidates && <small>Pipeline found no candidate ranges</small>}
@@ -69,11 +71,14 @@ function RangeResults({trace, cell, stages, open, language}: {
   </section>;
 }
 
-export function Matrix({traces, stages, open, openFile, onRule, languages, traceLink, selectedRules, runAgent, agentBusy, selected, onSelect, compareLink}: {
+export function Matrix({traces, stages, open, openFile, onRule, languages, traceLink, selectedRules, agent, selected, onSelect, compareLink}: {
   traces: Trace[]; stages: Mode[]; open: OpenReview; openFile: (trace: Trace) => void;
   languages: Partial<Record<string, Language>>; traceLink: (trace: Trace) => string;
   selected: Set<string>; onSelect: (item: TraceSelection) => void; compareLink: (trace: Trace) => string;
-  runAgent?: (ids: number[]) => void; agentBusy: boolean;
+  agent: {
+    run: (ids: number[]) => void; labeler?: Labeler; busy: boolean;
+    pendingRuns: Set<number>; labeledRuns: Set<number>;
+  };
   onRule: (version: string) => void; selectedRules: string[];
 }) {
   if (!traces.length) return <div className="empty">No traces match these filters.</div>;
@@ -88,40 +93,54 @@ export function Matrix({traces, stages, open, openFile, onRule, languages, trace
         <small>{column.rule_path} · {column.rule_hash.slice(0, 8)}</small>
         <small>{column.project}</small>
       </th>)}</tr></thead>
-    <tbody>{traces.map(trace => <tr key={trace.id}>
-      <th scope="row">
-        <Link className="file-name" to={traceLink(trace)}>{trace.file_path}</Link>
-        <div className="file-actions">
-          <button type="button" className="text-button" aria-label={`View file ${trace.file_path}`}
-            onClick={() => openFile(trace)}>View file</button>
-          {runAgent && <button type="button" disabled={agentBusy} onClick={() => runAgent([...new Set(trace.cells.map(cell => cell.run_id))])}>Run labeler on all rules</button>}
-          <Link className="text-button" to={compareLink(trace)}>Compare revisions</Link>
-        </div>
-        <small>{trace.project} · {trace.key_name}</small>
-        <small>{new Date(trace.created_at).toLocaleString()}</small>
-      </th>
-      {columns.map(column => {
-        const cell = trace.cells.find(item => item.rule_version === column.rule_version);
-        if (!cell) return <td key={column.rule_version} className="void-cell">—</td>;
-        const language = languages[trace.id] ?? languageForPath(trace.file_path);
-        return <td key={column.rule_version}>
-          <label className="trace-selection"><input type="checkbox"
-            checked={selected.has(`${trace.id}:${cell.run_id}`)}
-            onChange={() => onSelect({trace_id: trace.id, run_id: cell.run_id})}/>
-            Select <span className="sr-only">{cell.rule_id} for {trace.file_path}</span></label>
-          {stages.includes('files') && <section className="stage-card">
-            <div className="stage-card-heading"><strong>File-level check</strong>
-              <button type="button" className="icon-action" aria-label={`Review file decision for ${cell.rule_id}`}
-                onClick={() => open(trace, cell, 'files')}><Pencil size={14} aria-hidden="true"/></button></div>
-            <div className="pipeline-verdict"><FileVerdict cell={cell}/></div>
-          </section>}
-          {stages.includes('files') && <AnnotationVerdict identity={cell.labeler_identity} decision={cell.file_label}/>}
-          <RangeResults trace={trace} cell={cell} stages={stages} language={language} open={open}/>
-          <AgentResults cell={cell} open={range => open(trace, cell, 'ranges', range)}/>
-          {runAgent && <button type="button" disabled={agentBusy} onClick={() => runAgent([cell.run_id])}>Run labeler</button>}
-        </td>;
-      })}
-    </tr>)}</tbody>
+    <tbody>{traces.map(trace => {
+      const unlabeledRuns = [...new Set(trace.cells.map(cell => cell.run_id))].filter(id => !agent.labeledRuns.has(id));
+      return <tr key={trace.id}>
+        <th scope="row">
+          <Link className="file-name" to={traceLink(trace)}>{trace.file_path}</Link>
+          <div className="file-actions">
+            <button type="button" className="text-button" aria-label={`View file ${trace.file_path}`}
+              onClick={() => openFile(trace)}>View file</button>
+            {agent.labeler && unlabeledRuns.length > 0 && <button type="button" disabled={agent.busy}
+              onClick={() => agent.run(unlabeledRuns)}>Label all remaining rules</button>}
+            <Link className="text-button" to={compareLink(trace)}>Compare revisions</Link>
+          </div>
+          <small>{trace.project} · {trace.key_name}</small>
+          <small>{new Date(trace.created_at).toLocaleString()}</small>
+        </th>
+        {columns.map(column => {
+          const cell = trace.cells.find(item => item.rule_version === column.rule_version);
+          if (!cell) return <td key={column.rule_version} className="void-cell">—</td>;
+          const language = languages[trace.id] ?? languageForPath(trace.file_path);
+          const labeling = agent.pendingRuns.has(cell.run_id);
+          const agentAction = agent.labeler
+            ? `${labeling ? 'Labeling with' : 'Run'} ${agent.labeler.name} · ${agent.labeler.model}`
+            : 'Set up an agent labeler';
+          return <td key={column.rule_version} className="trace-run-cell">
+            {stages.includes('files') && <section className="stage-card">
+              <div className="stage-card-heading"><strong>File-level check</strong>
+                <TooltipButton className="icon-action" tooltip="Review file decision" aria-label={`Review file decision for ${cell.rule_id}`}
+                  onClick={() => open(trace, cell, 'files')}><Pencil size={14} aria-hidden="true"/></TooltipButton></div>
+              <div className="pipeline-verdict"><FileVerdict cell={cell}/></div>
+            </section>}
+            {stages.includes('files') && <AnnotationVerdict identity={cell.labeler_identity} decision={cell.file_label}/>}
+            <RangeResults trace={trace} cell={cell} stages={stages} language={language} open={open}/>
+            <AgentResults cell={cell} open={range => open(trace, cell, 'ranges', range)}/>
+            <div className="trace-cell-actions">
+              <TraceSelectionToggle label={`${cell.rule_id} for ${trace.file_path}`}
+                selected={selected.has(`${trace.id}:${cell.run_id}`)}
+                onChange={() => onSelect({trace_id: trace.id, run_id: cell.run_id})}/>
+              {!agent.labeledRuns.has(cell.run_id) && <TooltipButton className="trace-cell-action trace-cell-labeler"
+                aria-label={`${agentAction} for ${cell.rule_id} in ${trace.file_path}`} aria-busy={labeling}
+                tooltip={agent.busy && !labeling ? 'Wait for the current labeling request to finish' : agentAction}
+                disabled={agent.busy} onClick={() => agent.run([cell.run_id])}>
+                {labeling ? <span className="spinner" aria-hidden="true"/> : <FilePenLine size={17} aria-hidden="true"/>}
+              </TooltipButton>}
+            </div>
+          </td>;
+        })}
+      </tr>;
+    })}</tbody>
   </table></div>;
 }
 

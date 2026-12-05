@@ -1,13 +1,13 @@
-import {AlignmentPanel, EvalSets, SelectionActions} from './evaluation';
-import {TraceExport} from './trace-export';
-import {LabelerSettings, useAgentRequest} from './agentic';
+import {AlignmentPanel, BuildDataset, Datasets} from './evaluation';
+import {useAgentRequest} from './agentic';
+import {LabelerSettings} from './labeler-settings';
 import {Keys, ModelSettings} from './settings';
 import {sampleQuery, TraceFilters, traceSearchParams} from './trace-filters';
 import {useCallback, useEffect, useMemo, useState} from 'react';
 import type {FormEvent} from 'react';
 import {createRoot} from 'react-dom/client';
 import {useQueryStates} from 'nuqs';
-import {BrowserRouter, Link, matchRoutes, useLocation, useNavigate} from 'react-router';
+import {BrowserRouter, Link, matchRoutes, Navigate, useLocation, useNavigate} from 'react-router';
 import {NuqsAdapter} from 'nuqs/adapters/react-router/v7';
 import {closedReview, findRangesPath, gatewayQuery, modelsPath, navigation, rangeParam, routes, sectionPaths, tracePath} from './navigation';
 import {Api} from './api';
@@ -16,6 +16,11 @@ import type {Section} from './navigation';
 import {isLanguage, languageForPath} from './code';
 import {Matrix, ReviewPanel} from './review';
 import {TableStages} from './stage-selector';
+import {TooltipProvider} from './tooltip-button';
+import {traceSelectionLimit} from './trace-selection';
+import type {TraceSelectionActions} from './trace-selection';
+import {Disclosure} from './disclosure';
+import {FilePenLine} from 'lucide-react';
 import type {Bounds} from './source-review';
 import './style.css';
 
@@ -74,7 +79,10 @@ function App() {
   </section></main>;
   if (matched.route.id === 'home') return <LegacyHome api={api}/>;
   if (matched.route.id === 'find') return <FindRanges api={api} run={matched.params.runId ?? ''}/>;
-  const section: Section = matched.route.id === 'evals' ? 'evals' : matched.route.id === 'labelers' ? 'labelers' : matched.route.id === 'keys' ? 'keys'
+  if (matched.route.id === 'legacy-datasets') {
+    return <Navigate replace to={{pathname: sectionPaths.datasets, search: location.search, hash: location.hash}}/>;
+  }
+  const section: Section = matched.route.id === 'datasets' ? 'datasets' : matched.route.id === 'labelers' ? 'labelers' : matched.route.id === 'keys' ? 'keys'
     : matched.route.id === 'projects' || matched.route.id === 'models' ? 'projects' : 'traces';
   return <Workspace api={api} section={section} project={matched.params.projectId ?? ''}
     traceId={matched.params.traceId} models={matched.params.pipelineId} logout={() => {
@@ -211,7 +219,9 @@ function Workspace({api, logout, section, project, traceId, models}: {
   const selectedTrace = query.reviewTrace ?? (query.run ? traceId : undefined);
   const [selection, setSelection] = useState<TraceSelection[]>([]);
   const [labelers, setLabelers] = useState<Labeler[]>([]);
-  const [submittingAgent, setSubmittingAgent] = useState(false);
+  const [submittingRuns, setSubmittingRuns] = useState<number[] | null>(null);
+  const [queuedAgent, setQueuedAgent] = useState<{id: number; run_ids: number[]}>();
+  const [agentControlsOpen, setAgentControlsOpen] = useState(false);
   const [stoppingAgent, setStoppingAgent] = useState(false);
   const [sampleCount, setSampleCount] = useState(10);
   const [sampleThreshold, setSampleThreshold] = useState(0.65);
@@ -319,25 +329,50 @@ function Workspace({api, logout, section, project, traceId, models}: {
   }, [api, reload, rule, section, selectedTrace, visibleTrace]);
 
   const agentStatus = useAgentRequest(api, section === 'traces' ? query.agentRequest : null, refresh, setError);
-  const agentBusy = submittingAgent || Boolean(query.agentRequest && !agentStatus?.done);
+  const agentBusy = submittingRuns !== null || Boolean(query.agentRequest && !agentStatus?.done);
   const agentDisagreements = agentStatus?.items.filter(item => item.result?.pipeline_disagrees) ?? [];
   const selectedLabeler = labelers.find(item => item.id === query.agent) ?? labelers[0];
   const pageSelection = traces.flatMap(trace => trace.matching_run_ids
     .filter(id => trace.cells.some(cell => cell.run_id === id)).map(run_id => ({trace_id: trace.id, run_id})));
-  const matchingRuns = [...new Set(pageSelection.map(item => item.run_id))].slice(0, 250);
+  const visibleLabeledRuns = new Set(traces.flatMap(trace => trace.cells)
+    .filter(cell => cell.agentic_labels.some(result => result.labeler_id === selectedLabeler?.id)).map(cell => cell.run_id));
+  if (agentStatus && agentStatus.labeler_id === selectedLabeler?.id) {
+    for (const item of agentStatus.items) {
+      if (item.run_id !== null && item.status === 'completed') visibleLabeledRuns.add(item.run_id);
+    }
+  }
+  const queuedRuns = !agentStatus && queuedAgent?.id === query.agentRequest ? queuedAgent.run_ids : [];
+  const pendingAgentRuns = new Set(submittingRuns ?? queuedRuns);
+  for (const item of agentStatus?.items ?? []) {
+    if (item.run_id !== null && item.status === 'pending') pendingAgentRuns.add(item.run_id);
+  }
+  const matchingRuns = [...new Set(pageSelection.map(item => item.run_id))]
+    .filter(id => !visibleLabeledRuns.has(id)).slice(0, 250);
+  const selectedRuns = [...new Set(selection.map(item => item.run_id))].filter(id => !visibleLabeledRuns.has(id));
   const selectionKey = (item: TraceSelection) => `${item.trace_id}:${item.run_id}`;
   const selected = new Set(selection.map(selectionKey));
   function selectItems(items: TraceSelection[]) {
-    setSelection(current => [...new Map([...current, ...items].map(item => [selectionKey(item), item])).values()].slice(0, 250));
+    setSelection(current => [...new Map([...current, ...items].map(item => [selectionKey(item), item])).values()]
+      .slice(0, traceSelectionLimit));
   }
+  const selectionActions: TraceSelectionActions = {
+    items: selection,
+    matchingOnPage: pageSelection.length,
+    addPageMatches: () => selectItems(pageSelection),
+    clear: () => setSelection([]),
+  };
   function toggleItem(item: TraceSelection) {
     if (selected.has(selectionKey(item))) {
       setSelection(current => current.filter(entry => selectionKey(entry) !== selectionKey(item)));
     } else selectItems([item]);
   }
   async function runAgent(ids?: number[]) {
-    if (!selectedLabeler || submittingAgent) return;
-    setSubmittingAgent(true);
+    if (agentBusy || (ids && !ids.length)) return;
+    if (!selectedLabeler) {
+      setAgentControlsOpen(true);
+      return;
+    }
+    setSubmittingRuns(ids ?? []);
     setStoppingAgent(false);
     setError('');
     const target = ids ? {run_ids: ids} : {
@@ -345,12 +380,13 @@ function Workspace({api, logout, section, project, traceId, models}: {
       below_confidence: sampleThreshold,
     };
     try {
-      const next = await api.json<{id: number}>('/agent-requests', 'POST', {labeler_id: selectedLabeler.id, ...target});
-      void setQuery({agentRequest: next.id});
+      const next = await api.json<{id: number; run_ids: number[]}>('/agent-requests', 'POST', {labeler_id: selectedLabeler.id, ...target});
+      setQueuedAgent(next);
+      await setQuery({agentRequest: next.id});
     } catch (error) {
       setError((error as Error).message);
     } finally {
-      setSubmittingAgent(false);
+      setSubmittingRuns(null);
     }
   }
 
@@ -381,7 +417,7 @@ function Workspace({api, logout, section, project, traceId, models}: {
         <Link to="/traces" aria-current={section === 'traces' ? 'page' : undefined}>Traces</Link>
         <Link to="/pipelines" aria-current={section === 'projects' ? 'page' : undefined}>Projects</Link>
         <Link to="/agentic-labelers" aria-current={section === 'labelers' ? 'page' : undefined}>Agent labelers</Link>
-        <Link to="/eval-sets" aria-current={section === 'evals' ? 'page' : undefined}>Evaluation sets</Link>
+        <Link to={sectionPaths.datasets} aria-current={section === 'datasets' ? 'page' : undefined}>Datasets</Link>
         <Link to="/api-keys" aria-current={section === 'keys' ? 'page' : undefined}>API keys</Link>
       </nav>
       <button className="quiet" type="button" onClick={logout}>Sign out</button>
@@ -395,60 +431,69 @@ function Workspace({api, logout, section, project, traceId, models}: {
               <p className="muted trace-intro">Each row is a file snapshot. Each rule has its own results for that file.</p></div>
           </div>
           {traceId && <Link to={gatewayQuery(tracePath(project), {...query, ...closedReview, page: null})}>← Project traces</Link>}
-          <TraceFilters api={api} query={query} setQuery={setQuery} project={project}
-            projects={projects} keys={keys} labelers={labelers} ruleScope={ruleScope.toString()}/>
-          <div className="trace-data-actions">
-            <TraceExport api={api} scope={scope} selection={selection} labelers={labelers} onError={setError}/>
-            <SelectionActions api={api} selection={selection} labelers={labelers} onError={setError}
-              matchingOnPage={pageSelection.length} onSelectPage={() => selectItems(pageSelection)} onClear={() => setSelection([])}/>
-          </div>
-          <div className="matrix-bar">
+          <section className="trace-filter-group" aria-label="Trace filters">
+            <TraceFilters api={api} query={query} setQuery={setQuery} project={project}
+              projects={projects} keys={keys} labelers={labelers} ruleScope={ruleScope.toString()}/>
             <TableStages selected={stages} onChange={stages => void setQuery({stages})}/>
-            <div className="trace-table-actions">
-              <button className="quiet" type="button" onClick={refresh}>Refresh</button>
-              {!traceId && <nav className="pagination" aria-label="Trace pages">
-                <button type="button" disabled={!page} onClick={() => void setQuery({page: page - 1})}>← Previous</button>
-                <span>Page {page + 1}</span>
-                <button type="button" disabled={!data?.more} onClick={() => void setQuery({page: page + 1})}>Next →</button>
-              </nav>}
+          </section>
+          <section className="trace-actions" aria-label="Trace actions">
+            <div className="trace-action-panels">
+              <Disclosure label={<span className="icon-label">
+                {agentBusy ? <span className="spinner" aria-hidden="true"/> : <FilePenLine size={17} aria-hidden="true"/>}
+                <span>Agentic Labeling{agentBusy && <span className="sr-only"> in progress</span>}
+                  {Boolean(agentStatus?.counts.failed) && <small className="action-title-count"> {agentStatus?.counts.failed} failed</small>}
+                </span>
+              </span>} open={agentControlsOpen} onOpenChange={setAgentControlsOpen}>
+                <div className="agent-controls">
+                  {selectedLabeler ? <>
+                    <label><span className="icon-label"><FilePenLine size={15} aria-hidden="true"/>Labeler to run</span>
+                      <select value={selectedLabeler.id} disabled={agentBusy}
+                        onChange={event => void setQuery({agent: Number(event.target.value)})}>
+                        {labelers.map(item => <option key={item.id} value={item.id}>{item.name}{item.built_in ? ' (built-in)' : ''}</option>)}
+                      </select></label>
+                    <button type="button" disabled={agentBusy || !matchingRuns.length}
+                      onClick={() => void runAgent(matchingRuns)}>Run on page matches ({matchingRuns.length})</button>
+                    {selection.length > 0 && <button type="button" disabled={agentBusy || !selectedRuns.length}
+                      onClick={() => void runAgent(selectedRuns)}>Run on selected</button>}
+                    <form className="agent-sample" onSubmit={event => {event.preventDefault(); void runAgent();}}>
+                      <label>Sample <input type="number" required min={1} max={100} value={sampleCount}
+                        onChange={event => setSampleCount(event.target.valueAsNumber || 0)}/></label>
+                      <label>File confidence below <input type="number" required min={0} max={1} step="any" value={Number.isNaN(sampleThreshold) ? '' : sampleThreshold}
+                        onChange={event => setSampleThreshold(event.target.valueAsNumber)}/></label>
+                      <button disabled={agentBusy} title="Queue the lowest-confidence unlabeled runs across all matches">Queue sample</button>
+                    </form>
+                    {query.agentRequest && <div className="agent-request-status">
+                      <span role="status">{agentStatus ? `Request #${agentStatus.id} · ${agentStatus.counts.completed} completed · ${agentStatus.counts.pending} pending${agentStatus.counts.failed ? ` · ${agentStatus.counts.failed} failed` : ''}${agentStatus.counts.cancelled ? ` · ${agentStatus.counts.cancelled} cancelled` : ''}` : `Loading request #${query.agentRequest}…`}</span>
+                      {agentStatus && !agentStatus.done && <button type="button" disabled={stoppingAgent}
+                        onClick={() => void stopAgentBatch()}>Cancel queued runs</button>}
+                      <button type="button" className="quiet" onClick={() => void setQuery({agentRequest: null})}>Hide request</button>
+                      {agentDisagreements.length > 0 && <details><summary>{agentDisagreements.length} pipeline disagreements</summary>
+                        <ul>{agentDisagreements.map(({run_id, result}) => <li key={run_id}>
+                          <Link to={gatewayQuery(tracePath(result?.project, result?.trace_id), {run: run_id, agentRequest: query.agentRequest})}>Review run {run_id}</Link>
+                        </li>)}</ul>
+                      </details>}
+                      {Boolean(agentStatus?.counts.failed) && <details><summary>Request errors</summary><ul>
+                        {agentStatus?.items.filter(item => item.status === 'failed').map(item => <li key={item.run_id}>Run {item.run_id} · {item.result?.error}</li>)}
+                      </ul></details>}
+                    </div>}
+                  </> : <Link to="/agentic-labelers">Set up an agent labeler</Link>}
+                </div>
+              </Disclosure>
+              <BuildDataset api={api} selection={selectionActions} onError={setError}/>
             </div>
-          </div>
-          <div className="matrix-bar agent-controls">
-            {selectedLabeler ? <>
-              <label>Labeler to run <select value={selectedLabeler.id} disabled={agentBusy}
-                onChange={event => void setQuery({agent: Number(event.target.value)})}>
-                {labelers.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
-              </select></label>
-              <button type="button" disabled={agentBusy || !matchingRuns.length}
-                onClick={() => void runAgent(matchingRuns)}>Run on page matches ({matchingRuns.length})</button>
-              {selection.length > 0 && <button type="button" disabled={agentBusy}
-                onClick={() => void runAgent([...new Set(selection.map(item => item.run_id))])}>Run on selected</button>}
-              <form className="agent-sample" onSubmit={event => {event.preventDefault(); void runAgent();}}>
-                <label>Sample <input type="number" required min={1} max={100} value={sampleCount}
-                  onChange={event => setSampleCount(event.target.valueAsNumber || 0)}/></label>
-                <label>File confidence below <input type="number" required min={0} max={1} step="any" value={Number.isNaN(sampleThreshold) ? '' : sampleThreshold}
-                  onChange={event => setSampleThreshold(event.target.valueAsNumber)}/></label>
-                <button disabled={agentBusy} title="Queue the lowest-confidence unlabeled runs across all matches">Queue sample</button>
-              </form>
-              {query.agentRequest && <div className="agent-request-status">
-                <span role="status">{agentStatus ? `Request #${agentStatus.id} · ${agentStatus.counts.completed} completed · ${agentStatus.counts.pending} pending${agentStatus.counts.failed ? ` · ${agentStatus.counts.failed} failed` : ''}${agentStatus.counts.cancelled ? ` · ${agentStatus.counts.cancelled} cancelled` : ''}` : `Loading request #${query.agentRequest}…`}</span>
-                {agentStatus && !agentStatus.done && <button type="button" disabled={stoppingAgent}
-                  onClick={() => void stopAgentBatch()}>Cancel queued runs</button>}
-                <button type="button" className="quiet" onClick={() => void setQuery({agentRequest: null})}>Hide request</button>
-                {agentDisagreements.length > 0 && <details><summary>{agentDisagreements.length} pipeline disagreements</summary>
-                  <ul>{agentDisagreements.map(({run_id, result}) => <li key={run_id}>
-                    <Link to={gatewayQuery(tracePath(result?.project, result?.trace_id), {run: run_id, agentRequest: query.agentRequest})}>Review run {run_id}</Link>
-                  </li>)}</ul>
-                </details>}
-                {Boolean(agentStatus?.counts.failed) && <details><summary>Request errors</summary><ul>
-                  {agentStatus?.items.filter(item => item.status === 'failed').map(item => <li key={item.run_id}>Run {item.run_id} · {item.result?.error}</li>)}
-                </ul></details>}
-              </div>}
-            </> : <Link to="/agentic-labelers">Set up an agent labeler</Link>}
+          </section>
+          <div className="matrix-bar trace-table-actions">
+            <button className="quiet" type="button" onClick={refresh}>Refresh</button>
+            {!traceId && <nav className="pagination" aria-label="Trace pages">
+              <button type="button" disabled={!page} onClick={() => void setQuery({page: page - 1})}>← Previous</button>
+              <span>Page {page + 1}</span>
+              <button type="button" disabled={!data?.more} onClick={() => void setQuery({page: page + 1})}>Next →</button>
+            </nav>}
           </div>
           {data ? <Matrix selected={selected} onSelect={toggleItem}
             compareLink={trace => gatewayQuery(tracePath(trace.project), {pathContains: trace.file_path, key: String(trace.key_id), sort: 'newest'})}
-            runAgent={selectedLabeler ? ids => void runAgent(ids) : undefined} agentBusy={agentBusy} traces={traces} stages={stages} open={open}
+            agent={{run: ids => void runAgent(ids), labeler: selectedLabeler, busy: agentBusy, pendingRuns: pendingAgentRuns,
+              labeledRuns: visibleLabeledRuns}} traces={traces} stages={stages} open={open}
             languages={selectedTrace && language ? {[selectedTrace]: language} : {}}
             openFile={trace => open(trace, undefined, 'files')}
             traceLink={trace => gatewayQuery(tracePath(trace.project, trace.id), {...query, ...closedReview, page: null})}
@@ -457,11 +502,12 @@ function Workspace({api, logout, section, project, traceId, models}: {
             })}/>
             : <p role="status">Loading traces…</p>}
         </>}
-        {section === 'evals' && <>
+        {section === 'datasets' && <>
+          <Datasets api={api} onError={setError}/>
           <AlignmentPanel api={api} projects={projects} labelers={labelers} onError={setError}/>
-          <EvalSets api={api} onError={setError}/>
         </>}
-        {section === 'labelers' && <LabelerSettings api={api} items={labelers} refresh={refresh} onError={setError}/>}
+        {section === 'labelers' && <LabelerSettings api={api} items={labelers} refresh={refresh} onError={setError}
+          onDeleted={id => setLabelers(items => items.filter(item => item.id !== id))}/>}
         {section === 'keys' && <Keys api={api} keys={keys} refresh={refresh} onError={setError}/>}
         {section === 'projects' && <>
           <h1>Projects</h1>
@@ -505,4 +551,6 @@ function Workspace({api, logout, section, project, traceId, models}: {
   </>;
 }
 
-createRoot(document.getElementById('root')!).render(<BrowserRouter><NuqsAdapter><App/></NuqsAdapter></BrowserRouter>);
+createRoot(document.getElementById('root')!).render(
+  <BrowserRouter><NuqsAdapter><TooltipProvider delayDuration={200}><App/></TooltipProvider></NuqsAdapter></BrowserRouter>
+);

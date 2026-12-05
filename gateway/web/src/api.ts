@@ -1,5 +1,7 @@
 export type Identity = {type: 'HUMAN' | 'BOT'; origin: string; invoked_via?: string; configured_via?: string; harness_version?: string; name?: string; model?: string; user_id?: number; confidence?: number | null};
-export type Labeler = {id: number; name: string; model: string; max_tool_calls: number; instructions: string; configured_via: string | null};
+export type ReasoningEffort = 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh';
+export type Labeler = {id: number; name: string; model: string; max_tool_calls: number; instructions: string;
+  configured_via: string | null; reasoning_effort: ReasoningEffort | null; built_in: boolean};
 export type AgentLabel = {labeler_id: number; violates: boolean; labeler_identity: Identity; ranges: {start: number; end: number}[]};
 export const annotationSources = {
   human: 'Any human', webapp: 'Browser', ide: 'IDE', mcp: 'MCP', cli: 'CLI', api: 'REST API', legacy: 'Legacy',
@@ -7,6 +9,7 @@ export const annotationSources = {
 
 export function sourceName(origin: string | null) {
   if (origin === null) return annotationSources.legacy;
+  if (origin === 'builtin') return 'Built-in';
   return annotationSources[origin as keyof typeof annotationSources] ?? origin;
 }
 
@@ -33,7 +36,7 @@ export type Range = {
   preview?: string;
 };
 export type AgentRequest = {
-  id: number; done: boolean; counts: Record<'pending' | 'completed' | 'failed' | 'cancelled', number>;
+  id: number; labeler_id: number; done: boolean; counts: Record<'pending' | 'completed' | 'failed' | 'cancelled', number>;
   items: {run_id: number | null; status: string; result: {error?: string; pipeline_disagrees?: boolean; trace_id?: string; project?: string;
     instructions?: string; baseline_instructions?: string; test_baseline?: number; test_candidate?: number;
     test_count?: number; model?: string; reflection_model?: string} | null}[];

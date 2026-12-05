@@ -251,9 +251,9 @@ def make_mcp(services: review.ReviewServices):
     ) -> dict[str, Any]:
         """Save runs from one rule revision with a copy of their expected answers.
 
-        For each run, use a saved agent result, a past file annotation, or an explicit answer.
-        With only run_id, the current file annotation supplies the answer. Returns a set ID
-        and a REST path for downloading its JSONL.
+        Choose annotation_source "human" (default) or "mcp". Use the current file
+        annotation or specify a matching past annotation_event_id for a run.
+        Returns a set ID and a REST path for downloading its JSONL.
         """
         result = await evaluation.create_set(dataset, principal(ctx), services)
         return {**result, "export_path": f"/v1/eval-sets/{result['id']}/export"}

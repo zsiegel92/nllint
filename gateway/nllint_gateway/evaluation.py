@@ -6,58 +6,34 @@ from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
-from pydantic import Field, StringConstraints, model_validator
+from pydantic import Field, StringConstraints
 
 from .auth import Principal, operator
-from .contracts import LineRange, Strict, source_lines
-from .review import decode_identity
+from .contracts import Strict
+from .review import check_reviewer, decode_identity
 from .services import ReviewServices, principal_for, services_for
 from .trace_search import RULE_VERSION_ID
 
 router = APIRouter(prefix="/api", dependencies=[Depends(operator)])
 
 
+AnnotationSource = Literal["human", "mcp"]
+
+
 class Reference(Strict):
     run_id: int = Field(ge=1, description="Run from the baseline rule revision.")
-    labeler_id: int | None = Field(
-        default=None, ge=1, description="Use this labeler’s saved result for the run."
-    )
     annotation_event_id: int | None = Field(
         default=None,
         ge=1,
-        description="Use a past file annotation from this run’s pair.",
+        description="Use a past file annotation from this run’s pair and the selected source.",
     )
-    violates: bool | None = Field(
-        default=None, description="Explicit expected file verdict."
-    )
-    ranges: list[LineRange] | None = Field(
-        default=None,
-        max_length=200,
-        description="Complete expected range list. Use an empty list for a confirmed negative.",
-    )
-
-    @model_validator(mode="after")
-    def consistent(self):
-        sources = (
-            self.labeler_id is not None,
-            self.annotation_event_id is not None,
-            self.violates is not None or self.ranges is not None,
-        )
-        if sum(sources) > 1:
-            raise ValueError("Select one reference source per run")
-        if (
-            self.violates is not None
-            and self.ranges is not None
-            and self.violates != bool(self.ranges)
-        ):
-            raise ValueError("The file verdict must agree with the full range list")
-        return self
 
 
 class NewEvalSet(Strict):
     name: Annotated[
         str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)
     ]
+    annotation_source: AnnotationSource = "human"
     examples: list[Reference] = Field(min_length=1, max_length=250)
 
 
@@ -76,15 +52,14 @@ class Evaluation(Strict):
     limit: int = Field(default=20, ge=1, le=100)
 
 
-async def freeze_reference(conn, example: Reference, principal: Principal):
+async def freeze_reference(conn, example: Reference, source: AnnotationSource):
     row = await conn.fetchrow(
         f"""
-        SELECT f.id AS pair_id,f.file_label,f.labeler_identity::text,s.body AS source,
+        SELECT f.id AS pair_id,f.file_label,f.labeler_identity::text,
                f.key_id,f.file_hash,f.file_path,f.rule_path,f.prompt_hash,r.version AS routing_version,
                {RULE_VERSION_ID} AS rule_version
         FROM runs r JOIN file_rules f ON f.id=r.pair_id
         JOIN trace_runs tr ON tr.run_id=r.id AND tr.trace_id=r.batch_id
-        JOIN texts s ON (s.key_id,s.hash)=(f.key_id,f.file_hash)
         WHERE r.id=$1
     """,
         example.run_id,
@@ -92,23 +67,7 @@ async def freeze_reference(conn, example: Reference, principal: Principal):
     if row is None:
         raise HTTPException(404, f"Run {example.run_id} not found")
 
-    if example.labeler_id is not None:
-        label = await conn.fetchrow(
-            """
-            SELECT ranges::text,labeler_identity::text
-            FROM agentic_labels WHERE run_id=$1 AND labeler_id=$2
-        """,
-            example.run_id,
-            example.labeler_id,
-        )
-        if label is None:
-            raise HTTPException(
-                422, f"Run {example.run_id} has no result from this labeler"
-            )
-        ranges = json.loads(label["ranges"])
-        expected = bool(ranges)
-        identity = json.loads(label["labeler_identity"])
-    elif example.annotation_event_id is not None:
+    if example.annotation_event_id is not None:
         event = await conn.fetchrow(
             """
             SELECT decision,labeler_identity::text FROM annotation_history
@@ -123,41 +82,19 @@ async def freeze_reference(conn, example: Reference, principal: Principal):
                 f"No file decision for this annotation event on run {example.run_id}",
             )
         expected = event["decision"]
-        ranges = [] if expected is False else None
-        identity = json.loads(event["labeler_identity"])
-    elif example.ranges is not None or example.violates is not None:
-        ranges = (
-            [span.model_dump() for span in example.ranges]
-            if example.ranges is not None
-            else None
-        )
-        expected = bool(ranges) if ranges is not None else example.violates
-        identity = {
-            "origin": principal.origin,
-            "user_id": principal.user_id,
-            "kind": "explicit-reference",
-        }
+        identity = decode_identity(event["labeler_identity"])
     else:
         expected = row["file_label"]
-        if expected is None:
-            raise HTTPException(422, f"Run {example.run_id} has no file annotation")
-        ranges = [] if expected is False else None
         identity = decode_identity(row["labeler_identity"])
 
-    if ranges is not None:
-        ranges.sort(key=lambda span: (span["start"], span["end"]))
-        end = 0
-        count = len(source_lines(row["source"]))
-        for span in ranges:
-            if span["start"] <= end or span["end"] > count:
-                raise HTTPException(
-                    422,
-                    f"Run {example.run_id} has overlapping or out-of-bounds reference ranges",
-                )
-            end = span["end"]
+    if expected is None or not check_reviewer(identity, source):
+        source_name = "human" if source == "human" else "MCP"
+        raise HTTPException(
+            422, f"Run {example.run_id} has no matching {source_name} file annotation"
+        )
     return {
         "violates": expected,
-        "ranges": ranges,
+        "ranges": [] if expected is False else None,
         "labeler_identity": identity,
         "annotation_event_id": example.annotation_event_id,
         **{
@@ -190,7 +127,10 @@ async def create_set(body: NewEvalSet, principal: Principal, services: ReviewSer
         if row is None:
             raise HTTPException(409, "An evaluation set with this name already exists")
         references = [
-            (example.run_id, await freeze_reference(conn, example, principal))
+            (
+                example.run_id,
+                await freeze_reference(conn, example, body.annotation_source),
+            )
             for example in body.examples
         ]
         if len({ref["rule_version"] for _, ref in references}) != 1:

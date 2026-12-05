@@ -1,6 +1,6 @@
 import {createSerializer, parseAsArrayOf, parseAsInteger, parseAsString, parseAsStringLiteral} from 'nuqs';
 
-export const sectionPaths = {traces: '/traces', projects: '/pipelines', keys: '/api-keys', labelers: '/agentic-labelers', evals: '/eval-sets'} as const;
+export const sectionPaths = {traces: '/traces', projects: '/pipelines', keys: '/api-keys', labelers: '/agentic-labelers', datasets: '/datasets'} as const;
 export type Section = keyof typeof sectionPaths;
 
 export const routes = [
@@ -11,7 +11,8 @@ export const routes = [
   {id: 'projects', path: '/pipelines'},
   {id: 'models', path: '/pipelines/:pipelineId/models'},
   {id: 'labelers', path: '/agentic-labelers'},
-  {id: 'evals', path: '/eval-sets'},
+  {id: 'datasets', path: sectionPaths.datasets},
+  {id: 'legacy-datasets', path: '/eval-sets'},
   {id: 'keys', path: '/api-keys'},
   {id: 'find', path: '/find-ranges/:runId'},
 ] as const;
@@ -25,7 +26,6 @@ export function tracePath(project?: string, traceId?: string) {
 export const modelsPath = (projectId: number | string) => `/pipelines/${projectId}/models`;
 export const findRangesPath = (runId: number | string) => `/find-ranges/${runId}`;
 export const modes = ['files', 'ranges', 'adjudication'] as const;
-export const exportKinds = [...modes, 'annotated', 'all'] as const;
 export const reviewModes = ['files', 'ranges'] as const;
 export const issueLabels = {
   all: 'All traces',
@@ -64,9 +64,7 @@ export const navigation = {
   maxConfidence: parseAsString.withDefault(''),
   extraIssue: parseAsString.withDefault(''),
   match: parseAsStringLiteral(['all', 'any']).withDefault('all'),
-  includeAgentic: parseAsInteger,
   page: parseAsInteger.withDefault(0),
-  exportKind: parseAsStringLiteral(exportKinds).withDefault('adjudication'),
   run: parseAsInteger,
   reviewTrace: parseAsString,
   range: parseAsString,

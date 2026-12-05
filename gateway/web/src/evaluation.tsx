@@ -1,13 +1,15 @@
 import {useEffect, useState} from 'react';
 import type {FormEvent} from 'react';
+import {Download} from 'lucide-react';
 import {probability} from './api';
 import {parseAsInteger, useQueryState} from 'nuqs';
 import {useAgentRequest} from './agentic';
-import type {Api, Labeler, Project, TraceSelection} from './api';
-import {Disclosure} from './disclosure';
+import type {Api, Labeler, Project} from './api';
 import {Link} from 'react-router';
-import {gatewayQuery, tracePath} from './navigation';
+import {gatewayQuery, sectionPaths, tracePath} from './navigation';
 import {RulePicker} from './rule-picker';
+import {TraceSelectionPanel} from './trace-selection';
+import type {TraceSelectionActions} from './trace-selection';
 
 type EvalSet = {id: number; name: string; examples: number; baseline_rule_version: string};
 type Span = {start: number; end: number};
@@ -23,12 +25,11 @@ type Score = {
   more: boolean;
 };
 
-export function SelectionActions({api, selection, labelers, onError, matchingOnPage, onSelectPage, onClear}: {
-  api: Api; selection: TraceSelection[]; labelers: Labeler[]; onError: (message: string) => void;
-  matchingOnPage: number; onSelectPage: () => void; onClear: () => void;
+export function BuildDataset({api, selection, onError}: {
+  api: Api; selection: TraceSelectionActions; onError: (message: string) => void;
 }) {
   const [name, setName] = useState('');
-  const [reference, setReference] = useState('');
+  const [source, setSource] = useState<'human' | 'mcp'>('human');
   const [status, setStatus] = useState('');
   const [busy, setBusy] = useState(false);
   async function saveSet(event: FormEvent) {
@@ -36,9 +37,8 @@ export function SelectionActions({api, selection, labelers, onError, matchingOnP
     setBusy(true);
     setStatus('');
     try {
-      const examples = [...new Set(selection.map(item => item.run_id))].map(run_id =>
-        ({run_id, ...(reference ? {labeler_id: Number(reference)} : {})}));
-      const set = await api.json<EvalSet>('/eval-sets', 'POST', {name: name.trim(), examples});
+      const examples = [...new Set(selection.items.map(item => item.run_id))].map(run_id => ({run_id}));
+      const set = await api.json<EvalSet>('/eval-sets', 'POST', {name: name.trim(), annotation_source: source, examples});
       setName('');
       setStatus(`Saved ${set.examples} examples to ${set.name}`);
     } catch (error) {
@@ -47,30 +47,23 @@ export function SelectionActions({api, selection, labelers, onError, matchingOnP
       setBusy(false);
     }
   }
-  const title = selection.length ? `Build eval set (${selection.length} selected)` : 'Build eval set';
-  return <Disclosure label={title}>
-    <div className="selection-controls">
-      <p>Select individual rule results in the table or add this page’s matches. Selections carry across pages until you reload.</p>
-      <div className="selection-button-group" role="group" aria-label="Manage selected runs">
-        <button type="button" disabled={!matchingOnPage || selection.length >= 250} onClick={onSelectPage}>Add page matches</button>
-        <button type="button" disabled={!selection.length} onClick={onClear}>Clear selection</button>
-      </div>
-    </div>
-    {selection.length === 250 && <p role="status">250 runs selected. Deselect some to add more.</p>}
-    {selection.length > 0 && <section className="selection-section" aria-label="Save an evaluation set">
-      <h3>Save an evaluation set</h3>
-      <p>Keep a copy of the expected answers so you can score later revisions of this rule on the same files. Select runs from one rule revision. Each needs a file annotation or a result from the chosen labeler.</p>
+  return <TraceSelectionPanel title="Build dataset" selection={selection} detailsTitle="Save dataset">
+    {selection.items.length > 0 && <>
+      <p>Select runs from one rule revision. Each needs a file annotation from the source you choose.</p>
       <form className="create-project" onSubmit={saveSet}>
-        <label>Evaluation set name<input required maxLength={120} value={name} onChange={event => setName(event.target.value)}/></label>
-        <label>Reference labels<select value={reference} onChange={event => setReference(event.target.value)}>
-          <option value="">Current file annotations</option>
-          {labelers.map(item => <option key={item.id} value={item.id}>{item.name} · {item.model}</option>)}
-        </select></label>
-        <button className="primary" disabled={busy || !name.trim() || !selection.length}>Save evaluation set</button>
+        <label>Dataset name<input required maxLength={120} value={name} onChange={event => setName(event.target.value)}/></label>
+        <fieldset className="dataset-annotation-source">
+          <legend>Annotation source</legend>
+          <label className="inline-check"><input type="radio" name="dataset-annotation-source" checked={source === 'human'}
+            onChange={() => setSource('human')}/>Human only</label>
+          <label className="inline-check"><input type="radio" name="dataset-annotation-source" checked={source === 'mcp'}
+            onChange={() => setSource('mcp')}/>All MCP annotations</label>
+        </fieldset>
+        <button className="primary" disabled={busy || !name.trim()}>Save dataset</button>
       </form>
-      {status && <p role="status">{status} · <Link to="/eval-sets">View evaluation sets</Link></p>}
-    </section>}
-  </Disclosure>;
+      {status && <p role="status">{status} · <Link to={sectionPaths.datasets}>View datasets</Link></p>}
+    </>}
+  </TraceSelectionPanel>;
 }
 
 const fileLabels: Record<string, string> = {
@@ -87,7 +80,7 @@ function spans(items: Span[] | null) {
   return items?.length ? items.map(item => `L${item.start}${item.end === item.start ? '' : `–${item.end}`}`).join(', ') : '';
 }
 
-export function EvalSets({api, onError}: {api: Api; onError: (message: string) => void}) {
+export function Datasets({api, onError}: {api: Api; onError: (message: string) => void}) {
   const [sets, setSets] = useState<EvalSet[]>([]);
   const [setId, setSetId] = useState('');
   const [versions, setVersions] = useState<string[]>([]);
@@ -125,19 +118,23 @@ export function EvalSets({api, onError}: {api: Api; onError: (message: string) =
     }
   }
   return <>
-    <h1>Evaluation sets</h1>
-    <p>Compare rule revisions on the same source using saved expected answers. To create a set, open <strong>Build eval set</strong> in Traces.</p>
-    {sets.length ? <table><thead><tr><th>Set</th><th>Examples</th><th>Download</th></tr></thead>
+    <h1>Datasets</h1>
+    <p>Build a dataset from selected runs in <Link to={sectionPaths.traces}>Traces</Link>, then download it as JSONL or use it to score a rule revision.</p>
+    {sets.length ? <table className="settings-table dataset-table">
+      <thead><tr><th scope="col">Dataset</th><th scope="col">Examples</th><th scope="col">Download</th></tr></thead>
       <tbody>{sets.map(item => <tr key={item.id}>
-        <td>{item.name}</td><td>{item.examples}</td><td><a href={`/api/eval-sets/${item.id}/export`}>Export JSONL</a></td>
-      </tr>)}</tbody></table> : <p>No evaluation sets yet.</p>}
+        <th scope="row">{item.name}</th><td>{item.examples}</td>
+        <td><a className="primary icon-label dataset-download" href={`/api/eval-sets/${item.id}/export`}
+          aria-label={`Download JSONL for ${item.name}`}><Download size={16} aria-hidden="true"/>Download JSONL</a></td>
+      </tr>)}</tbody>
+    </table> : <p className="empty">No datasets yet.</p>}
     {sets.length > 0 && <form className="create-project" onSubmit={evaluate}>
-      <label>Evaluation set<select value={setId} required onChange={event => {
+      <label>Dataset<select value={setId} required onChange={event => {
         setSetId(event.target.value); setScore(undefined);
         const baseline = sets.find(item => String(item.id) === event.target.value);
         setVersions(baseline ? [baseline.baseline_rule_version] : []);
       }}>
-        <option value="">Choose a set</option>
+        <option value="">Choose a dataset</option>
         {sets.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
       </select></label>
       <RulePicker api={api} scope="" selected={versions} onChange={next => {setVersions(next.slice(-1)); setScore(undefined);}}/>

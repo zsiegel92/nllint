@@ -35,31 +35,25 @@ export function RangeLink({range, cell, onClick}: {range: Range; cell: Cell; onC
 }
 
 type Marker = {cell: Cell; range: Range; key: string; color: string; lane: number};
-type Hover = {marker: Marker; line: number; above: boolean};
+type Hover = {key: string; offset: number; above: boolean};
 
 function layout(cells: Cell[], lineCount: number) {
   const markers = cells.flatMap((cell, index) => [...cell.ranges, ...agentRanges(cell)].map(range => ({
     cell, range, color: range.agent ? 'var(--agent)' : `hsl(${(index * 137.508 + 217) % 360} 61% 42%)`,
     key: `${cell.run_id}:${rangeParam(range)}`, lane: 0,
-  }))).sort((a, b) => a.range.start - b.range.start || a.range.end - b.range.end || a.cell.run_id - b.cell.run_id);
+  }))).filter(marker => marker.range.start <= lineCount)
+    .sort((a, b) => a.range.start - b.range.start || a.range.end - b.range.end || a.cell.run_id - b.cell.run_id);
   const ends: number[] = [];
-  const byLine = new Map<number, Marker[]>();
   for (const marker of markers) {
-    if (marker.range.start > lineCount) continue;
     const free = ends.findIndex(end => end < marker.range.start);
     marker.lane = free < 0 ? ends.length : free;
     ends[marker.lane] = marker.range.end;
-    for (let line = marker.range.start; line <= Math.min(marker.range.end, lineCount); line++) {
-      const overlapping = byLine.get(line);
-      if (overlapping) overlapping.push(marker);
-      else byLine.set(line, [marker]);
-    }
   }
-  return {markers, byLine, lanes: ends.length};
+  return {markers, lanes: ends.length};
 }
 
-function colorStyle(color: string, column?: number): CSSProperties & {'--rule-color': string} {
-  return {'--rule-color': color, gridColumn: column};
+function colorStyle(color: string): CSSProperties & {'--rule-color': string} {
+  return {'--rule-color': color};
 }
 
 export function AnnotationVerdict({identity, decision}: {identity: Identity | null; decision: Label}) {
@@ -93,10 +87,10 @@ export function SourceReview({title, lines, cells, focus, onFocus, language, onL
   const [adding, setAdding] = useState(false);
   const [rangeRule, setRangeRule] = useState<number>();
   const [selection, setSelection] = useState<Bounds>();
-  const {markers, byLine, lanes} = useMemo(() => layout(cells, lines.length), [cells, lines.length]);
+  const {markers, lanes} = useMemo(() => layout(cells, lines.length), [cells, lines.length]);
   const focused = focus ? markers.find(marker => rangeParam(marker.range) === focus) : undefined;
   const focusIndex = focused ? markers.indexOf(focused) : -1;
-  const hovered = hover && markers.find(marker => marker.key === hover.marker.key);
+  const hovered = !adding && hover ? markers.find(marker => marker.key === hover.key) : undefined;
   const emphasized = focused ?? hovered;
   const selectedRule = cells.find(cell => cell.run_id === rangeRule) ?? (cells.length === 1 ? cells[0] : undefined);
 
@@ -112,10 +106,13 @@ export function SourceReview({title, lines, cells, focus, onFocus, language, onL
     if (next && onFocus) onFocus(next.range);
   }
 
-  function show(marker: Marker, line: number, target: HTMLElement) {
+  function show(marker: Marker, target: HTMLElement, pointerY?: number) {
     window.clearTimeout(dismiss.current);
-    const bottom = source.current?.getBoundingClientRect().bottom ?? Infinity;
-    setHover({marker, line, above: target.getBoundingClientRect().bottom + 120 > bottom});
+    const bounds = target.getBoundingClientRect();
+    const viewport = source.current?.getBoundingClientRect();
+    const y = pointerY ?? Math.max(bounds.top, viewport?.top ?? bounds.top);
+    const above = viewport ? y + 140 > viewport.bottom && y - viewport.top > viewport.bottom - y : false;
+    setHover({key: marker.key, offset: y - bounds.top, above});
   }
 
   function hide() {
@@ -140,7 +137,6 @@ export function SourceReview({title, lines, cells, focus, onFocus, language, onL
     </SourceHeader>
     {save && markers.length > 0 && <div className="range-legend">
       {markers.some(marker => marker.range.agent) && <span><i data-state="agent"/> Agent violation</span>}
-      {markers.some(marker => marker.range.annotation !== null) && <span><i data-reviewed="true"/> Reviewed range</span>}
       <span><i data-state="candidate"/> Unchecked candidate</span>
       <span><i data-state="violation"/> Pipeline violation</span>
       <span><i data-state="clear"/> Pipeline no violation</span>
@@ -188,54 +184,61 @@ export function SourceReview({title, lines, cells, focus, onFocus, language, onL
     </div>}
     <div className={`source ${adding ? 'adding' : ''}`} ref={source} onPointerMove={move}
       onPointerUp={() => {drag.current = null;}} onPointerCancel={() => {drag.current = null;}}>
-      <div className="source-sheet">{lines.map((tokens, index) => {
-        const line = index + 1;
-        const overlapping = byLine.get(line) ?? [];
-        const highlight = overlapping.find(marker => marker.key === emphasized?.key);
-        const marked = selection && selection.start <= line && line <= selection.end;
-        return <div key={line} data-line={line}
-          className={`source-line ${marked ? 'marked' : ''} ${highlight ? 'range-highlight' : ''} ${highlight?.range.start === line ? 'range-start' : ''} ${highlight?.range.end === line ? 'range-end' : ''}`}
-          style={highlight ? colorStyle(highlight.color) : undefined}>
-          {adding ? <button type="button" className="gutter" aria-label={`Select line ${line}`}
-            onPointerDown={event => {
-              if (event.button !== 0) return;
-              event.preventDefault();
-              event.currentTarget.setPointerCapture(event.pointerId);
-              drag.current = line;
-              setSelection({start: line, end: line});
-            }} onClick={event => {if (event.detail === 0) setSelection({start: line, end: line});}}>{line}</button>
-            : <span className="gutter" aria-hidden="true">{line}</span>}
-          <code className="syntax-code">{tokens.length ? <CodeTokens line={tokens}/> : ' '}</code>
-          {lanes > 0 && <div className="range-rails" style={{
-            gridTemplateColumns: `repeat(${lanes}, .55rem)`, zIndex: hover?.line === line ? 2 : 1,
-          }}>
-            {overlapping.map(marker => <button key={marker.key} type="button" className="range-marker"
-              style={colorStyle(marker.color, marker.lane + 1)}
+      <div className="source-sheet">
+        <div className="source-code">
+          {lines.map((tokens, index) => {
+            const line = index + 1;
+            const highlight = emphasized && line >= emphasized.range.start && line <= emphasized.range.end ? emphasized : undefined;
+            const marked = selection && selection.start <= line && line <= selection.end;
+            return <div key={line} data-line={line}
+              className={`source-line ${marked ? 'marked' : ''} ${highlight ? 'range-highlight' : ''} ${highlight?.range.start === line ? 'range-start' : ''} ${highlight?.range.end === line ? 'range-end' : ''}`}
+              style={highlight ? colorStyle(highlight.color) : undefined}>
+              {adding ? <button type="button" className="gutter" aria-label={`Select line ${line}`}
+                onPointerDown={event => {
+                  if (event.button !== 0) return;
+                  event.preventDefault();
+                  event.currentTarget.setPointerCapture(event.pointerId);
+                  drag.current = line;
+                  setSelection({start: line, end: line});
+                }} onClick={event => {if (event.detail === 0) setSelection({start: line, end: line});}}>{line}</button>
+                : <span className="gutter" aria-hidden="true">{line}</span>}
+              <code className="syntax-code">{tokens.length ? <CodeTokens line={tokens}/> : ' '}</code>
+            </div>;
+          })}
+        </div>
+        {lanes > 0 && <div className="range-rails" style={{gridTemplateColumns: `repeat(${lanes}, var(--range-lane-width))`}}>
+          {markers.map(marker => <div className="range-track" key={marker.key}
+            data-highlighted={marker.key === emphasized?.key} style={{...colorStyle(marker.color),
+              gridColumn: marker.lane + 1, gridRow: `${marker.range.start} / ${Math.min(marker.range.end, lines.length) + 1}`,
+            }}>
+            <button type="button" className="range-marker"
               data-state={marker.range.agent ? 'agent' : marker.range.model_decision === null ? marker.range.candidate ? 'candidate' : 'human' : marker.range.model_decision ? 'violation' : 'clear'}
-              data-reviewed={marker.range.annotation !== null}
-              data-highlighted={marker.key === emphasized?.key}
-              tabIndex={line === marker.range.start && !adding ? 0 : -1}
+              tabIndex={adding ? -1 : 0}
               aria-label={`${marker.cell.rule_id}, ${rangeText(marker.range)}, ${rangeStatus(marker.range)}${marker.range.annotation === null ? '' : `, ${attribution(marker.range.labeler_identity)}: ${label(marker.range.annotation)}`}`}
-              onPointerEnter={event => {if (!adding && !focused) show(marker, line, event.currentTarget);}}
+              onPointerEnter={event => {if (!adding && !focused) show(marker, event.currentTarget, event.clientY);}}
               onPointerLeave={hide}
-              onFocus={event => {if (!adding && !focused) show(marker, line, event.currentTarget);}}
+              onFocus={event => {
+                if (adding || focused) return;
+                if (hover?.key === marker.key) window.clearTimeout(dismiss.current);
+                else show(marker, event.currentTarget);
+              }}
               onBlur={hide}
               onClick={event => {
                 if (adding) return;
                 if (onFocus) onFocus(marker.range);
-                else show(marker, line, event.currentTarget);
-              }}/>)}
-            {!focused && !adding && save && hovered && hover?.line === line && <div
-            className={`range-hover-actions ${hover.above ? 'above' : ''}`} style={colorStyle(hovered.color)}
-            onPointerEnter={() => window.clearTimeout(dismiss.current)} onPointerLeave={hide}
-            onFocus={() => window.clearTimeout(dismiss.current)} onBlur={event => {
-              if (!event.currentTarget.contains(event.relatedTarget)) hide();
-            }}>
-              <RangeControls marker={hovered} save={save} busy={busy}/>
+                else show(marker, event.currentTarget, event.detail ? event.clientY : undefined);
+              }}/>
+            {!focused && save && hover && hovered?.key === marker.key && <div
+              className={`range-hover-actions ${hover.above ? 'above' : ''}`} style={{top: hover.offset}}
+              onPointerEnter={() => window.clearTimeout(dismiss.current)} onPointerLeave={hide}
+              onFocus={() => window.clearTimeout(dismiss.current)} onBlur={event => {
+                if (!event.currentTarget.contains(event.relatedTarget)) hide();
+              }}>
+              <RangeControls marker={marker} save={save} busy={busy}/>
             </div>}
-          </div>}
-        </div>;
-      })}</div>
+          </div>)}
+        </div>}
+      </div>
       {lines.length === 0 && <p className="muted">This file is empty.</p>}
     </div>
   </section>;

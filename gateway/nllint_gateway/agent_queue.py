@@ -60,8 +60,8 @@ async def create_request(
 
 async def get_labeler(conn, labeler_id):
     labeler = await conn.fetchrow(
-        """SELECT id,name,model,max_tool_calls,instructions,configured_via
-        FROM agentic_labelers WHERE id=$1 FOR UPDATE""",
+        """SELECT id,name,model,max_tool_calls,instructions,configured_via,reasoning_effort
+        FROM agentic_labelers WHERE id=$1 AND deleted_at IS NULL FOR UPDATE""",
         labeler_id,
     )
     if labeler is None:

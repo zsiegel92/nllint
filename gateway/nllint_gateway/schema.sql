@@ -218,8 +218,7 @@ CREATE TABLE IF NOT EXISTS agentic_labelers (
     name text NOT NULL,
     model text NOT NULL,
     max_tool_calls integer NOT NULL CHECK (max_tool_calls BETWEEN 0 AND 12),
-    UNIQUE (user_id,id),
-    UNIQUE (user_id,name)
+    UNIQUE (user_id,id)
 );
 
 CREATE TABLE IF NOT EXISTS agentic_labels (
@@ -236,6 +235,50 @@ CREATE TABLE IF NOT EXISTS agentic_labels (
 
 ALTER TABLE agentic_labelers ADD COLUMN IF NOT EXISTS instructions text NOT NULL DEFAULT '';
 ALTER TABLE agentic_labelers ADD COLUMN IF NOT EXISTS configured_via text;
+ALTER TABLE agentic_labelers ADD COLUMN IF NOT EXISTS reasoning_effort text
+    CHECK (reasoning_effort IN ('none','minimal','low','medium','high','xhigh'));
+ALTER TABLE agentic_labelers ADD COLUMN IF NOT EXISTS built_in boolean NOT NULL DEFAULT false;
+ALTER TABLE agentic_labelers ADD COLUMN IF NOT EXISTS deleted_at timestamptz;
+-- Keep a built-in labeler separate from a custom labeler with the same name.
+CREATE UNIQUE INDEX IF NOT EXISTS agentic_labelers_active_user_name_kind
+    ON agentic_labelers (user_id,name,built_in) WHERE deleted_at IS NULL;
+DROP INDEX IF EXISTS agentic_labelers_user_name_kind;
+ALTER TABLE agentic_labelers DROP CONSTRAINT IF EXISTS agentic_labelers_user_id_name_key;
+
+CREATE OR REPLACE FUNCTION nllint_seed_default_labeler(owner_id bigint) RETURNS void
+LANGUAGE plpgsql SET search_path=pg_catalog SET nllint.user_id=''
+AS $$
+BEGIN
+    PERFORM set_config('nllint.user_id', owner_id::text, true);
+    INSERT INTO public.agentic_labelers
+        (user_id,name,model,max_tool_calls,instructions,configured_via,reasoning_effort,built_in)
+    SELECT owner_id,'gpt-sol-6.2-low','openai/gpt-6.2-sol',4,
+        'Thoroughly adjudicate this potential code smell. Use as few lookups as possible but be sure to understand the context!',
+        'builtin','low',true
+    WHERE NOT EXISTS (
+        SELECT 1 FROM public.agentic_labelers
+        WHERE user_id=owner_id AND name='gpt-sol-6.2-low' AND built_in
+    )
+    ON CONFLICT (user_id,name,built_in) WHERE deleted_at IS NULL DO NOTHING;
+END $$;
+
+CREATE OR REPLACE FUNCTION nllint_seed_user_labeler() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog
+AS $$
+BEGIN
+    PERFORM public.nllint_seed_default_labeler(NEW.id);
+    RETURN NEW;
+END $$;
+
+REVOKE ALL ON FUNCTION nllint_seed_default_labeler(bigint), nllint_seed_user_labeler() FROM PUBLIC;
+DROP TRIGGER IF EXISTS seed_default_labeler ON users;
+CREATE TRIGGER seed_default_labeler AFTER INSERT ON users
+FOR EACH ROW EXECUTE FUNCTION nllint_seed_user_labeler();
+
+DO $$
+BEGIN
+    PERFORM public.nllint_seed_default_labeler(id) FROM public.users;
+END $$;
 
 CREATE TABLE IF NOT EXISTS agent_requests (
     user_id bigint NOT NULL DEFAULT nllint_user_id() REFERENCES users(id),
