@@ -376,7 +376,6 @@ class GatewayTest(unittest.TestCase):
             since = self.json(
                 client.get("/v1/sync", headers=key, params={"project": "demo"})
             )
-            self.assertTrue(since["pair_ids"])
             self.assertTrue(since["changes"][0]["has_violation"])
             self.assertIn('"snippet": "d"', client.get("/api/export/adjudication").text)
             response = client.get(

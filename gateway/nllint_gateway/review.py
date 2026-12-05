@@ -659,7 +659,7 @@ def protect_annotation(raw):
     identity = decode_identity(raw)
     if identity is None or identity["type"] == "HUMAN":
         raise HTTPException(
-            409, "A bot cannot replace or clear a human or legacy annotation"
+            409, "A bot cannot replace or clear a human or unattributed annotation"
         )
 
 
@@ -800,7 +800,7 @@ async def write_file_annotation(
             ):
                 raise HTTPException(
                     409,
-                    "A negative bot file label would suppress an accepted human or legacy range",
+                    "A negative bot file label would suppress an accepted human or unattributed range",
                 )
         if body.reject_all and body.decision is not False:
             raise HTTPException(
@@ -1061,7 +1061,7 @@ def check_reviewer(identity, origin: ReviewerOrigin | None) -> bool:
     if origin is None:
         return True
     if identity is None:
-        return origin == "legacy"
+        return origin == "unattributed"
     if origin == "human":
         return identity["type"] == "HUMAN"
     return identity["origin"] == origin

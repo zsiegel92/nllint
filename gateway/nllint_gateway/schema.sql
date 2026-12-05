@@ -63,6 +63,7 @@ CREATE TABLE IF NOT EXISTS file_rules (
     rule_hash text NOT NULL,
     prompt_hash text NOT NULL,
     file_label boolean,
+    labeler_identity jsonb,
     file_labeled_at timestamptz,
     force_requested boolean NOT NULL DEFAULT false,
     revision bigint NOT NULL DEFAULT 0,
@@ -171,24 +172,17 @@ CREATE TABLE IF NOT EXISTS questions (
     decision boolean,
     confidence double precision CHECK (confidence BETWEEN 0 AND 1),
     model text NOT NULL,
+    provider_request_id bigint,
     created_at timestamptz NOT NULL DEFAULT now(),
     PRIMARY KEY (run_id, stage, start_line, end_line),
     FOREIGN KEY (user_id,run_id) REFERENCES runs(user_id,id),
+    CONSTRAINT questions_provider_request_fk
+        FOREIGN KEY (user_id,provider_request_id) REFERENCES provider_requests(user_id,id),
     CHECK (
         (stage = 'adjudication' AND start_line >= 1 AND end_line >= start_line)
         OR (stage <> 'adjudication' AND start_line = 0 AND end_line = 0)
     )
 );
-ALTER TABLE questions ADD COLUMN IF NOT EXISTS provider_request_id bigint;
-DO $$
-BEGIN
-    IF NOT EXISTS (
-        SELECT FROM pg_constraint WHERE conrelid='questions'::regclass AND conname='questions_provider_request_fk'
-    ) THEN
-        ALTER TABLE questions ADD CONSTRAINT questions_provider_request_fk
-            FOREIGN KEY (user_id,provider_request_id) REFERENCES provider_requests(user_id,id);
-    END IF;
-END $$;
 
 CREATE TABLE IF NOT EXISTS range_candidates (
     user_id bigint NOT NULL DEFAULT nllint_user_id() REFERENCES users(id),
@@ -204,13 +198,11 @@ CREATE TABLE IF NOT EXISTS range_annotations (
     start_line integer NOT NULL CHECK (start_line >= 1),
     end_line integer NOT NULL CHECK (end_line >= start_line),
     decision boolean NOT NULL,
+    labeler_identity jsonb,
     updated_at timestamptz NOT NULL DEFAULT now(),
     PRIMARY KEY (pair_id, start_line, end_line),
     FOREIGN KEY (user_id,pair_id) REFERENCES file_rules(user_id,id)
 );
-
-ALTER TABLE file_rules ADD COLUMN IF NOT EXISTS labeler_identity jsonb;
-ALTER TABLE range_annotations ADD COLUMN IF NOT EXISTS labeler_identity jsonb;
 
 CREATE TABLE IF NOT EXISTS agentic_labelers (
     user_id bigint NOT NULL DEFAULT nllint_user_id() REFERENCES users(id),
@@ -218,6 +210,11 @@ CREATE TABLE IF NOT EXISTS agentic_labelers (
     name text NOT NULL,
     model text NOT NULL,
     max_tool_calls integer NOT NULL CHECK (max_tool_calls BETWEEN 0 AND 12),
+    instructions text NOT NULL DEFAULT '',
+    configured_via text,
+    reasoning_effort text CHECK (reasoning_effort IN ('none','minimal','low','medium','high','xhigh')),
+    built_in boolean NOT NULL DEFAULT false,
+    deleted_at timestamptz,
     UNIQUE (user_id,id)
 );
 
@@ -234,17 +231,9 @@ CREATE TABLE IF NOT EXISTS agentic_labels (
 );
 CREATE INDEX IF NOT EXISTS agentic_labels_by_labeler ON agentic_labels (user_id,labeler_id);
 
-ALTER TABLE agentic_labelers ADD COLUMN IF NOT EXISTS instructions text NOT NULL DEFAULT '';
-ALTER TABLE agentic_labelers ADD COLUMN IF NOT EXISTS configured_via text;
-ALTER TABLE agentic_labelers ADD COLUMN IF NOT EXISTS reasoning_effort text
-    CHECK (reasoning_effort IN ('none','minimal','low','medium','high','xhigh'));
-ALTER TABLE agentic_labelers ADD COLUMN IF NOT EXISTS built_in boolean NOT NULL DEFAULT false;
-ALTER TABLE agentic_labelers ADD COLUMN IF NOT EXISTS deleted_at timestamptz;
 -- Keep a built-in labeler separate from a custom labeler with the same name.
 CREATE UNIQUE INDEX IF NOT EXISTS agentic_labelers_active_user_name_kind
     ON agentic_labelers (user_id,name,built_in) WHERE deleted_at IS NULL;
-DROP INDEX IF EXISTS agentic_labelers_user_name_kind;
-ALTER TABLE agentic_labelers DROP CONSTRAINT IF EXISTS agentic_labelers_user_id_name_key;
 
 CREATE OR REPLACE FUNCTION nllint_seed_default_labeler(owner_id bigint) RETURNS void
 LANGUAGE plpgsql SET search_path=pg_catalog
@@ -292,13 +281,13 @@ CREATE TABLE IF NOT EXISTS agent_requests (
     origin text NOT NULL,
     key_id bigint,
     optimization jsonb,
+    idempotency_key uuid,
+    request_fingerprint text,
     created_at timestamptz NOT NULL DEFAULT now(),
     UNIQUE (user_id,id),
     FOREIGN KEY (user_id,labeler_id) REFERENCES agentic_labelers(user_id,id)
 );
 CREATE INDEX IF NOT EXISTS agent_requests_by_labeler ON agent_requests (user_id,labeler_id);
-ALTER TABLE agent_requests ADD COLUMN IF NOT EXISTS idempotency_key uuid;
-ALTER TABLE agent_requests ADD COLUMN IF NOT EXISTS request_fingerprint text;
 CREATE UNIQUE INDEX IF NOT EXISTS agent_requests_by_idempotency_key
     ON agent_requests (user_id,labeler_id,idempotency_key) WHERE idempotency_key IS NOT NULL;
 
@@ -340,30 +329,16 @@ CREATE TABLE IF NOT EXISTS eval_sets (
 CREATE TABLE IF NOT EXISTS eval_examples (
     user_id bigint NOT NULL DEFAULT nllint_user_id() REFERENCES users(id),
     set_id bigint NOT NULL,
-    trace_id text,
+    trace_id text NOT NULL,
     run_id bigint NOT NULL,
     reference jsonb NOT NULL,
+    PRIMARY KEY (set_id,run_id,trace_id),
     FOREIGN KEY (user_id,set_id) REFERENCES eval_sets(user_id,id),
     FOREIGN KEY (user_id,run_id) REFERENCES runs(user_id,id),
     CONSTRAINT eval_examples_trace_run_fk
         FOREIGN KEY (trace_id,run_id) REFERENCES trace_runs(trace_id,run_id)
 );
 
--- Older evaluation examples use the run's original trace when trace_id is NULL.
-ALTER TABLE eval_examples ADD COLUMN IF NOT EXISTS trace_id text;
-DO $$
-BEGIN
-    IF NOT EXISTS (
-        SELECT 1 FROM pg_constraint WHERE conrelid='eval_examples'::regclass
-        AND conname='eval_examples_trace_run_fk'
-    ) THEN
-        ALTER TABLE eval_examples ADD CONSTRAINT eval_examples_trace_run_fk
-            FOREIGN KEY (trace_id,run_id) REFERENCES trace_runs(trace_id,run_id);
-    END IF;
-END $$;
-CREATE UNIQUE INDEX IF NOT EXISTS eval_examples_membership
-    ON eval_examples (set_id,run_id,coalesce(trace_id,''));
-ALTER TABLE eval_examples DROP CONSTRAINT IF EXISTS eval_examples_pkey;
 
 -- These tables contain control-plane indexes only and are readable through the functions below.
 CREATE TABLE IF NOT EXISTS api_key_directory (
@@ -373,12 +348,9 @@ CREATE TABLE IF NOT EXISTS api_key_directory (
     FOREIGN KEY (user_id,key_id) REFERENCES api_keys(user_id,id)
 );
 CREATE TABLE IF NOT EXISTS provider_budget (
-    provider text PRIMARY KEY,
+    provider text PRIMARY KEY CHECK (provider IN ('decision','ranges','agent')),
     next_at timestamptz NOT NULL
 );
-ALTER TABLE provider_budget DROP CONSTRAINT IF EXISTS provider_budget_provider_check;
-ALTER TABLE provider_budget ADD CONSTRAINT provider_budget_provider_check
-    CHECK (provider IN ('decision','ranges','agent'));
 
 
 CREATE OR REPLACE FUNCTION nllint_index_key() RETURNS trigger

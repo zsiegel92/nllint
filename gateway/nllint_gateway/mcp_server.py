@@ -143,7 +143,7 @@ def make_mcp(services: review.ReviewServices):
         """Annotate a file and rule using pair_id from read_run.
 
         True confirms a violation, false suppresses findings for the pair, and null clears
-        the annotation. Pass the reviewed run_id when available. Human and legacy annotations
+        the annotation. Pass the reviewed run_id when available. Human and unattributed annotations
         are protected from replacement.
         """
         return await review.write_file_annotation(
@@ -172,7 +172,7 @@ def make_mcp(services: review.ReviewServices):
 
         True confirms a violation, false rejects the range, and null clears the annotation.
         Use require_unannotated for a first pass over shared candidates, and put
-        the reason for your verdict in identity.reason. Human and legacy annotations
+        the reason for your verdict in identity.reason. Human and unattributed annotations
         are protected from replacement.
         """
         return await review.write_range_annotation(
@@ -293,12 +293,6 @@ def make_mcp(services: review.ReviewServices):
         return await reviewer_prompt_optimization.queue_reviewer_prompt_optimization(
             options, principal(ctx), services
         )
-
-    mcp.add_tool(
-        optimize_reviewer_prompt,
-        name="optimize_agent_labeler",
-        description="Deprecated alias for optimize_reviewer_prompt.",
-    )
 
     @mcp.tool()
     async def list_eval_sets(ctx: Context) -> list[dict[str, Any]]:

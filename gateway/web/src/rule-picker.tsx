@@ -8,7 +8,7 @@ type RulePickerProps = {
   scope?: string;
   disabled?: boolean;
 } & (
-  | {multiple: true; value: string[]; onChange: (value: string[]) => void; legacyPath?: string}
+  | {multiple: true; value: string[]; onChange: (value: string[]) => void}
   | {multiple?: false; value: string | null; onChange: (value: string | null) => void}
 );
 
@@ -43,11 +43,8 @@ export function RulePicker(props: RulePickerProps) {
     disabled={disabled} value={search} onChange={event => setSearch(event.target.value)} maxLength={200}/>;
   const common = {toolbar, emptyText, disabled};
   if (props.multiple) {
-    const legacy = props.legacyPath ? {value: `path:${props.legacyPath}`, label: props.legacyPath} : null;
     return <SelectColumn {...common} clearable label="Rules" multiple noSelectionOverlayText="All rules"
-      options={legacy ? [legacy, ...options] : options}
-      value={legacy ? [legacy.value, ...selected] : selected}
-      onChange={next => props.onChange(next.filter(value => value !== legacy?.value))}/>;
+      options={options} value={props.value} onChange={props.onChange}/>;
   }
   return <SelectColumn {...common} clearable label="Rule revision" options={options} value={props.value}
     noSelectionOverlayText="Choose a revision" onChange={props.onChange}/>;

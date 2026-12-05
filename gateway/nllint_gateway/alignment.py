@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from typing import get_args
 
 from fastapi import APIRouter, HTTPException, Request
-from pydantic import AliasChoices, Field, TypeAdapter
+from pydantic import Field, TypeAdapter
 
 from .agentic import AgentEvaluation
 from .auth import Principal
@@ -48,12 +48,7 @@ class FrozenExamples(Strict):
 class ReviewerPromptJob(Strict):
     examples: FrozenExamples
     reflection_model: str
-    evaluation_budget: int = Field(
-        default=40,
-        ge=20,
-        le=150,
-        validation_alias=AliasChoices("evaluation_budget", "max_metric_calls"),
-    )
+    evaluation_budget: int = Field(default=40, ge=20, le=150)
 
 
 HUMAN_RANGE_LABELS = TypeAdapter(list[HumanRangeLabel])

@@ -17,6 +17,7 @@ test("parses a warning with a line region", () => {
 				{
 					path: "src/main.ts",
 					rule_id: "clear-boundaries",
+					pair_id: 1,
 					rule_path: ".nllint-rules/clear-boundaries.md",
 					message: "# Keep boundaries clear",
 					severity: "warning",
@@ -66,6 +67,7 @@ test("parses a streamed file result", () => {
 				{
 					path: "src/main.ts",
 					rule_id: "clear-boundaries",
+					pair_id: 1,
 					rule_path: ".nllint-rules/clear-boundaries.md",
 					message: "# Keep boundaries clear",
 					severity: "error",

@@ -6,7 +6,7 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Context, anyhow, ensure};
+use anyhow::{Context, ensure};
 use jsonc_parser::{ParseOptions, parse_to_serde_value};
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::{Deserialize, Serialize};
@@ -124,14 +124,6 @@ impl Config {
         );
         let text = tokio::fs::read_to_string(path)
             .await
-            .map_err(|error| {
-                let old_path = path.with_extension("json");
-                if error.kind() == std::io::ErrorKind::NotFound && old_path.is_file() {
-                    anyhow!("rename {} to {}", old_path.display(), path.display())
-                } else {
-                    error.into()
-                }
-            })
             .with_context(|| format!("failed to read {}", path.display()))?;
         let config: Self =
             parse_jsonc(&text).with_context(|| format!("invalid config {}", path.display()))?;

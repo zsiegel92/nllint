@@ -265,11 +265,6 @@ async def append_examples(
                 INSERT INTO eval_examples(set_id,trace_id,run_id,reference)
                 SELECT $1,m.trace_id,m.run_id,m.reference
                 FROM jsonb_to_recordset($2::jsonb) AS m(trace_id text,run_id bigint,reference jsonb)
-                JOIN runs r ON r.id=m.run_id
-                WHERE NOT EXISTS (
-                    SELECT 1 FROM eval_examples e WHERE e.set_id=$1 AND e.run_id=m.run_id
-                    AND coalesce(e.trace_id,r.batch_id)=m.trace_id
-                )
                 ORDER BY m.trace_id,m.run_id
                 ON CONFLICT DO NOTHING RETURNING 1
             )
@@ -301,7 +296,7 @@ async def score_set(
         rows = await conn.fetch(
             f"""
             SELECT e.run_id AS reference_run_id,e.reference::text,
-                   coalesce(e.trace_id,original.batch_id) AS reference_trace_id,
+                   e.trace_id AS reference_trace_id,
                    base.file_label AS current_label,base.labeler_identity::text AS current_identity,
                    candidate.id AS run_id,candidate.stage,candidate.batch_id AS trace_id,p.name AS project,
                    gate.decision AS file_decision,gate.confidence,
@@ -463,8 +458,8 @@ async def get_examples(
         rows = await conn.fetch(
             """
             SELECT e.run_id,e.reference::text,t.id AS trace_id,tr.rule_id,p.name AS project
-            FROM eval_examples e JOIN runs r ON r.id=e.run_id
-            JOIN trace_runs tr ON (tr.trace_id,tr.run_id)=(coalesce(e.trace_id,r.batch_id),r.id)
+            FROM eval_examples e
+            JOIN trace_runs tr ON (tr.trace_id,tr.run_id)=(e.trace_id,e.run_id)
             JOIN traces t ON t.id=tr.trace_id
             JOIN projects p ON p.id=t.project_id
             WHERE e.set_id=$1 ORDER BY e.run_id,t.id OFFSET $2 LIMIT $3
@@ -490,7 +485,7 @@ async def dataset_records(set_id: int, principal: Principal, services: ReviewSer
             SELECT e.run_id,tr.trace_id,tr.rule_id,e.reference::text,p.name AS project,s.body AS source,t.body AS rule,
                    prompt.body AS prompt
             FROM eval_examples e JOIN runs r ON r.id=e.run_id
-            JOIN trace_runs tr ON (tr.trace_id,tr.run_id)=(coalesce(e.trace_id,r.batch_id),r.id)
+            JOIN trace_runs tr ON (tr.trace_id,tr.run_id)=(e.trace_id,e.run_id)
             JOIN file_rules f ON f.id=r.pair_id JOIN projects p ON p.id=f.project_id
             JOIN texts s ON (s.key_id,s.hash)=(f.key_id,f.file_hash)
             JOIN texts t ON (t.key_id,t.hash)=(f.key_id,f.rule_hash)
@@ -542,9 +537,9 @@ async def export_set(
     async with services.db.tenant(principal.user_id, readonly=True) as conn:
         members = await conn.fetch(
             """
-            SELECT coalesce(e.trace_id,r.batch_id) AS trace_id,e.run_id,
+            SELECT e.trace_id,e.run_id,
                    e.reference ? 'violates' AS frozen
-            FROM eval_examples e JOIN runs r ON r.id=e.run_id
+            FROM eval_examples e
             WHERE e.set_id=$1
             """,
             set_id,

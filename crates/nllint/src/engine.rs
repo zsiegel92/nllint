@@ -47,8 +47,7 @@ impl RunReport {
 pub struct Violation {
     pub path: PathBuf,
     pub rule_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pair_id: Option<i64>,
+    pub pair_id: i64,
     pub rule_path: PathBuf,
     pub message: String,
     pub confidence: f64,
@@ -317,12 +316,7 @@ async fn lint_file(context: Arc<FileContext>, job: FileJob) -> anyhow::Result<Fi
                 context.prompt_hash.clone(),
             ];
             hash::key(
-                // Older gateways can cache findings that do not identify an annotatable pair.
-                if context.sync.pair_ids == Some(true) {
-                    "file-rule-v3"
-                } else {
-                    "file-rule-v2"
-                },
+                "file-rule-v3",
                 &(
                     &context.provider.namespace,
                     &context.sync.version,

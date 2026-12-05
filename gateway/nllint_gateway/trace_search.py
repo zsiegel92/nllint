@@ -67,7 +67,7 @@ TRACE_SORTS = {
 def reviewer_matches(identity: str) -> str:
     return f"""(options.reviewer_origin IS NULL OR
         (options.reviewer_origin='human' AND {identity}->>'type'='HUMAN') OR
-        (options.reviewer_origin='legacy' AND {identity} IS NULL) OR
+        (options.reviewer_origin='unattributed' AND {identity} IS NULL) OR
         {identity}->>'origin'=options.reviewer_origin)"""
 
 
@@ -111,7 +111,7 @@ def review_priority():
         has_conflict(f"'{origin}'") for origin in ("mcp", "cli", "api")
     )
     return f"""CASE
-        WHEN {has_conflict("'human'")} OR {has_conflict("'legacy'")} THEN 4
+        WHEN {has_conflict("'human'")} OR {has_conflict("'unattributed'")} THEN 4
         WHEN {explicit_agent} THEN 3 + 0.9 * greatest(
             CASE WHEN f.labeler_identity->>'type'='BOT'
                  THEN (f.labeler_identity->>'confidence')::double precision END,
@@ -272,7 +272,7 @@ TraceSort = Literal[
 ANNOTATION_FILTERS = {name for name, issue in FILTERS.items() if issue.annotations}
 
 EvalSplit = Literal["train", "validation", "test"]
-ReviewerOrigin = Literal["human", "webapp", "ide", "api", "mcp", "cli", "legacy"]
+ReviewerOrigin = Literal["human", "webapp", "ide", "api", "mcp", "cli", "unattributed"]
 
 
 class TraceScope(Strict):

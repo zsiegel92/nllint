@@ -46,7 +46,7 @@ This finds agent–pipeline disagreements with the highest pipeline file-check c
 
 Set `decision` to `true` for a violation, `false` for no violation, or `null` to clear the annotation. Pass `run_id` when writing a file annotation if you reviewed a specific run. For a range, pass `start` and `end` as inclusive, one-based line numbers. A negative file annotation suppresses findings for that pair. A range annotation applies to its exact bounds. The CLI and IDE pick up edits on their next sync.
 
-MCP writes have bot attribution. REST defaults to bot attribution for bearer-key requests. Bot writes return a conflict if they would replace a human or legacy annotation, or if a negative file decision would suppress a human or legacy confirmed range. The gateway records the write channel and signs browser annotations.
+MCP writes have bot attribution. REST defaults to bot attribution for bearer-key requests. Bot writes return a conflict if they would replace a human or unattributed annotation, or if a negative file decision would suppress a human or unattributed confirmed range. The gateway records the write channel and signs browser annotations.
 
 Interactive MCP reviewers should follow relevant definitions, callers, tests, and schema in the checkout. Consult Git history when it explains the design or helps find the traced revision. The saved source and rule determine the annotation target. Verify that any evidence from the checkout applies to that revision, and include the evidence behind your judgment in `identity.reason`. Related traces can supply context when a checkout is unavailable.
 
