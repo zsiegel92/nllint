@@ -34,6 +34,7 @@ The checkout provides `schema/nllint.schema.json` for project JSONC and `schema/
 
 - Treat findings as review feedback. Apply a fix only when it improves the code. If a finding is wrong, annotate the exact range as no violation. If the rule asks for a change that would reduce correctness, clarity, or maintainability, refine the rule before changing the code.
 - Run `nllint` for a one-shot check or `nllint --json` for structured output. Exit 1 means lint errors or a failed precondition. Exit 2 means the check could not complete.
+- To run a project's static checks before sending source to the gateway, configure `"precondition": {"command": ["make", "lint"]}` in its JSONC settings. NLLint runs the command from the project root and reports its output on failure. The target must run independently of NLLint so the precondition cannot recurse.
 - Run `nllint watch` for diagnostic snapshots or `nllint watch --stream` for incremental file findings. The IDE uses the same protocol. If credentials or project settings change in the IDE, use **NLLint: Restart Watchers** and inspect **NLLint: Show Output** for errors.
 - Filter gateway traces by project, API key, and rule. Use **File decisions** to label whether a file contains a violation. Use **Ranges** to label spans in the source. If the file model missed a violation, label the file as violating and open **Find and annotate ranges** to start the review immediately.
 

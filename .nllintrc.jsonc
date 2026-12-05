@@ -1,6 +1,7 @@
 {
   "$schema": "./schema/nllint.schema.json",
   "project_id": "nllint",
+  "precondition": { "command": ["make", "lint"] },
   "rule_sets": [
     {
       "match": ["**/*.py", "**/*.ts", "**/*.tsx"],

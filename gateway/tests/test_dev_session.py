@@ -1,6 +1,5 @@
 from base64 import urlsafe_b64encode
 from hashlib import sha256
-from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import AsyncMock, patch
 from urllib.parse import parse_qs, urlsplit
@@ -10,7 +9,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from nllint_gateway.auth import CALLBACK, session_router
 from nllint_gateway.services import ReviewServices
-from pydantic import SecretStr
+from nllint_gateway.settings import Settings
 
 
 class DevSessionTest(TestCase):
@@ -19,15 +18,22 @@ class DevSessionTest(TestCase):
         app.include_router(session_router)
         hosted = "https://gateway.example.test"
         vite = "http://localhost:5175"
-        settings = SimpleNamespace(
-            oauth_enabled=True,
-            nllint_app_url=hosted,
-            nllint_dev_ui_url=None,
-            nllint_remote_dev_origin=vite,
-            nllint_session_secret=SecretStr("test-session-secret"),
-            github_client_id="client",
-            github_client_secret=SecretStr("mock"),
-            allows=lambda user_id: user_id == 123,
+        settings = Settings.model_validate(
+            {
+                "database_url": "postgresql://example.test/gateway",
+                "nllint_app_url": hosted,
+                "nllint_dev_ui_url": None,
+                "nllint_remote_dev_origin": vite,
+                "nllint_session_secret": "local-integration-signing-secret-123456",
+                "nllint_provider_encryption_key": "mock",
+                "github_client_id": "client",
+                "github_client_secret": "mock",
+                "allowed_github_user_ids": "123",
+                "typesafe_api_key": "mock",
+                "openrouter_api_key": "mock",
+                "langfuse_public_key": "mock",
+                "langfuse_secret_key": "mock",
+            }
         )
         app.state.services = ReviewServices(
             AsyncMock(), settings, AsyncMock(), AsyncMock()

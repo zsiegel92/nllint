@@ -517,10 +517,11 @@ class GatewayTest(unittest.TestCase):
                     if isinstance(part, ToolReturnPart)
                     and part.tool_name == "search_files"
                 )
-                self.assertEqual(context.content[0]["path"], "renamed.py")
-                self.assertEqual(
-                    context.content[0]["source"], data["source"].rstrip("\n")
-                )
+                assert isinstance(context.content, list)
+                match = context.content[0]
+                assert isinstance(match, dict)
+                self.assertEqual(match["path"], "renamed.py")
+                self.assertEqual(match["source"], data["source"].rstrip("\n"))
                 return ModelResponse(
                     parts=[
                         ToolCallPart(
@@ -1705,7 +1706,9 @@ class GatewayTest(unittest.TestCase):
             )
             status = self.wait_for_request(client, key, request["id"])
             self.assertEqual(status["items"][0]["result"]["instructions"], "candidate")
-            examples = optimize.await_args.args[0]["examples"]
+            call = optimize.await_args
+            assert call is not None
+            examples = call.args[0]["examples"]
             self.assertEqual(
                 {split: len(items) for split, items in examples.items()}, counts
             )

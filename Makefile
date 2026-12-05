@@ -8,6 +8,7 @@ BACKEND_URL ?= http://127.0.0.1:$(API_PORT)
 MODAL ?= uv run --locked modal
 ARGS ?=
 WEB_DEPS := gateway/web/node_modules/.nllint-installed
+IDE_DEPS := ide-extension/node_modules/.nllint-installed
 
 GATEWAY_PYTHON = uv run --locked --directory gateway
 GATEWAY_RUN = $(GATEWAY_PYTHON) --env-file "$(abspath $(ENV_FILE))"
@@ -16,10 +17,11 @@ VITE = npm --prefix gateway/web run dev -- --host 127.0.0.1 --port $(WEB_PORT) -
 
 .PHONY: help dev api-dev web-dev serve web-install web-build modal-serve modal-api deploy deploy-api worker
 .PHONY: db-migrate db-check daemon-start daemon-stop daemon-restart cli-build cli-release cli-install cli-run cli-watch ide-package ide-install skill-install check test
+.PHONY: lint lint-python lint-typescript nllint
 
 help: ## List commands and their configurable arguments
 	@awk 'BEGIN { FS = ":.*## " } /^##@ / { print "\n" substr($$0, 5) } /^[a-z][a-z-]*:.*## / { printf "  %-16s %s\n", $$1, $$2 }' $(MAKEFILE_LIST)
-	@printf '\n  ENV_FILE=%s  API_HOST=%s  API_PORT=%s  WEB_PORT=%s\n  BACKEND_URL=%s\n  ARGS="..." passes arguments to cli-run or cli-watch.\n' "$(ENV_FILE)" "$(API_HOST)" "$(API_PORT)" "$(WEB_PORT)" "$(BACKEND_URL)"
+	@printf '\n  ENV_FILE=%s  API_HOST=%s  API_PORT=%s  WEB_PORT=%s\n  BACKEND_URL=%s\n  ARGS="..." passes arguments to nllint, cli-run, or cli-watch.\n' "$(ENV_FILE)" "$(API_HOST)" "$(API_PORT)" "$(WEB_PORT)" "$(BACKEND_URL)"
 
 ##@ Local servers
 dev: web-install ## Run local FastAPI and Vite together with reload
@@ -97,8 +99,12 @@ cli-watch: ## Run the CLI watcher with ARGS
 	cargo run --locked -q -p nllint -- watch $(ARGS)
 
 ##@ Integrations and checks
-ide-package: ## Build the VS Code extension package
-	cd ide-extension && pnpm install --frozen-lockfile && pnpm package
+$(IDE_DEPS): ide-extension/package.json ide-extension/pnpm-lock.yaml ide-extension/pnpm-workspace.yaml
+	pnpm --dir ide-extension install --frozen-lockfile
+	@touch $@
+
+ide-package: $(IDE_DEPS) ## Build the VS Code extension package
+	pnpm --dir ide-extension package
 
 ide-install: ## Build and reinstall the VS Code extension
 	./ide-extension/install.sh
@@ -106,13 +112,24 @@ ide-install: ## Build and reinstall the VS Code extension
 skill-install: ## Install the NLLint agent skill
 	./install-skill.sh
 
-check: ## Check the Rust CLI and Python gateway
-	cargo fmt --all --check
-	cargo clippy --locked --workspace --all-targets -- -D warnings
+lint: lint-python lint-typescript ## Run Python and TypeScript static checks
+
+lint-python: ## Run Ruff and Pyright on the gateway, tests, and tools
 	uvx ruff check gateway tools
 	$(GATEWAY_PYTHON) pyright --project pyproject.toml
 
-test: ## Run Rust, gateway, and extension tests
+lint-typescript: web-install $(IDE_DEPS) ## Type-check the web app and type-check and lint the extension
+	npm --prefix gateway/web run typecheck
+	pnpm --dir ide-extension run typecheck
+	pnpm --dir ide-extension run lint
+
+nllint: cli-run ## Run NLLint on this repo with optional ARGS
+
+check: lint ## Run Python, TypeScript, and Rust static checks
+	cargo fmt --all --check
+	cargo clippy --locked --workspace --all-targets -- -D warnings
+
+test: $(IDE_DEPS) ## Run Rust, gateway, and extension tests
 	cargo test --locked --workspace
 	$(GATEWAY_PYTHON) python -m unittest discover -s tests
-	cd ide-extension && pnpm install --frozen-lockfile && pnpm check
+	pnpm --dir ide-extension check

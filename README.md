@@ -107,7 +107,9 @@ Vite defaults to [localhost:5175](http://localhost:5175) and FastAPI defaults to
 - Postgres stores jobs and results in both environments. Local workers wake on database notifications. Set `NLLINT_AGENT_WORKER_SLOTS` for local hosted-review concurrency. On Modal, the gateway submits committed job IDs to a separate worker function with `spawn_map`.
 - Set `DATABASE_MIGRATION_URL` in your local env file to the database owner's connection string. The gateway applies the schema on startup when this is set, including with `make dev`. You can also apply it explicitly with `make db-migrate`. `make db-check` verifies the separate runtime connection from `DATABASE_URL`.
 - `make cli-build` and `make cli-release` compile the Rust CLI. `make cli-install` installs it. Use `make cli-run ARGS="--dry-run"` or `make cli-watch ARGS="--stream"` to pass flags through.
-- `make test` runs Rust, gateway, and extension tests. Set `NLLINT_TEST_DATABASE_URL` in your shell to include Postgres integration tests against a disposable database with the gateway schema. Use `make check` for Rust and Python static checks.
+- `make lint-python` runs Ruff and Pyright on the gateway, its tests, and the development tools. `make lint-typescript` type-checks the web app and VS Code extension and runs Biome on the extension.
+- `make lint` runs both language targets. `make nllint` runs the repo's natural-language rules after the configured `make lint` precondition passes. Use `make nllint ARGS="--json"` for structured output.
+- `make check` runs `make lint` plus Rust formatting and Clippy checks. `make test` runs Rust, gateway, and extension tests. Set `NLLINT_TEST_DATABASE_URL` in your shell to include Postgres integration tests against a disposable database with the gateway schema.
 
 Regenerate config schemas after changing the Rust settings types:
 
