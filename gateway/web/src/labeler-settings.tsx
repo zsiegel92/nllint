@@ -112,7 +112,7 @@ function LabelerEditRow({api, item, onSaved, onDeleted, onCancel, onError}: {
         }}>
           <AlertDialogTitle>Delete {item.name}?</AlertDialogTitle>
           <AlertDialogDescription>
-            This labeler will be removed from settings and can no longer be used for new runs. Past results will remain available.
+            This permanently deletes the labeler and all annotations it created. Pending annotation jobs will stop.
           </AlertDialogDescription>
           {deleteError && <p className="error" role="alert">{deleteError}</p>}
           <div className="alert-dialog-actions">

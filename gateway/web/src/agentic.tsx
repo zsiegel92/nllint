@@ -1,7 +1,8 @@
 import {useEffect, useState} from 'react';
 import {FilePenLine} from 'lucide-react';
+import {Link} from 'react-router';
 import {label, probability, rangeText, sourceName} from './api';
-import type {AgentRequest, Api, Cell, Range} from './api';
+import type {AgentRequest, AgentRequestItem, Api, Cell, Range} from './api';
 
 export function agentRanges(cell: Cell): Range[] {
   return cell.agentic_labels.flatMap(agent => agent.ranges.map(bounds => {
@@ -25,6 +26,37 @@ export function AgentResults({cell, open}: {cell: Cell; open?: (range: Range) =>
         : <small key={`${range.start}-${range.end}`}>{rangeText(range)}</small>
     )}</div>
   </section>);
+}
+
+export function AgentRequestResults({request, reviewLink}: {
+  request?: AgentRequest; reviewLink: (item: AgentRequestItem) => string | undefined;
+}) {
+  const results = request?.items.flatMap(item => item.status === 'completed' && item.result?.violates != null
+    ? [{item, result: item.result}] : []) ?? [];
+  if (!results.length) return <div className="empty" role="status">
+    {request?.done ? 'No agent results for this request.' : 'Agent results will appear here as runs finish.'}
+  </div>;
+  return <div className="trace-table agent-request-table" role="region" aria-label="Agent request results" tabIndex={0}><table>
+    <caption>Agent request #{request?.id}</caption>
+    <thead><tr><th scope="col">File</th><th scope="col">Rule</th><th scope="col">Agent result</th><th scope="col">Pipeline comparison</th></tr></thead>
+    <tbody>{results.map(({item, result}) => {
+      const path = reviewLink(item);
+      const file = item.file_path ?? `Run ${item.run_id}`;
+      const confidence = result.labeler_identity?.confidence;
+      return <tr key={item.run_id}>
+        <th scope="row">{path ? <Link className="file-name" to={path}>{file}</Link> : file}
+          {result.project && <small>{result.project}</small>}</th>
+        <td>{item.rule_id ?? '—'}</td>
+        <td>
+          <strong>{label(result.violates ?? null)}</strong>
+          {confidence != null && <> · {probability(confidence)}</>}
+          {result.labeler_identity?.name && <small>{result.labeler_identity.name}</small>}
+          {result.ranges?.map(range => <small key={`${range.start}-${range.end}`}>{rangeText(range)}</small>)}
+        </td>
+        <td>{result.pipeline_disagrees == null ? '—' : result.pipeline_disagrees ? 'Disagrees' : 'Agrees'}</td>
+      </tr>;
+    })}</tbody>
+  </table></div>;
 }
 
 export function useAgentRequest(api: Api, id: number | null, refresh: () => void, onError: (message: string) => void) {

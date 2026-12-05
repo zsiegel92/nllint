@@ -25,12 +25,36 @@ class AgentRequest(Strict):
         default_factory=list, max_length=MAX_RUNS
     )
     sample: TraceSearch | None = None
-    below_confidence: float = Field(default=0.65, ge=0, le=1)
+    sample_trace_ids: list[str] = Field(
+        default_factory=list,
+        max_length=100,
+        description="Limit sampling to these traces.",
+    )
+    sample_priority_trace_ids: list[str] = Field(
+        default_factory=list,
+        max_length=100,
+        description="Sample eligible runs from these traces before other matches.",
+    )
+    sample_all_on_page: bool = Field(
+        default=False, description="Sample every eligible run in sample_trace_ids."
+    )
+    below_confidence: float = Field(
+        default=0.65,
+        ge=0,
+        le=1,
+        description="Sample below this confidence. Use 1 for all confidence levels.",
+    )
 
     @model_validator(mode="after")
     def target(self):
         if bool(self.run_ids) == (self.sample is not None):
             raise ValueError("Supply run_ids or a sample query")
+        if self.sample_trace_ids and self.sample is None:
+            raise ValueError("sample_trace_ids requires a sample query")
+        if self.sample_priority_trace_ids and self.sample is None:
+            raise ValueError("sample_priority_trace_ids requires a sample query")
+        if self.sample_all_on_page and not self.sample_trace_ids:
+            raise ValueError("sample_all_on_page requires sample_trace_ids")
         return self
 
 
@@ -46,6 +70,9 @@ async def create_request(
                 body.sample,
                 sample_labeler=body.labeler_id,
                 below=body.below_confidence,
+                sample_trace_ids=body.sample_trace_ids,
+                sample_priority_trace_ids=body.sample_priority_trace_ids,
+                sample_all_on_page=body.sample_all_on_page,
             )
             ids = [row["id"] for row in rows]
         else:
@@ -116,8 +143,12 @@ async def get_request(
                 request_id,
             )
         rows = await conn.fetch(
-            """SELECT run_id,status,result::text FROM agent_request_items
-            WHERE request_id=$1 ORDER BY position""",
+            """SELECT i.run_id,i.status,i.result::text,r.batch_id AS trace_id,f.file_path,tr.rule_id
+            FROM agent_request_items i
+            LEFT JOIN runs r ON r.id=i.run_id
+            LEFT JOIN file_rules f ON f.id=r.pair_id
+            LEFT JOIN trace_runs tr ON tr.run_id=r.id AND tr.trace_id=r.batch_id
+            WHERE i.request_id=$1 ORDER BY i.position""",
             request_id,
         )
     counts = dict.fromkeys(("pending", "completed", "failed", "cancelled"), 0)
@@ -126,9 +157,7 @@ async def get_request(
         counts[row["status"]] += 1
         result = json.loads(row["result"]) if row["result"] else None
         if not disagreements_only or (result and result.get("pipeline_disagrees")):
-            items.append(
-                {"run_id": row["run_id"], "status": row["status"], "result": result}
-            )
+            items.append({**dict(row), "result": result})
     return {
         **dict(request),
         "counts": counts,
@@ -139,9 +168,7 @@ async def get_request(
 
 @router.post("/agent-requests", status_code=202)
 async def submit(body: AgentRequest, request: Request):
-    return await create_request(
-        body, principal_for(request), services_for(request.app)
-    )
+    return await create_request(body, principal_for(request), services_for(request.app))
 
 
 @router.get("/agent-requests/{request_id}")

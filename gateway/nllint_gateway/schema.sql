@@ -232,6 +232,7 @@ CREATE TABLE IF NOT EXISTS agentic_labels (
     FOREIGN KEY (user_id,run_id) REFERENCES runs(user_id,id),
     FOREIGN KEY (user_id,labeler_id) REFERENCES agentic_labelers(user_id,id)
 );
+CREATE INDEX IF NOT EXISTS agentic_labels_by_labeler ON agentic_labels (user_id,labeler_id);
 
 ALTER TABLE agentic_labelers ADD COLUMN IF NOT EXISTS instructions text NOT NULL DEFAULT '';
 ALTER TABLE agentic_labelers ADD COLUMN IF NOT EXISTS configured_via text;
@@ -292,6 +293,7 @@ CREATE TABLE IF NOT EXISTS agent_requests (
     UNIQUE (user_id,id),
     FOREIGN KEY (user_id,labeler_id) REFERENCES agentic_labelers(user_id,id)
 );
+CREATE INDEX IF NOT EXISTS agent_requests_by_labeler ON agent_requests (user_id,labeler_id);
 
 CREATE TABLE IF NOT EXISTS agent_request_items (
     user_id bigint NOT NULL DEFAULT nllint_user_id() REFERENCES users(id),
@@ -435,7 +437,7 @@ BEGIN
 END $$;
 GRANT USAGE ON SEQUENCE agent_requests_id_seq, agentic_labelers_id_seq, annotation_history_id_seq, eval_sets_id_seq TO nllint_runtime;
 REVOKE UPDATE ON annotation_history, eval_sets, eval_examples FROM nllint_runtime;
-GRANT DELETE ON range_annotations TO nllint_runtime;
+GRANT DELETE ON range_annotations, agentic_labels TO nllint_runtime;
 GRANT USAGE ON SEQUENCE projects_id_seq, api_keys_id_seq, file_rules_id_seq,
     provider_versions_id_seq, runs_id_seq, provider_requests_id_seq TO nllint_runtime;
 

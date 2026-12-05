@@ -250,6 +250,9 @@ async def search_rows(
     pipeline_only=False,
     sample_labeler=None,
     below=1.0,
+    sample_trace_ids=(),
+    sample_priority_trace_ids=(),
+    sample_all_on_page=False,
     exclude_test=False,
 ):
     allowed = FILTERS.keys() - ANNOTATION_FILTERS if pipeline_only else FILTERS.keys()
@@ -353,7 +356,9 @@ async def search_rows(
                 SELECT 1 FROM texts body WHERE (body.key_id,body.hash)=(f.key_id,f.file_hash)
                 AND strpos(lower(body.body),lower($9))>0
             ))
-            AND ({eligible}) AND r.stage='ready' AND q.confidence < $17
+            AND ({eligible}) AND r.stage='ready'
+            AND ($17::double precision = 1 OR q.confidence < $17)
+            AND (cardinality($18::text[])=0 OR t.id=ANY($18::text[]))
             AND NOT EXISTS (
                 SELECT 1 FROM agentic_labels a JOIN agentic_labelers l ON l.id=a.labeler_id
                 WHERE a.run_id=r.id AND a.labeler_id=$16 AND ({HOSTED_CONFIG_MATCH})
@@ -366,12 +371,15 @@ async def search_rows(
                 AND (j.labeler->>'max_tool_calls')::int=l.max_tool_calls
             )
             GROUP BY r.id,q.confidence
-            ORDER BY q.confidence ASC,r.id LIMIT $5 OFFSET $6
+            ORDER BY bool_or(t.id=ANY($19::text[])) DESC,q.confidence ASC,r.id
+            LIMIT $5 OFFSET $6
             """,
             *args[:4],
-            search.limit,
+            None if sample_all_on_page else search.limit,
             *args[5:],
             sample_labeler,
             below,
+            sample_trace_ids,
+            sample_priority_trace_ids,
         )
     return await conn.fetch(sql, *args)

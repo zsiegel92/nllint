@@ -134,7 +134,7 @@ async def delete_labeler(labeler_id: int, request: Request):
     principal = principal_for(request)
     services = services_for(request.app)
     async with services.db.tenant(principal.user_id) as conn:
-        # Keep the labeler ID available to historical results and queued requests.
+        # Keep the labeler ID for request history and prevent further annotation writes.
         deleted = await conn.fetchval(
             """
             UPDATE agentic_labelers SET deleted_at=coalesce(deleted_at,now())
@@ -142,8 +142,26 @@ async def delete_labeler(labeler_id: int, request: Request):
             """,
             labeler_id,
         )
-    if deleted is None:
-        raise HTTPException(404, "Editable labeler not found.")
+        if deleted is None:
+            raise HTTPException(404, "Editable labeler not found.")
+        await conn.execute("DELETE FROM agentic_labels WHERE labeler_id=$1", labeler_id)
+        # Workers lock the request item before saving. An in-flight worker checks
+        # the deletion marker before it can write an annotation or its result.
+        await conn.execute(
+            """
+            WITH items AS (
+                SELECT i.request_id,i.position
+                FROM agent_request_items i JOIN agent_requests j ON j.id=i.request_id
+                WHERE j.labeler_id=$1 AND j.optimization IS NULL
+                    AND (i.status='pending' OR (i.status='completed' AND i.result IS NOT NULL))
+                FOR UPDATE OF i SKIP LOCKED
+            )
+            UPDATE agent_request_items i
+            SET result=NULL,status=CASE WHEN i.status='pending' THEN 'cancelled' ELSE i.status END
+            FROM items WHERE (i.request_id,i.position)=(items.request_id,items.position)
+            """,
+            labeler_id,
+        )
 
 
 @router.post("/runs/{run_id}/agentic-label")
@@ -250,6 +268,11 @@ async def evaluate_run(
 
 async def save_label(conn, run_id, result, started_at):
     """Return the authoritative label, including when a newer evaluation won the write."""
+    if not await conn.fetchval(
+        "SELECT true FROM agentic_labelers WHERE id=$1 AND deleted_at IS NULL FOR SHARE",
+        result["labeler_id"],
+    ):
+        raise HTTPException(404, "Agentic labeler not found")
     saved = await conn.fetchval(
         """
         INSERT INTO agentic_labels(run_id,labeler_id,ranges,labeler_identity,updated_at)

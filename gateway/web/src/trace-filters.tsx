@@ -31,13 +31,18 @@ export function traceSearchParams(scope: URLSearchParams, query: TraceQuery[0], 
   return traceParams;
 }
 
-export function sampleQuery(params: URLSearchParams, limit: number) {
+export function sampleQuery(params: URLSearchParams, limit?: number) {
   const string = (key: string) => params.get(key) || undefined;
   const number = (key: string) => string(key) === undefined ? undefined : Number(string(key));
+  const issue = params.get('issue');
+  const extra = params.getAll('extra_issue');
+  const annotationIssue = ['low-confidence', 'disagreements', 'unreviewed', 'agent-disagreements',
+    'agent-review-disagreements', 'agent-unlabeled', 'agent-agent-disagreements'].some(value => issue === value);
   return {
     key_id: number('key_id'), project: string('project'), trace_id: string('trace_id'),
     rule: string('rule'), rule_version: params.getAll('rule_version'),
-    issues: [params.get('issue'), ...params.getAll('extra_issue')].filter(value => value && value !== 'all'),
+    positive_rule_versions_only: !annotationIssue && !params.has('min_confidence') && !params.has('max_confidence') && !extra.length,
+    issues: [issue, ...extra].filter(value => value && value !== 'all'),
     match: string('match'), path: string('path'), source_text: string('source_text'),
     agent_labeler_id: number('agent_labeler_id'), peer_labeler_id: number('peer_labeler_id'),
     reviewer_origin: string('reviewer_origin'), split: string('split'),

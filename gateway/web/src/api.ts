@@ -35,11 +35,15 @@ export type Range = {
   candidate: boolean;
   preview?: string;
 };
+export type AgentRequestItem = {
+  run_id: number | null; status: string; trace_id?: string | null; file_path?: string | null; rule_id?: string | null;
+  result: (Partial<AgentLabel> & {error?: string; pipeline_disagrees?: boolean; trace_id?: string; project?: string;
+    instructions?: string; baseline_instructions?: string; test_baseline?: number; test_candidate?: number;
+    test_count?: number; model?: string; reflection_model?: string}) | null;
+};
 export type AgentRequest = {
   id: number; labeler_id: number; done: boolean; counts: Record<'pending' | 'completed' | 'failed' | 'cancelled', number>;
-  items: {run_id: number | null; status: string; result: {error?: string; pipeline_disagrees?: boolean; trace_id?: string; project?: string;
-    instructions?: string; baseline_instructions?: string; test_baseline?: number; test_candidate?: number;
-    test_count?: number; model?: string; reflection_model?: string} | null}[];
+  items: AgentRequestItem[];
 };
 
 export type Cell = {

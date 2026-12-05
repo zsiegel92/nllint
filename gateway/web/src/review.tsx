@@ -71,8 +71,8 @@ function RangeResults({trace, cell, stages, open, language}: {
   </section>;
 }
 
-export function Matrix({traces, stages, open, openFile, onRule, languages, traceLink, selectedRules, agent, selected, onSelect, compareLink}: {
-  traces: Trace[]; stages: Mode[]; open: OpenReview; openFile: (trace: Trace) => void;
+export function Matrix({traces, stages, agentOnly, open, openFile, onRule, languages, traceLink, selectedRules, agent, selected, onSelect, compareLink}: {
+  traces: Trace[]; stages: Mode[]; agentOnly: boolean; open: OpenReview; openFile: (trace: Trace) => void;
   languages: Partial<Record<string, Language>>; traceLink: (trace: Trace) => string;
   selected: Set<string>; onSelect: (item: TraceSelection) => void; compareLink: (trace: Trace) => string;
   agent: {
@@ -81,8 +81,14 @@ export function Matrix({traces, stages, open, openFile, onRule, languages, trace
   };
   onRule: (version: string) => void; selectedRules: string[];
 }) {
-  if (!traces.length) return <div className="empty">No traces match these filters.</div>;
-  const columns = [...new Map(traces.flatMap(trace => trace.cells.map(cell =>
+  const visibleTraces = agentOnly ? traces.map(trace => ({
+    ...trace, cells: trace.cells.filter(cell => cell.agentic_labels.length > 0),
+  })).filter(trace => trace.cells.length > 0) : traces;
+  if (!visibleTraces.length) return <div className="empty">
+    {agentOnly ? 'No agent results on this page.' : 'No traces match these filters.'}
+  </div>;
+  const visibleStages = agentOnly ? [] : stages;
+  const columns = [...new Map(visibleTraces.flatMap(trace => trace.cells.map(cell =>
     [cell.rule_version, {...cell, project: trace.project}] as const))).values()]
     .sort((left, right) => left.rule_id.localeCompare(right.rule_id) || left.rule_path.localeCompare(right.rule_path));
   return <div className="trace-table" role="region" aria-label="Lint results" tabIndex={0}><table>
@@ -93,7 +99,7 @@ export function Matrix({traces, stages, open, openFile, onRule, languages, trace
         <small>{column.rule_path} · {column.rule_hash.slice(0, 8)}</small>
         <small>{column.project}</small>
       </th>)}</tr></thead>
-    <tbody>{traces.map(trace => {
+    <tbody>{visibleTraces.map(trace => {
       const unlabeledRuns = [...new Set(trace.cells.map(cell => cell.run_id))].filter(id => !agent.labeledRuns.has(id));
       return <tr key={trace.id}>
         <th scope="row">
@@ -101,8 +107,8 @@ export function Matrix({traces, stages, open, openFile, onRule, languages, trace
           <div className="file-actions">
             <button type="button" className="text-button" aria-label={`View file ${trace.file_path}`}
               onClick={() => openFile(trace)}>View file</button>
-            {agent.labeler && unlabeledRuns.length > 0 && <button type="button" disabled={agent.busy}
-              onClick={() => agent.run(unlabeledRuns)}>Label all remaining rules</button>}
+            {!agentOnly && agent.labeler && unlabeledRuns.length > 0 && <button type="button" disabled={agent.busy}
+              onClick={() => agent.run(unlabeledRuns)}>Queue remaining rules</button>}
             <Link className="text-button" to={compareLink(trace)}>Compare revisions</Link>
           </div>
           <small>{trace.project} · {trace.key_name}</small>
@@ -114,19 +120,19 @@ export function Matrix({traces, stages, open, openFile, onRule, languages, trace
           const language = languages[trace.id] ?? languageForPath(trace.file_path);
           const labeling = agent.pendingRuns.has(cell.run_id);
           const agentAction = agent.labeler
-            ? `${labeling ? 'Labeling with' : 'Run'} ${agent.labeler.name} · ${agent.labeler.model}`
+            ? `${labeling ? 'Labeling with' : 'Queue labeling with'} ${agent.labeler.name} · ${agent.labeler.model}`
             : 'Set up an agent labeler';
-          return <td key={column.rule_version} className="trace-run-cell">
-            {stages.includes('files') && <section className="stage-card">
+          return <td key={column.rule_version} className={agentOnly ? undefined : 'trace-run-cell'}>
+            {visibleStages.includes('files') && <section className="stage-card">
               <div className="stage-card-heading"><strong>File-level check</strong>
                 <TooltipButton className="icon-action" tooltip="Review file decision" aria-label={`Review file decision for ${cell.rule_id}`}
                   onClick={() => open(trace, cell, 'files')}><Pencil size={14} aria-hidden="true"/></TooltipButton></div>
               <div className="pipeline-verdict"><FileVerdict cell={cell}/></div>
             </section>}
-            {stages.includes('files') && <AnnotationVerdict identity={cell.labeler_identity} decision={cell.file_label}/>}
-            <RangeResults trace={trace} cell={cell} stages={stages} language={language} open={open}/>
+            {visibleStages.includes('files') && <AnnotationVerdict identity={cell.labeler_identity} decision={cell.file_label}/>}
+            {!agentOnly && <RangeResults trace={trace} cell={cell} stages={visibleStages} language={language} open={open}/>}
             <AgentResults cell={cell} open={range => open(trace, cell, 'ranges', range)}/>
-            <div className="trace-cell-actions">
+            {!agentOnly && <div className="trace-cell-actions">
               <TraceSelectionToggle label={`${cell.rule_id} for ${trace.file_path}`}
                 selected={selected.has(`${trace.id}:${cell.run_id}`)}
                 onChange={() => onSelect({trace_id: trace.id, run_id: cell.run_id})}/>
@@ -136,7 +142,7 @@ export function Matrix({traces, stages, open, openFile, onRule, languages, trace
                 disabled={agent.busy} onClick={() => agent.run([cell.run_id])}>
                 {labeling ? <span className="spinner" aria-hidden="true"/> : <FilePenLine size={17} aria-hidden="true"/>}
               </TooltipButton>}
-            </div>
+            </div>}
           </td>;
         })}
       </tr>;

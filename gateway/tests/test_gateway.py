@@ -911,11 +911,9 @@ class GatewayTest(unittest.TestCase):
                     {
                         "request": {
                             "labeler_id": labeler["id"],
-                            "sample": {
-                                "trace_id": trace_id,
-                                "limit": 1,
-                            },
-                            "below_confidence": 0.96,
+                            "sample": {"limit": 2},
+                            "sample_trace_ids": [trace_id],
+                            "below_confidence": 1,
                         }
                     },
                 )
@@ -925,6 +923,9 @@ class GatewayTest(unittest.TestCase):
                 )
                 self.assertEqual(status["counts"]["completed"], 1, status)
                 self.assertEqual(status["items"][0]["run_id"], second["run_id"])
+                self.assertEqual(status["items"][0]["file_path"], "a.py")
+                self.assertEqual(status["items"][0]["rule_id"], second["rule_id"])
+                self.assertEqual(status["items"][0]["trace_id"], trace_id)
                 self.assertTrue(status["items"][0]["result"]["pipeline_disagrees"])
                 self.assertEqual(
                     status["items"][0]["result"]["labeler_identity"]["invoked_via"],
@@ -1047,8 +1048,34 @@ class GatewayTest(unittest.TestCase):
                 ).status_code,
                 404,
             )
-            self.assertEqual(client.delete(labeler_path, headers=UI).status_code, 204)
-            self.assertEqual(client.delete(labeler_path, headers=UI).status_code, 204)
+
+            async def delete_during_evaluation(*args, **kwargs):
+                response = await asyncio.to_thread(
+                    client.delete, labeler_path, headers=UI
+                )
+                self.assertEqual(response.status_code, 204)
+                return stale, datetime.now(UTC)
+
+            with patch(
+                "nllint_gateway.agentic.evaluate_run",
+                side_effect=delete_during_evaluation,
+            ):
+                in_flight = self.json(
+                    client.post(
+                        "/api/agent-requests",
+                        headers=UI,
+                        json={
+                            "labeler_id": labeler["id"],
+                            "run_ids": [first["run_id"]],
+                        },
+                    ),
+                    202,
+                )
+                stopped = self.wait_for_request(client, key, in_flight["id"])
+                self.assertEqual(
+                    stopped["items"][0]["result"],
+                    {"error": "Agentic labeler not found"},
+                )
             self.assertEqual(
                 self.json(client.get("/api/agentic-labelers")),
                 [item for item in before_delete if item["id"] != labeler["id"]],
@@ -1072,7 +1099,20 @@ class GatewayTest(unittest.TestCase):
                 ).status_code,
                 404,
             )
+            for trace in previous_trace["traces"]:
+                for cell in trace["cells"]:
+                    cell["agentic_labels"] = [
+                        result
+                        for result in cell["agentic_labels"]
+                        if result["labeler_id"] != labeler["id"]
+                    ]
             self.assertEqual(mcp_tool("search_traces", trace_query), previous_trace)
+            cleared_request = self.json(
+                client.get(f"/api/agent-requests/{request['id']}")
+            )
+            self.assertEqual(cleared_request["counts"]["completed"], 1)
+            self.assertIsNone(cleared_request["items"][0]["result"])
+            self.assertEqual(client.delete(labeler_path, headers=UI).status_code, 204)
             replacement = self.json(
                 client.post(
                     "/api/agentic-labelers?create_only=true",
@@ -1082,6 +1122,50 @@ class GatewayTest(unittest.TestCase):
                 201,
             )
             self.assertNotEqual(replacement["id"], labeler["id"])
+
+            with patch(
+                "nllint_gateway.agentic.OpenRouterModel",
+                return_value=FunctionModel(
+                    lambda messages, info: ModelResponse(
+                        parts=[ToolCallPart(info.output_tools[0].name, {"ranges": []})]
+                    )
+                ),
+            ):
+                whole_page = mcp_tool(
+                    "request_agent_annotations",
+                    {
+                        "request": {
+                            "labeler_id": replacement["id"],
+                            "sample": {"limit": 1},
+                            "sample_trace_ids": [trace_id],
+                            "sample_all_on_page": True,
+                            "below_confidence": 1,
+                        }
+                    },
+                )
+                self.assertCountEqual(
+                    whole_page["run_ids"], [first["run_id"], second["run_id"]]
+                )
+                status = self.wait_for_request(client, key, whole_page["id"])
+                self.assertEqual(status["counts"]["completed"], 2)
+
+                page_first = mcp_tool(
+                    "request_agent_annotations",
+                    {
+                        "request": {
+                            "labeler_id": default_labeler["id"],
+                            "sample": {
+                                "limit": 2,
+                                "rule_version": [first["rule_version"]],
+                            },
+                            "sample_priority_trace_ids": [renamed],
+                            "below_confidence": 1,
+                        }
+                    },
+                )
+                self.assertEqual(page_first["run_ids"], [renamed_run, first["run_id"]])
+                status = self.wait_for_request(client, key, page_first["id"])
+                self.assertEqual(status["counts"]["completed"], 2)
 
             self.login(client, other)
             other_labelers = self.json(client.get("/api/agentic-labelers"))

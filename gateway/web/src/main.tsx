@@ -1,5 +1,5 @@
 import {AlignmentPanel, BuildDataset, Datasets} from './evaluation';
-import {useAgentRequest} from './agentic';
+import {AgentRequestResults, useAgentRequest} from './agentic';
 import {LabelerSettings} from './labeler-settings';
 import {Keys, ModelSettings} from './settings';
 import {sampleQuery, TraceFilters, traceSearchParams} from './trace-filters';
@@ -223,8 +223,10 @@ function Workspace({api, logout, section, project, traceId, models}: {
   const [queuedAgent, setQueuedAgent] = useState<{id: number; run_ids: number[]}>();
   const [agentControlsOpen, setAgentControlsOpen] = useState(false);
   const [stoppingAgent, setStoppingAgent] = useState(false);
-  const [sampleCount, setSampleCount] = useState(10);
-  const [sampleThreshold, setSampleThreshold] = useState(0.65);
+  const [sampleLimit, setSampleLimit] = useState<number>();
+  const [sampleAllOnPage, setSampleAllOnPage] = useState(false);
+  const [sampleThreshold, setSampleThreshold] = useState(1);
+  const [agentOnly, setAgentOnly] = useState(false);
   const [keys, setKeys] = useState<Key[]>([]);
   const [projects, setProjects] = useState<Project[]>([]);
   const [filteredProjects, setFilteredProjects] = useState<Project[]>([]);
@@ -330,7 +332,6 @@ function Workspace({api, logout, section, project, traceId, models}: {
 
   const agentStatus = useAgentRequest(api, section === 'traces' ? query.agentRequest : null, refresh, setError);
   const agentBusy = submittingRuns !== null || Boolean(query.agentRequest && !agentStatus?.done);
-  const agentDisagreements = agentStatus?.items.filter(item => item.result?.pipeline_disagrees) ?? [];
   const selectedLabeler = labelers.find(item => item.id === query.agent) ?? labelers[0];
   const pageSelection = traces.flatMap(trace => trace.matching_run_ids
     .filter(id => trace.cells.some(cell => cell.run_id === id)).map(run_id => ({trace_id: trace.id, run_id})));
@@ -346,8 +347,9 @@ function Workspace({api, logout, section, project, traceId, models}: {
   for (const item of agentStatus?.items ?? []) {
     if (item.run_id !== null && item.status === 'pending') pendingAgentRuns.add(item.run_id);
   }
-  const matchingRuns = [...new Set(pageSelection.map(item => item.run_id))]
-    .filter(id => !visibleLabeledRuns.has(id)).slice(0, 250);
+  const pageMatchCount = new Set(pageSelection.map(item => item.run_id)).size;
+  const sampleCount = sampleLimit ?? Math.min(100, pageMatchCount || 10);
+  const browsingRequest = agentOnly && query.agentRequest !== null;
   const selectedRuns = [...new Set(selection.map(item => item.run_id))].filter(id => !visibleLabeledRuns.has(id));
   const selectionKey = (item: TraceSelection) => `${item.trace_id}:${item.run_id}`;
   const selected = new Set(selection.map(selectionKey));
@@ -366,8 +368,9 @@ function Workspace({api, logout, section, project, traceId, models}: {
       setSelection(current => current.filter(entry => selectionKey(entry) !== selectionKey(item)));
     } else selectItems([item]);
   }
-  async function runAgent(ids?: number[]) {
+  async function queueAgent(ids?: number[]) {
     if (agentBusy || (ids && !ids.length)) return;
+    if (!ids && sampleAllOnPage && !pageMatchCount) return;
     if (!selectedLabeler) {
       setAgentControlsOpen(true);
       return;
@@ -376,7 +379,11 @@ function Workspace({api, logout, section, project, traceId, models}: {
     setStoppingAgent(false);
     setError('');
     const target = ids ? {run_ids: ids} : {
-      sample: sampleQuery(traceParams, sampleCount),
+      sample: sampleQuery(traceParams, sampleAllOnPage ? undefined : sampleCount),
+      ...(sampleAllOnPage
+        ? {sample_trace_ids: traces.map(trace => trace.id)}
+        : {sample_priority_trace_ids: traces.map(trace => trace.id)}),
+      sample_all_on_page: sampleAllOnPage,
       below_confidence: sampleThreshold,
     };
     try {
@@ -434,7 +441,7 @@ function Workspace({api, logout, section, project, traceId, models}: {
           <section className="trace-filter-group" aria-label="Trace filters">
             <TraceFilters api={api} query={query} setQuery={setQuery} project={project}
               projects={projects} keys={keys} labelers={labelers} ruleScope={ruleScope.toString()}/>
-            <TableStages selected={stages} onChange={stages => void setQuery({stages})}/>
+            {!agentOnly && <TableStages selected={stages} onChange={stages => void setQuery({stages})}/>}
           </section>
           <section className="trace-actions" aria-label="Trace actions">
             <div className="trace-action-panels">
@@ -451,27 +458,31 @@ function Workspace({api, logout, section, project, traceId, models}: {
                         onChange={event => void setQuery({agent: Number(event.target.value)})}>
                         {labelers.map(item => <option key={item.id} value={item.id}>{item.name}{item.built_in ? ' (built-in)' : ''}</option>)}
                       </select></label>
-                    <button type="button" disabled={agentBusy || !matchingRuns.length}
-                      onClick={() => void runAgent(matchingRuns)}>Run on page matches ({matchingRuns.length})</button>
-                    {selection.length > 0 && <button type="button" disabled={agentBusy || !selectedRuns.length}
-                      onClick={() => void runAgent(selectedRuns)}>Run on selected</button>}
-                    <form className="agent-sample" onSubmit={event => {event.preventDefault(); void runAgent();}}>
-                      <label>Sample <input type="number" required min={1} max={100} value={sampleCount}
-                        onChange={event => setSampleCount(event.target.valueAsNumber || 0)}/></label>
-                      <label>File confidence below <input type="number" required min={0} max={1} step="any" value={Number.isNaN(sampleThreshold) ? '' : sampleThreshold}
+                    <form className="agent-sample" onSubmit={event => {event.preventDefault(); void queueAgent();}}>
+                      <fieldset className="sample-choices" disabled={agentBusy}>
+                        <legend>Run count</legend>
+                        <div className="sample-limit">
+                          <label><input type="radio" name="sample-size" checked={!sampleAllOnPage} aria-describedby="sample-priority-note"
+                            onChange={() => setSampleAllOnPage(false)}/>Max runs</label>
+                          <input type="number" aria-label="Maximum number of runs" required min={1} max={100} disabled={sampleAllOnPage}
+                            value={Number.isNaN(sampleCount) ? '' : sampleCount}
+                            onChange={event => setSampleLimit(event.target.valueAsNumber)}/>
+                        </div>
+                        <label><input type="radio" name="sample-size" checked={sampleAllOnPage}
+                          onChange={() => setSampleAllOnPage(true)}/>Any on page</label>
+                        <small className="sample-priority-note" id="sample-priority-note">Max runs starts on this page and fills any remaining slots from off-page filter matches.</small>
+                      </fieldset>
+                      <label>File confidence cutoff <input type="number" required min={0} max={1} step="any" value={Number.isNaN(sampleThreshold) ? '' : sampleThreshold}
                         onChange={event => setSampleThreshold(event.target.valueAsNumber)}/></label>
-                      <button disabled={agentBusy} title="Queue the lowest-confidence unlabeled runs across all matches">Queue sample</button>
+                      <button disabled={agentBusy || (sampleAllOnPage && !pageMatchCount)}
+                        title="Within each group, queue the lowest-confidence unlabeled runs first. A cutoff of 1 includes all confidence levels.">Queue sample</button>
                     </form>
+                    {selection.length > 0 && <button type="button" disabled={agentBusy || !selectedRuns.length}
+                      onClick={() => void queueAgent(selectedRuns)}>Queue selected runs</button>}
                     {query.agentRequest && <div className="agent-request-status">
                       <span role="status">{agentStatus ? `Request #${agentStatus.id} · ${agentStatus.counts.completed} completed · ${agentStatus.counts.pending} pending${agentStatus.counts.failed ? ` · ${agentStatus.counts.failed} failed` : ''}${agentStatus.counts.cancelled ? ` · ${agentStatus.counts.cancelled} cancelled` : ''}` : `Loading request #${query.agentRequest}…`}</span>
                       {agentStatus && !agentStatus.done && <button type="button" disabled={stoppingAgent}
                         onClick={() => void stopAgentBatch()}>Cancel queued runs</button>}
-                      <button type="button" className="quiet" onClick={() => void setQuery({agentRequest: null})}>Hide request</button>
-                      {agentDisagreements.length > 0 && <details><summary>{agentDisagreements.length} pipeline disagreements</summary>
-                        <ul>{agentDisagreements.map(({run_id, result}) => <li key={run_id}>
-                          <Link to={gatewayQuery(tracePath(result?.project, result?.trace_id), {run: run_id, agentRequest: query.agentRequest})}>Review run {run_id}</Link>
-                        </li>)}</ul>
-                      </details>}
                       {Boolean(agentStatus?.counts.failed) && <details><summary>Request errors</summary><ul>
                         {agentStatus?.items.filter(item => item.status === 'failed').map(item => <li key={item.run_id}>Run {item.run_id} · {item.result?.error}</li>)}
                       </ul></details>}
@@ -483,16 +494,24 @@ function Workspace({api, logout, section, project, traceId, models}: {
             </div>
           </section>
           <div className="matrix-bar trace-table-actions">
-            <button className="quiet" type="button" onClick={refresh}>Refresh</button>
-            {!traceId && <nav className="pagination" aria-label="Trace pages">
+            <div className="trace-table-actions">
+              <button className="quiet" type="button" onClick={refresh}>Refresh</button>
+              <button type="button" aria-pressed={agentOnly} onClick={() => setAgentOnly(value => !value)}>Agent results only</button>
+            </div>
+            {!traceId && !browsingRequest && <nav className="pagination" aria-label="Trace pages">
               <button type="button" disabled={!page} onClick={() => void setQuery({page: page - 1})}>← Previous</button>
               <span>Page {page + 1}</span>
               <button type="button" disabled={!data?.more} onClick={() => void setQuery({page: page + 1})}>Next →</button>
             </nav>}
           </div>
-          {data ? <Matrix selected={selected} onSelect={toggleItem}
+          {browsingRequest ? <AgentRequestResults request={agentStatus} reviewLink={item => {
+            const trace = item.trace_id ?? item.result?.trace_id;
+            return trace && item.run_id !== null ? gatewayQuery(tracePath(project, traceId), {
+              ...query, run: item.run_id, reviewTrace: trace, mode: 'ranges', range: null, syntax: null,
+            }) : undefined;
+          }}/> : data ? <Matrix selected={selected} onSelect={toggleItem} agentOnly={agentOnly}
             compareLink={trace => gatewayQuery(tracePath(trace.project), {pathContains: trace.file_path, key: String(trace.key_id), sort: 'newest'})}
-            agent={{run: ids => void runAgent(ids), labeler: selectedLabeler, busy: agentBusy, pendingRuns: pendingAgentRuns,
+            agent={{run: ids => void queueAgent(ids), labeler: selectedLabeler, busy: agentBusy, pendingRuns: pendingAgentRuns,
               labeledRuns: visibleLabeledRuns}} traces={traces} stages={stages} open={open}
             languages={selectedTrace && language ? {[selectedTrace]: language} : {}}
             openFile={trace => open(trace, undefined, 'files')}
