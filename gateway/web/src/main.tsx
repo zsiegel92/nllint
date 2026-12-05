@@ -118,7 +118,7 @@ function Login({api, login, initialError}: {api: Api; login: () => void; initial
   const signIn = '/api/session/github/start?' + new URLSearchParams({next: location.pathname + location.search});
   const remote = Boolean(method?.app_url && location.hostname === 'localhost' && new URL(method.app_url).protocol === 'https:');
   return <main className="entry"><form className="entry-card" onSubmit={submit}>
-    <div className="brand"><img className="brand-icon" src="/favicon.ico" alt=""/> NLLint Gateway</div>
+    <div className="brand"><img className="brand-icon" src="/what-the-smell.png" alt=""/> NLLint Gateway</div>
     <h1>Sign in</h1>
     {method?.github && !remote && <a className="primary button-link" href={signIn}>Continue with GitHub</a>}
     {method?.github && remote && (method.remote_dev_origin === location.origin
@@ -159,7 +159,7 @@ function FindRanges({api, run}: {api: Api; run: string}) {
   }, [api, navigate, run, attempt]);
 
   return <main className="entry"><section className="entry-card">
-    <div className="brand"><img className="brand-icon" src="/favicon.ico" alt=""/> NLLint Gateway</div>
+    <div className="brand"><img className="brand-icon" src="/what-the-smell.png" alt=""/> NLLint Gateway</div>
     <h1>Finding ranges</h1>
     {error ? <>
       <p role="alert" className="error">{error}</p>
@@ -377,7 +377,7 @@ function Workspace({api, logout, section, project, traceId, models}: {
   };
   return <>
     <header className="topbar">
-      <Link className="brand" to="/traces"><img className="brand-icon" src="/favicon.ico" alt=""/> NLLint Gateway</Link>
+      <Link className="brand" to="/traces"><img className="brand-icon" src="/what-the-smell.png" alt=""/> NLLint Gateway</Link>
       <nav aria-label="Workspace">
         <Link to="/traces" aria-current={section === 'traces' ? 'page' : undefined}>Traces</Link>
         <Link to={sectionPaths.accelerated} aria-current={section === 'accelerated' ? 'page' : undefined}>Accelerated annotation</Link>

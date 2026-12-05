@@ -58,7 +58,7 @@ pre { margin: .5rem 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 .topbar nav a:hover, .topbar nav a[aria-current="page"] { background: var(--selected); color: var(--on-selected); }
 .quiet { border-color: transparent; background: transparent; }
 .brand { display: inline-flex; align-items: center; gap: .7rem; font-weight: 750; text-decoration: none; color: var(--ink); white-space: nowrap; }
-.brand-icon { display: block; width: 2.1rem; height: 2.1rem; object-fit: contain; }
+.brand-icon { display: block; height: 4rem; width: auto; }
 .workspace { max-width: 1800px; padding: clamp(1rem, 3vw, 3rem); margin: 0 auto; display: grid; grid-template-columns: minmax(0, 1fr); gap: 1.25rem; }
 .trace-workspace { max-width: none; padding: 1rem clamp(1rem, 2vw, 2rem); }
 .with-review { grid-template-columns: minmax(0, 1fr) minmax(340px, 39%); }

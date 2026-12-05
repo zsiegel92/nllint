@@ -15,7 +15,7 @@ GATEWAY_RUN = $(GATEWAY_PYTHON) --env-file "$(abspath $(ENV_FILE))"
 UVICORN = $(GATEWAY_RUN) uvicorn nllint_gateway.main:app --host $(API_HOST) --port $(API_PORT)
 VITE = pnpm --dir gateway/web run dev -- --host 127.0.0.1 --port $(WEB_PORT) --strictPort
 
-.PHONY: help dev api-dev web-dev serve web-install web-build modal-serve deploy worker
+.PHONY: web-icons help dev api-dev web-dev serve web-install web-build modal-serve deploy worker
 .PHONY: db-migrate db-check daemon-start daemon-stop daemon-restart cli-build cli-release cli-install cli-run cli-watch ide-package ide-install skill-install check test
 .PHONY: lint lint-python lint-typescript nllint
 
@@ -24,7 +24,7 @@ help: ## List commands and their configurable arguments
 	@printf '\n  ENV_FILE=%s  API_HOST=%s  API_PORT=%s  WEB_PORT=%s\n  BACKEND_URL=%s\n  ARGS="..." passes arguments to nllint, cli-run, or cli-watch.\n' "$(ENV_FILE)" "$(API_HOST)" "$(API_PORT)" "$(WEB_PORT)" "$(BACKEND_URL)"
 
 ##@ Local servers
-dev: web-install ## Run local FastAPI and Vite together with reload
+dev: web-install $(ICON_OUT) ## Run local FastAPI and Vite together with reload
 	+uv run --no-project python tools/dev.py "$(MAKE)"
 
 api-dev: ## Run local FastAPI with reload for a separate Vite server
@@ -40,13 +40,26 @@ vite:
 serve: web-build ## Serve built frontend assets and FastAPI locally on API_PORT
 	$(UVICORN)
 
+ICON_SRC := ide-extension/assets/what-the-smell.png
+ICON_OUT := gateway/web/public/what-the-smell.png gateway/web/public/favicon.ico
+
+web-icons: ## Regenerate web icons from the extension icon (requires ImageMagick)
+	@touch $(ICON_SRC)
+	@$(MAKE) --no-print-directory $(ICON_OUT)
+
+gateway/web/public/what-the-smell.png: $(ICON_SRC)
+	magick $< -resize x256 $@
+
+gateway/web/public/favicon.ico: $(ICON_SRC)
+	magick $< -background none -gravity center -extent "%[fx:max(w,h)]x%[fx:max(w,h)]" -define icon:auto-resize=64,48,32,16 $@
+
 web-install: $(WEB_DEPS) ## Install frontend dependencies from the lockfile
 
 $(WEB_DEPS): gateway/web/package.json gateway/web/pnpm-lock.yaml
 	pnpm --dir gateway/web install --frozen-lockfile
 	@touch $@
 
-web-build: web-install ## Build the Vite frontend
+web-build: web-install $(ICON_OUT) ## Build the Vite frontend
 	pnpm --dir gateway/web run build
 
 ##@ Modal
