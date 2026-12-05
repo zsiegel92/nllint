@@ -2,6 +2,7 @@
 
 import asyncio
 from typing import Annotated, Any
+from urllib.parse import urlencode
 
 from fastapi import HTTPException
 from mcp.server.fastmcp import Context, FastMCP
@@ -66,9 +67,18 @@ def make_mcp(services: review.ReviewServices):
         Queue a low-confidence sample with request_agent_annotations, poll agent_annotation_request,
         then pass the request_id here or search across completed results by project and labeler.
         Use read_run on each run_id for source, rule and ranges before calling annotate_file or
-        annotate_range with the pair_id. reviewer="human" previews the human disagreement queue.
+        annotate_range with the pair_id. Then use reviewer="human" with the project to preview
+        the human disagreement queue. Share human_review_url to open that project's full queue.
         """
-        return await review.find_accelerated(query, principal(ctx), services)
+        result = await review.find_accelerated(query, principal(ctx), services)
+        if query.reviewer == "human" and query.project:
+            settings = services.settings
+            origin = settings.nllint_dev_ui_url or settings.nllint_app_url
+            scope = urlencode({"project": query.project})
+            result["human_review_url"] = (
+                f"{origin.rstrip('/')}/accelerated-annotation?{scope}"
+            )
+        return result
 
     @mcp.tool()
     async def read_source(trace_id: str, ctx: Context) -> dict[str, Any]:
@@ -197,7 +207,8 @@ def make_mcp(services: review.ReviewServices):
 
         For sampling, set sample.limit to the number of runs and below_confidence to the
         exclusive cutoff. Sample scope and issue filters match search_traces. Already
-        labeled or queued runs for this labeler are skipped. Poll using the returned ID.
+        labeled or queued runs for this labeler are skipped. Supply an idempotency_key UUID
+        and reuse it with the same request after a timeout. Poll using the returned ID.
         """
         return await agent_queue.create_request(request, principal(ctx), services)
 
