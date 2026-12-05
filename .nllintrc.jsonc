@@ -11,7 +11,7 @@
     {
       "match": ["**/*.py", "**/*.ts", "**/*.tsx", "**/*.rs", "**/*.sql", "**/*.sh"],
       "exclude": ["**/*.d.ts"],
-      "warn": { "no-signpost-comments": 0.8 }
+      "warn": { "no-signpost-comments": 0.8, "single-current-implementation": 0.8 }
     }
   ]
 }

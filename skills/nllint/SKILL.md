@@ -30,6 +30,8 @@ The checkout provides `schema/nllint.schema.json` for project JSONC and `schema/
 4. Expand the selector to a few related files and repeat. Once both violations and near misses look right, widen the selector to its intended scope. Remove temporary targets and superseded variants when you finish the calibration.
 5. Use MCP or REST to annotate clear false positives, missed file decisions, and precise ranges when review labels are useful. File and range annotations flow back into ordinary CLI and IDE diagnostics for the matching source, rule, and prompt. An annotation makes an inline ignore redundant for that version. If the code itself is ambiguous, consider a clearer name or a short explanatory comment first.
 
+When the pipeline misses a confirmed issue, record a positive file decision and annotate the smallest justified positive range in the saved trace. When it flags an acceptable span, record a negative range decision. Use a negative file decision only after reviewing the whole file for that rule. Include the evidence in `identity.reason` and verify the saved decisions with `read_run`.
+
 ## Run and review
 
 - Treat findings as review feedback. Apply a fix only when it improves the code. If a finding is wrong, annotate the exact range as no violation. If the rule asks for a change that would reduce correctness, clarity, or maintainability, refine the rule before changing the code.
