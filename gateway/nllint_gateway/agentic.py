@@ -233,7 +233,7 @@ async def evaluate_run(
     *,
     feedback: bool = False,
     exclude_test_context: bool = False,
-):
+) -> tuple[AgentEvaluation, datetime]:
     async with services.db.tenant(principal.user_id, readonly=True) as conn:
         target = await conn.fetchrow(
             """
