@@ -294,6 +294,10 @@ CREATE TABLE IF NOT EXISTS agent_requests (
     FOREIGN KEY (user_id,labeler_id) REFERENCES agentic_labelers(user_id,id)
 );
 CREATE INDEX IF NOT EXISTS agent_requests_by_labeler ON agent_requests (user_id,labeler_id);
+ALTER TABLE agent_requests ADD COLUMN IF NOT EXISTS idempotency_key uuid;
+ALTER TABLE agent_requests ADD COLUMN IF NOT EXISTS request_fingerprint text;
+CREATE UNIQUE INDEX IF NOT EXISTS agent_requests_by_idempotency_key
+    ON agent_requests (user_id,labeler_id,idempotency_key) WHERE idempotency_key IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS agent_request_items (
     user_id bigint NOT NULL DEFAULT nllint_user_id() REFERENCES users(id),

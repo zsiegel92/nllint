@@ -1480,6 +1480,12 @@ class GatewayTest(unittest.TestCase):
                     client.get("/api/traces", params={"trace_id": trace_id})
                 )["traces"][0]["cells"][0]
 
+        sample = {
+            "labeler_id": labeler_id,
+            "sample": {"project": project, "limit": 2},
+            "below_confidence": 0.65,
+            "idempotency_key": "d85df769-c397-44df-af80-e435ee5864ef",
+        }
         with patch(
             "nllint_gateway.agentic.OpenRouterModel",
             return_value=FunctionModel(
@@ -1495,13 +1501,7 @@ class GatewayTest(unittest.TestCase):
         ):
             request = mcp_tool(
                 "request_agent_annotations",
-                {
-                    "request": {
-                        "labeler_id": labeler_id,
-                        "sample": {"project": project, "limit": 2},
-                        "below_confidence": 0.65,
-                    }
-                },
+                {"request": sample},
             )
             self.assertEqual(
                 request["run_ids"],
@@ -1512,6 +1512,17 @@ class GatewayTest(unittest.TestCase):
             )
             self.assertEqual(
                 [item["file_path"] for item in status["items"]], ["mid.py", "low.py"]
+            )
+            self.assertEqual(
+                request, mcp_tool("request_agent_annotations", {"request": sample})
+            )
+            self.assertEqual(
+                client.post(
+                    "/v1/agent-requests",
+                    headers=key,
+                    json={**sample, "below_confidence": 0.95},
+                ).status_code,
+                409,
             )
 
         query = {"project": project, "request_id": request["id"]}
@@ -1548,7 +1559,12 @@ class GatewayTest(unittest.TestCase):
         self.assertEqual(
             browser, self.json(client.post(f"/v1{path}", headers=key, json=human))
         )
-        self.assertEqual(browser, mcp_tool(tool, {"query": human}))
+        handoff = mcp_tool(tool, {"query": human})
+        self.assertEqual(
+            handoff.pop("human_review_url"),
+            f"http://127.0.0.1/accelerated-annotation?project={project}",
+        )
+        self.assertEqual(browser, handoff)
         self.assertEqual(
             [
                 (row["file_path"], row["disagreement"], row["start_line"])

@@ -306,6 +306,8 @@ fn is_transient(error: &anyhow::Error) -> bool {
     error.downcast_ref::<reqwest::Error>().is_some_and(|error| {
         error.is_connect()
             || error.is_timeout()
+            || error.is_request()
+            || error.is_body()
             || error
                 .status()
                 .is_some_and(|status| status.is_server_error() || status.as_u16() == 429)

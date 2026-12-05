@@ -1,3 +1,4 @@
+import {parseAsString, useQueryState} from 'nuqs';
 import {useEffect, useMemo, useRef, useState} from 'react';
 import {Link} from 'react-router';
 import {label, probability, rangeText} from './api';
@@ -43,7 +44,7 @@ function candidateKey(candidate: Candidate) {
 export function AcceleratedAnnotation({api, projects, keys, labelers, onError}: {
   api: Api; projects: Project[]; keys: Key[]; labelers: Labeler[]; onError: (message: string) => void;
 }) {
-  const [project, setProject] = useState<string | null>(null);
+  const [project, setProject] = useQueryState('project', parseAsString);
   const [key, setKey] = useState<number | null>(null);
   const [rules, setRules] = useState<string[]>([]);
   const [labeler, setLabeler] = useState<number | null>(null);
@@ -65,7 +66,7 @@ export function AcceleratedAnnotation({api, projects, keys, labelers, onError}: 
         <SelectColumn label="Sort" value={sort} options={[...sortOptions]} onChange={setSort}/>
         <SelectColumn label="Project" clearable value={project} noSelectionOverlayText="All projects"
           options={projects.map(item => ({value: item.name, label: item.name}))}
-          onChange={value => {setProject(value); setRules([]);}}/>
+          onChange={value => {void setProject(value); setRules([]);}}/>
         <SelectColumn label="API key" clearable value={key} noSelectionOverlayText="All keys"
           options={keys.map(item => ({value: item.id, label: item.name}))}
           onChange={value => {setKey(value); setRules([]);}}/>

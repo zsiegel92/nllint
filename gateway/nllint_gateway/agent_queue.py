@@ -2,7 +2,9 @@
 
 import json
 import logging
+from hashlib import sha256
 from typing import Annotated
+from uuid import UUID
 
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import Field, model_validator
@@ -21,6 +23,10 @@ MAX_RUNS = 250
 
 class AgentRequest(Strict):
     labeler_id: int = Field(ge=1)
+    idempotency_key: UUID | None = Field(
+        default=None,
+        description="Reuse this UUID with the same request after a timeout.",
+    )
     run_ids: list[Annotated[int, Field(ge=1, le=2**63 - 1)]] = Field(
         default_factory=list, max_length=MAX_RUNS
     )
@@ -64,6 +70,29 @@ async def create_request(
     async with services.db.tenant(actor.user_id) as conn:
         # Serialize sample selection for this labeler against other requests.
         labeler = await get_labeler(conn, body.labeler_id)
+        fingerprint = None
+        if body.idempotency_key is not None:
+            spec = body.model_dump(mode="json", exclude={"idempotency_key"})
+            fingerprint = sha256(json.dumps(spec, sort_keys=True).encode()).hexdigest()
+            previous = await conn.fetchrow(
+                """SELECT j.id,j.request_fingerprint,ARRAY(
+                        SELECT i.run_id FROM agent_request_items i
+                        WHERE i.request_id=j.id ORDER BY i.position
+                    ) AS run_ids
+                    FROM agent_requests j WHERE j.labeler_id=$1 AND j.idempotency_key=$2""",
+                body.labeler_id,
+                body.idempotency_key,
+            )
+            if previous is not None:
+                if previous["request_fingerprint"] != fingerprint:
+                    raise HTTPException(
+                        409, "Idempotency key already used for a different request"
+                    )
+                return {
+                    "id": previous["id"],
+                    "run_ids": previous["run_ids"],
+                    "total": len(previous["run_ids"]),
+                }
         if body.sample is not None:
             rows = await search_rows(
                 conn,
@@ -82,7 +111,14 @@ async def create_request(
             )
             if found != len(ids):
                 raise HTTPException(404, "One or more runs were not found")
-        return await enqueue(conn, labeler, actor, ids)
+        return await enqueue(
+            conn,
+            labeler,
+            actor,
+            ids,
+            idempotency_key=body.idempotency_key,
+            request_fingerprint=fingerprint,
+        )
 
 
 async def get_labeler(conn, labeler_id):
@@ -96,17 +132,29 @@ async def get_labeler(conn, labeler_id):
     return labeler
 
 
-async def enqueue(conn, labeler, actor, ids, *, reviewer_prompt_job=None):
+async def enqueue(
+    conn,
+    labeler,
+    actor,
+    ids,
+    *,
+    reviewer_prompt_job=None,
+    idempotency_key=None,
+    request_fingerprint=None,
+):
     request_id = await conn.fetchval(
         """
-        INSERT INTO agent_requests(labeler_id,labeler,origin,key_id,optimization)
-        VALUES ($1,$2::jsonb,$3,$4,$5::jsonb) RETURNING id
+        INSERT INTO agent_requests(
+            labeler_id,labeler,origin,key_id,optimization,idempotency_key,request_fingerprint
+        ) VALUES ($1,$2::jsonb,$3,$4,$5::jsonb,$6,$7) RETURNING id
         """,
         labeler["id"],
         json.dumps(dict(labeler)),
         actor.origin,
         actor.key_id,
         json.dumps(reviewer_prompt_job) if reviewer_prompt_job is not None else None,
+        idempotency_key,
+        request_fingerprint,
     )
     await conn.executemany(
         "INSERT INTO agent_request_items(request_id,position,run_id) VALUES ($1,$2,$3)",

@@ -67,6 +67,8 @@ In Claude Code, add the following to the MCP configuration for your local user s
 
 Use a base URL without a trailing slash in that configuration. Run `/mcp` in Claude Code to verify the connection.
 
+If the current agent session cannot expose a newly registered server, connect to the same `/mcp` endpoint with a Streamable HTTP MCP client. In an NLLint gateway checkout, the installed Python `mcp` package provides `streamable_http_client` and `ClientSession`. Load the bearer credential from the environment or the local CLI credentials file.
+
 ### Find and annotate a run
 
 A trace records one file submission. Each rule cell is a run. Read the run to get its pair ID, which identifies the exact file, rule, and prompt to annotate.
@@ -79,10 +81,11 @@ A trace records one file submission. Each rule cell is a run. Read the run to ge
 
 ### Queue hosted annotations
 
-1. Call `request_agent_annotations` with `request: {"labeler_id":5,"run_ids":[123]}` for specific runs. For an active sample, use `request: {"labeler_id":5,"sample":{"project":"demo","limit":10},"below_confidence":0.65}`. It selects unique completed runs starting with the least confident file check and skips runs already labeled or queued for the reviewer.
+1. Call `list_labelers` for the hosted reviewer's ID. Call `request_agent_annotations` with `request: {"labeler_id":5,"run_ids":[123]}` for specific runs. For an active sample, use `request: {"labeler_id":5,"sample":{"project":"demo","limit":10},"below_confidence":0.65}`. It selects unique completed runs starting with the least confident file check and skips runs already labeled or queued for the reviewer. Add a fresh UUID as `idempotency_key` inside `request`. If the call times out, retry with the same key and unchanged request to get the original request ID and selection.
 2. Poll `agent_annotation_request` with `request_id`. Use `disagreements_only:true` to view completed results that disagree with the pipeline. `cancel_agent_annotation_request` cancels items that are still queued.
-3. For accelerated annotation, call `accelerated_annotation_candidates` with `query: {"project":"demo","request_id":123}`. It selects hosted/pipeline disagreements still awaiting MCP review, highest pipeline confidence first. Omit `request_id` to search saved hosted labels across requests. For each candidate, call `read_run` and use `annotate_file` or `annotate_range` to save your independent judgment. Humans use **Accelerated annotation** to review disputed MCP decisions one at a time.
+3. For accelerated annotation, call `accelerated_annotation_candidates` with `query: {"project":"demo","request_id":123}`. It selects hosted/pipeline disagreements still awaiting MCP review, highest pipeline confidence first. Omit `request_id` to search saved hosted labels across requests. For each candidate, call `read_run` and use `annotate_file` or `annotate_range` to save your independent judgment. A range mismatch can qualify even when file decisions agree. Read the exact ranges before labeling.
 4. In CI or a shell, use `nllint review search --query '{"project":"demo","sort":"active"}'`, `nllint review run 123`, and `nllint review annotate-file 42 --body '{"decision":false,"run_id":123}'`. The hosted equivalents are `nllint review request-agent --body '<request JSON>'` and `nllint review agent-request <id> --disagreements-only`.
+5. To hand off to a human, call `accelerated_annotation_candidates` with `query: {"project":"demo","reviewer":"human"}`. Share the returned `human_review_url`. The link opens the project-wide queue, which prioritizes MCP decisions that disagree with both other reviewers. When MCP agrees with the hosted result, a pipeline disagreement alone does not enter this queue.
 
 Use `annotation_alignment` to compare stored decisions against human file annotations. The stable split groups identical source content. Ten distinct human-labeled files per split unlock the comparison. Use `optimize_reviewer_prompt` with `options: {"labeler_id":5,"project":"demo"}` to queue reviewer prompt optimization and poll the same request endpoint. Review the held-out baseline and candidate scores before using the proposed guidance.
 
