@@ -40,14 +40,14 @@ vite:
 serve: web-build ## Serve built frontend assets and FastAPI locally on API_PORT
 	$(UVICORN)
 
-ICON_SRC := ide-extension/assets/what-the-smell.png
-ICON_OUT := gateway/web/public/what-the-smell.png gateway/web/public/favicon.ico
+ICON_SRC := assets/what-the-smell.png
+ICON_OUT := gateway/web/src/assets/what-the-smell.png gateway/web/public/favicon.ico
 
-web-icons: ## Regenerate web icons from the extension icon (requires ImageMagick)
+web-icons: ## Regenerate web icons from assets/what-the-smell.png (requires ImageMagick)
 	@touch $(ICON_SRC)
 	@$(MAKE) --no-print-directory $(ICON_OUT)
 
-gateway/web/public/what-the-smell.png: $(ICON_SRC)
+gateway/web/src/assets/what-the-smell.png: $(ICON_SRC)
 	magick $< -resize x256 $@
 
 gateway/web/public/favicon.ico: $(ICON_SRC)

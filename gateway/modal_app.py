@@ -7,7 +7,7 @@ import modal
 from nllint_gateway.dispatch import Job, JobKind
 
 ROOT = Path(__file__).resolve().parent
-WEB = ROOT / "web" / "dist"
+WEB_DIR = ROOT / "web" / "dist"
 
 app = modal.App("nllint-gateway")
 image = (
@@ -26,11 +26,11 @@ image = (
 )
 
 if modal.is_local():
-    if not (WEB / "index.html").is_file():
+    if not (WEB_DIR / "index.html").is_file():
         raise RuntimeError(
             "Build the control plane with pnpm --dir web install --frozen-lockfile && pnpm --dir web run build"
         )
-    image = image.add_local_dir(WEB, "/opt/nllint/web")
+    image = image.add_local_dir(WEB_DIR, "/opt/nllint/web")
 
 
 secrets = [modal.Secret.from_name(os.getenv("NLLINT_MODAL_SECRET", "nllint-gateway"))]

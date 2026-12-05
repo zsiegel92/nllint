@@ -7,9 +7,8 @@ from functools import partial
 from pathlib import Path
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import JSONResponse
 from fastapi.security.utils import get_authorization_scheme_param
-from fastapi.staticfiles import StaticFiles
 from starlette.applications import Starlette
 from starlette.datastructures import Headers
 from starlette.middleware.base import RequestResponseEndpoint
@@ -39,7 +38,8 @@ from .routing import Routing
 from .services import ReviewServices, services_for
 from .settings import Settings
 
-WEB = Path(
+WEB_CONTENT_SECURITY_POLICY = "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+WEB_DIR = Path(
     os.environ.get(
         "NLLINT_WEB_DIR", Path(__file__).resolve().parents[1] / "web" / "dist"
     )
@@ -158,6 +158,9 @@ def create_app(dispatch: DispatchJobs | None = None) -> FastAPI:
         if request.url.path.startswith(("/api/", "/v1/", "/mcp")):
             response.headers["Cache-Control"] = "no-store"
         response.headers["X-Content-Type-Options"] = "nosniff"
+        if response.headers.get("content-type", "").startswith("text/html"):
+            response.headers["Content-Security-Policy"] = WEB_CONTENT_SECURITY_POLICY
+            response.headers["Cache-Control"] = "no-cache"
         return response
 
     @app.get("/healthz")
@@ -165,31 +168,8 @@ def create_app(dispatch: DispatchJobs | None = None) -> FastAPI:
         await services_for(app).db.health()
         return {"status": "ok", "launch_id": os.environ.get("NLLINT_LAUNCH_ID")}
 
-    if WEB.is_dir():
-        app.mount("/assets", StaticFiles(directory=WEB / "assets"), name="assets")
-
-        @app.get("/favicon.ico", include_in_schema=False)
-        async def favicon():
-            return FileResponse(WEB / "favicon.ico", media_type="image/x-icon")
-
-        @app.get("/", include_in_schema=False)
-        @app.get("/traces", include_in_schema=False)
-        @app.get("/traces/{path:path}", include_in_schema=False)
-        @app.get("/pipelines", include_in_schema=False)
-        @app.get("/pipelines/{path:path}", include_in_schema=False)
-        @app.get("/accelerated-annotation", include_in_schema=False)
-        @app.get("/datasets", include_in_schema=False)
-        @app.get("/agentic-labelers", include_in_schema=False)
-        @app.get("/api-keys", include_in_schema=False)
-        @app.get("/find-ranges/{path:path}", include_in_schema=False)
-        async def index():
-            return FileResponse(
-                WEB / "index.html",
-                headers={
-                    "Content-Security-Policy": "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
-                    "Cache-Control": "no-cache",
-                },
-            )
+    if WEB_DIR.is_dir():
+        app.frontend("/", directory=WEB_DIR, fallback="index.html")
 
     app.router.routes.extend(
         [
