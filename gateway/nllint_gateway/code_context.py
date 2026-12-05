@@ -1,0 +1,139 @@
+"""Read-only source context for hosted reviewers, scoped to stored trace files."""
+
+from datetime import datetime
+from typing import Annotated, Literal
+
+from pydantic import Field, StringConstraints, model_validator
+
+from .contracts import Strict, source_lines
+from .trace_search import SPLIT_SQL
+
+
+Term = Annotated[
+    str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)
+]
+
+
+class CodeSearch(Strict):
+    terms: list[Term] = Field(
+        default_factory=list,
+        max_length=5,
+        description="Literal identifiers or snippets, case-insensitive. Put the most important term first.",
+    )
+    path: Term | None = Field(
+        default=None,
+        description="Case-insensitive path substring, such as /tests/ or db.py.",
+    )
+    match: Literal["all", "any"] = Field(
+        default="all",
+        description="Require all terms, or rank files matching any term by coverage.",
+    )
+    limit: int = Field(default=3, ge=1, le=4)
+
+    @model_validator(mode="after")
+    def has_query(self):
+        if not self.terms and self.path is None:
+            raise ValueError("Provide terms or a path")
+        return self
+
+
+def excerpt(row, *, start: int, count: int):
+    lines = source_lines(row["body"])
+    selected = lines[start - 1 : start - 1 + count]
+    source = "\n".join(selected)
+    return {
+        "trace_id": row["id"],
+        "path": row["file_path"],
+        "start_line": start,
+        "end_line": start + len(selected) - 1 if selected else None,
+        "source": source[:12000],
+        "more": start - 1 + len(selected) < len(lines) or len(source) > 12000,
+    }
+
+
+SCOPED_FILES = f"""
+    FROM traces t JOIN projects p ON p.id=t.project_id
+    JOIN trace_runs tr ON tr.trace_id=t.id JOIN runs r ON r.id=tr.run_id
+    JOIN file_rules f ON f.id=r.pair_id
+    JOIN texts s ON (s.key_id,s.hash)=(f.key_id,f.file_hash)
+    WHERE t.key_id=$1 AND p.name=$2 AND t.created_at <= $3
+      AND (NOT $4::boolean OR ({SPLIT_SQL}) <> 'test')
+"""
+
+
+async def search_code(
+    conn,
+    *,
+    key_id: int,
+    project: str,
+    before: datetime,
+    query: CodeSearch,
+    exclude_test: bool,
+):
+    terms = list(dict.fromkeys(term.lower() for term in query.terms))
+    rows = await conn.fetch(
+        f"""
+        WITH files AS (
+            SELECT DISTINCT ON (t.file_path) t.id,t.file_path,t.created_at,left(s.body,250000) AS body
+            {SCOPED_FILES}
+            AND ($5::text IS NULL OR strpos(lower(t.file_path),lower($5))>0)
+            ORDER BY t.file_path,t.created_at DESC,t.id DESC,r.id
+        ), matches AS (
+            SELECT f.*,
+                   scored.coverage,scored.first_position
+            FROM files f
+            CROSS JOIN LATERAL (
+                SELECT count(*) FILTER (WHERE pos>0) AS coverage,
+                       (array_agg(pos ORDER BY ord) FILTER (WHERE pos>0))[1] AS first_position
+                FROM unnest($6::text[]) WITH ORDINALITY AS terms(term,ord)
+                CROSS JOIN LATERAL (SELECT strpos(lower(f.body),term) AS pos) hit
+            ) scored
+            WHERE cardinality($6::text[])=0 OR scored.coverage >=
+                CASE WHEN $7::boolean THEN cardinality($6::text[]) ELSE 1 END
+        )
+        SELECT * FROM matches ORDER BY coverage DESC,created_at DESC,file_path LIMIT $8
+        """,
+        key_id,
+        project,
+        before,
+        exclude_test,
+        query.path,
+        terms,
+        query.match == "all",
+        query.limit,
+    )
+    results = []
+    for row in rows:
+        pos = row["first_position"] or 1
+        line = row["body"].count("\n", 0, pos - 1) + 1
+        results.append(
+            {
+                **excerpt(row, start=max(1, line - 12), count=36),
+                "match_line": line if row["first_position"] else None,
+            }
+        )
+    return results
+
+
+async def read_code(
+    conn,
+    *,
+    key_id: int,
+    project: str,
+    before: datetime,
+    trace_id: str,
+    start_line: int,
+    exclude_test: bool,
+):
+    row = await conn.fetchrow(
+        f"""
+        SELECT t.id,t.file_path,s.body {SCOPED_FILES} AND t.id=$5
+        ORDER BY r.id LIMIT 1
+        """,
+        key_id,
+        project,
+        before,
+        exclude_test,
+        trace_id,
+    )
+    return excerpt(row, start=start_line, count=80) if row is not None else None

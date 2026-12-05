@@ -505,10 +505,9 @@ class GatewayTest(unittest.TestCase):
                     return ModelResponse(
                         parts=[
                             ToolCallPart(
-                                "search_files",
+                                "search_code",
                                 {
                                     "query": {"path": "renamed.py"},
-                                    "start_line": 1,
                                 },
                             )
                         ]
@@ -518,7 +517,7 @@ class GatewayTest(unittest.TestCase):
                     for message in messages
                     for part in message.parts
                     if isinstance(part, ToolReturnPart)
-                    and part.tool_name == "search_files"
+                    and part.tool_name == "search_code"
                 )
                 assert isinstance(context.content, list)
                 match = context.content[0]
@@ -545,7 +544,7 @@ class GatewayTest(unittest.TestCase):
                     {"run_id": first["run_id"], "labeler_id": labeler["id"]},
                 )
             self.assertTrue(agentic["violates"])
-            self.assertEqual(agentic["labeler_identity"]["harness_version"], "2")
+            self.assertEqual(agentic["labeler_identity"]["harness_version"], "3")
             self.assertEqual(agentic["labeler_identity"]["origin"], "agentic")
             self.assertEqual(agentic["labeler_identity"]["invoked_via"], "mcp")
             summary = mcp_tool(
@@ -1760,14 +1759,35 @@ class GatewayTest(unittest.TestCase):
             [(False, "HUMAN"), (True, "BOT")],
         )
 
-        def model(_messages, info):
-            return ModelResponse(
-                parts=[
-                    ToolCallPart(
-                        info.output_tools[0].name, {"ranges": [{"start": 1, "end": 1}]}
-                    )
-                ]
-            )
+        def model(messages, info):
+            results = {
+                part.tool_name: part.content
+                for message in messages
+                for part in message.parts
+                if isinstance(part, ToolReturnPart)
+            }
+            if "search_code" not in results:
+                call = ToolCallPart(
+                    "search_code",
+                    {"query": {"terms": ["y = 1", "x = 1"], "path": "mid.py"}},
+                )
+            elif "read_file" not in results:
+                matches = results["search_code"]
+                assert isinstance(matches, list)
+                (match,) = matches
+                assert isinstance(match, dict)
+                self.assertEqual((match["path"], match["match_line"]), ("mid.py", 2))
+                call = ToolCallPart(
+                    "read_file", {"trace_id": match["trace_id"], "start_line": 2}
+                )
+            else:
+                page = results["read_file"]
+                assert isinstance(page, dict)
+                self.assertEqual(page["source"], "y = 1\nz = 2")
+                call = ToolCallPart(
+                    info.output_tools[0].name, {"ranges": [{"start": 1, "end": 1}]}
+                )
+            return ModelResponse(parts=[call])
 
         with patch(
             "nllint_gateway.agentic.OpenRouterModel", return_value=FunctionModel(model)
@@ -1787,7 +1807,7 @@ class GatewayTest(unittest.TestCase):
         )
         self.assertTrue(result["done"])
         self.assertEqual(result["counts"], {"completed": 3})
-        self.assertEqual(result["usage"]["tool_calls"], 0)
+        self.assertEqual(result["usage"]["tool_calls"], 6)
         self.assertEqual(result["hosted"]["files"], {"tp": 1, "fp": 1})
         self.assertEqual(result["hosted"]["judged_ranges"], {"fp": 3, "fn": 1, "tn": 2})
         self.assertEqual(result["pipeline"]["files"], {"fn": 1, "fp": 1})
