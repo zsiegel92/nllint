@@ -1,3 +1,5 @@
+import type {z} from 'zod';
+import {candidatePageSchema, runSchema} from './api-schemas';
 import {parseAsString, useQueryState} from 'nuqs';
 import {useEffect, useMemo, useRef, useState} from 'react';
 import {Link} from 'react-router';
@@ -28,13 +30,8 @@ const sortOptions = [
 
 type Disagreement = keyof typeof disagreements;
 type Sort = typeof sortOptions[number]['value'];
-type Candidate = {
-  trace_id: string; file_path: string; project: string; rule_id: string; run_id: number; pair_id: number;
-  file_confidence: number | null; start_line: number | null; end_line: number | null;
-  mcp_decision: boolean; pipeline_decision: boolean; hosted_decision: boolean | null;
-  hosted_labeler_name: string | null; disagreement: Disagreement;
-};
-type CandidatePage = {candidates: Candidate[]; more: boolean};
+type CandidatePage = z.infer<typeof candidatePageSchema>;
+type Candidate = CandidatePage['candidates'][number];
 const pageSize = 20;
 
 function candidateKey(candidate: Candidate) {
@@ -94,7 +91,7 @@ function AnnotationQueue({api, search, onError}: {api: Api; search: string; onEr
 
   useEffect(() => {
     let active = true;
-    api.json<CandidatePage>('/accelerated-annotation/search', 'POST', {...JSON.parse(search), limit: pageSize, offset})
+    api.json('/accelerated-annotation/search', candidatePageSchema, 'POST', {...JSON.parse(search), limit: pageSize, offset})
       .then(result => {if (active) setBatch(result);})
       .catch(error => {if (active) {setFailed(true); onError(error.message);}});
     return () => {active = false;};
@@ -105,7 +102,7 @@ function AnnotationQueue({api, search, onError}: {api: Api; search: string; onEr
   useEffect(() => {
     if (runId === undefined) return;
     let active = true;
-    api.json<Run>(`/runs/${runId}`).then(result => {
+    api.json(`/runs/${runId}`, runSchema).then(result => {
       if (active) {
         setSourceError(undefined);
         setLoadedRun(result);

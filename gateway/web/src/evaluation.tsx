@@ -1,3 +1,5 @@
+import type {z} from 'zod';
+import {alignmentSchema, evalSetSchema, evalSetsSchema, extendEvalSetSchema, requestIdSchema, scoreSchema} from './api-schemas';
 import {Fragment, useEffect, useId, useMemo, useState} from 'react';
 import type {FormEvent} from 'react';
 import {Download, Plus} from 'lucide-react';
@@ -13,21 +15,10 @@ import {TraceSelectionPanel} from './trace-selection';
 import type {TraceSelectionActions} from './trace-selection';
 import {Combobox, ComboboxContent, ComboboxInput, ComboboxItem, ComboboxList, ComboboxSeparator} from './ui/combobox';
 
-type EvalSet = {id: number; name: string; examples: number; baseline_rule_version: string | null; frozen: boolean; has_frozen: boolean};
+type EvalSet = z.infer<typeof evalSetSchema>;
 type AnnotationSource = 'human' | 'mcp';
 type Span = {start: number; end: number};
-type Score = {
-  file_counts: Record<string, number>;
-  exact_range_counts: Record<string, number>;
-  exact_range_examples: number;
-  unlabeled: number;
-  file_metrics: Record<string, number | null>;
-  exact_range_metrics: Record<string, number | null>;
-  examples: {reference_run_id: number; reference_trace_id: string; run_id: number | null; path: string; project: string; trace_id: string | null;
-    outcome: string; expected: boolean | null; predicted: boolean | null; range_mismatch: boolean;
-    expected_ranges: Span[] | null; predicted_ranges: Span[] | null}[];
-  more: boolean;
-};
+type Score = z.infer<typeof scoreSchema>;
 
 type DatasetChoice = number | 'new';
 
@@ -85,7 +76,7 @@ export function BuildDataset({api, selection, onError}: {
   useEffect(() => {
     if (!open || !loading || busy) return;
     let active = true;
-    api.json<EvalSet[]>('/eval-sets').then(rows => {if (active) setDatasets(rows);})
+    api.json('/eval-sets', evalSetsSchema).then(rows => {if (active) setDatasets(rows);})
       .catch(error => {if (active) onError(error.message);})
       .finally(() => {if (active) setLoading(false);});
     return () => {active = false;};
@@ -99,13 +90,13 @@ export function BuildDataset({api, selection, onError}: {
     try {
       const examples = selection.items;
       if (choice === 'new') {
-        const set = await api.json<EvalSet>('/eval-sets', 'POST', {name: name.trim(), examples});
+        const set = await api.json('/eval-sets', evalSetSchema, 'POST', {name: name.trim(), examples});
         setDatasets(current => [set, ...current.filter(item => item.id !== set.id)]);
         setChoice(set.id);
         setName('');
         setStatus(`Saved ${set.examples} ${set.examples === 1 ? 'run' : 'runs'} to ${set.name}`);
       } else {
-        const set = await api.json<EvalSet & {added: number}>(`/eval-sets/${choice}/examples`, 'POST', {examples});
+        const set = await api.json(`/eval-sets/${choice}/examples`, extendEvalSetSchema, 'POST', {examples});
         setDatasets(current => current.map(item => item.id === set.id ? set : item));
         setStatus(set.added > 0 ? `Added ${set.added} ${set.added === 1 ? 'run' : 'runs'} to ${set.name}`
           : `These runs are already in ${set.name}`);
@@ -176,7 +167,7 @@ export function Datasets({api, onError}: {api: Api; onError: (message: string) =
   const dataset = sets.find(item => item.id === setId);
   useEffect(() => {
     let active = true;
-    api.json<EvalSet[]>('/eval-sets').then(rows => {if (active) setSets(rows);})
+    api.json('/eval-sets', evalSetsSchema).then(rows => {if (active) setSets(rows);})
       .catch(error => {if (active) onError(error.message);});
     return () => {active = false;};
   }, [api, onError]);
@@ -191,9 +182,9 @@ export function Datasets({api, onError}: {api: Api; onError: (message: string) =
       const baseline = dataset.baseline_rule_version;
       const options = {threshold: Number(threshold), annotation_source: scoreSource};
       const [candidate, original] = await Promise.all([
-        api.json<Score>(path, 'POST', {...options, rule_version: version}),
+        api.json(path, scoreSchema, 'POST', {...options, rule_version: version}),
         baseline !== version
-          ? api.json<Score>(path, 'POST', {...options, rule_version: baseline, examples: 'none'})
+          ? api.json(path, scoreSchema, 'POST', {...options, rule_version: baseline, examples: 'none'})
           : undefined,
       ]);
       setScore(candidate);
@@ -271,11 +262,7 @@ export function Datasets({api, onError}: {api: Api; onError: (message: string) =
 
 const splits = evaluationSplits;
 type Split = typeof splits[number];
-type Alignment = {
-  ready: boolean; minimum: number; counts: Record<Split, number>;
-  scores?: Record<string, {accuracy: number | null; compared: number; total: number; false_positives: number; false_negatives: number}>;
-  hosted_vs_agent_review?: {accuracy: number | null; compared: number} | null;
-};
+type Alignment = z.infer<typeof alignmentSchema>;
 const systems: Record<string, string> = {
   pipeline_file: 'Pipeline file check', pipeline_ranges: 'Pipeline findings',
   agent_review: 'MCP / CLI review', hosted: 'Hosted agent',
@@ -302,7 +289,7 @@ export function AlignmentPanel({api, projects, labelers, onError}: {
     let active = true;
     setState(undefined);
     setMeasured(undefined);
-    api.json<Alignment>('/evals/alignment?measure=false', 'POST', {project: project || null})
+    api.json('/evals/alignment?measure=false', alignmentSchema, 'POST', {project: project || null})
       .then(next => {if (active) setState(next);})
       .catch(error => {if (active) onError(error.message);});
     return () => {active = false;};
@@ -313,10 +300,10 @@ export function AlignmentPanel({api, projects, labelers, onError}: {
     try {
       const scope = {project: project || null, labeler_id: labelerId};
       if (action === 'optimize-prompt') {
-        const created = await api.json<{id: number}>('/reviewer-prompt-optimizations', 'POST', scope);
+        const created = await api.json('/reviewer-prompt-optimizations', requestIdSchema, 'POST', scope);
         void setPromptOptimizationId(created.id);
       } else {
-        setMeasured(await api.json<Alignment>('/evals/alignment', 'POST', {...scope, split, threshold}));
+        setMeasured(await api.json('/evals/alignment', alignmentSchema, 'POST', {...scope, split, threshold}));
       }
     } catch (error) {
       onError((error as Error).message);

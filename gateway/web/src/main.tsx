@@ -1,3 +1,9 @@
+import type {z} from 'zod';
+import {
+  keysSchema, labelersSchema, projectSchema, projectsSchema,
+  queuedRequestSchema, runSchema, sessionSchema, signInMethodSchema,
+  traceIdSchema, tracePageSchema, tracesSchema,
+} from './api-schemas';
 import {AcceleratedAnnotation} from './accelerated-annotation';
 import {AlignmentPanel, BuildDataset, Datasets} from './evaluation';
 import {AgentRequestResults, useAgentRequest} from './agentic';
@@ -58,7 +64,7 @@ function App() {
           return;
         }
       }
-      const session = await api.json<{authenticated: boolean}>('/session');
+      const session = await api.json('/session', sessionSchema);
       setAuthenticated(session.authenticated);
     }
     checkSession().catch(error => {setLoginError(error.message); setAuthenticated(false);});
@@ -92,7 +98,7 @@ function App() {
 
 }
 
-type SignInMethod = {github: boolean; app_url: string; remote_dev_origin: string | null};
+type SignInMethod = z.infer<typeof signInMethodSchema>;
 
 function Login({api, login, initialError}: {api: Api; login: () => void; initialError: string}) {
   const [token, setToken] = useState('');
@@ -100,7 +106,7 @@ function Login({api, login, initialError}: {api: Api; login: () => void; initial
   const [error, setError] = useState(initialError);
   const [waiting, setWaiting] = useState(false);
   useEffect(() => {
-    api.json<SignInMethod>('/session/method').then(setMethod).catch(error => setError(error.message));
+    api.json('/session/method', signInMethodSchema).then(setMethod).catch(error => setError(error.message));
   }, [api]);
 
   async function remoteSignIn(method: SignInMethod) {
@@ -160,7 +166,7 @@ function LegacyHome({api}: {api: Api}) {
       else if (section === 'keys') path = sectionPaths.keys;
       else if (section === 'projects') path = models && /^\d+$/.test(models) ? modelsPath(models) : sectionPaths.projects;
       else if (traceId) {
-        const result = await api.json<{traces: Trace[]}>(`/traces?${new URLSearchParams({trace_id: traceId})}`);
+        const result = await api.json(`/traces?${new URLSearchParams({trace_id: traceId})}`, tracesSchema);
         if (!result.traces[0]) throw new Error('Trace not found');
         path = tracePath(result.traces[0].project, traceId);
       }
@@ -182,10 +188,10 @@ function FindRanges({api, run}: {api: Api; run: string}) {
     let active = true;
     let timer: number | undefined;
     async function wait(trace: string) {
-      const result = await api.json<Run>(`/runs/${encodeURIComponent(run)}`);
+      const result = await api.json(`/runs/${encodeURIComponent(run)}`, runSchema);
       if (!active) return;
       if (result.stage === 'ready') {
-        const view = await api.json<{traces: Trace[]}>(`/traces?${new URLSearchParams({trace_id: trace})}`);
+        const view = await api.json(`/traces?${new URLSearchParams({trace_id: trace})}`, tracesSchema);
         if (!view.traces[0]) throw new Error('Trace not found');
         if (active) void navigate(gatewayQuery(tracePath(view.traces[0].project, trace), {run: Number(run), mode: 'ranges'}), {replace: true});
       }
@@ -194,7 +200,7 @@ function FindRanges({api, run}: {api: Api; run: string}) {
       } else timer = window.setTimeout(() => wait(trace).catch(fail), 1400);
     }
     const fail = (error: Error) => {if (active) setError(error.message);};
-    api.json<{trace_id: string}>(`/runs/${encodeURIComponent(run)}/find-ranges`, 'POST')
+    api.json(`/runs/${encodeURIComponent(run)}/find-ranges`, traceIdSchema, 'POST')
       .then(result => {if (active) return wait(result.trace_id);}).catch(fail);
     return () => {active = false; clearTimeout(timer);};
   }, [api, navigate, run, attempt]);
@@ -243,7 +249,7 @@ function Workspace({api, logout, section, project, traceId, models}: {
 
   useEffect(() => {
     let mounted = true;
-    Promise.all([api.json<Key[]>('/keys'), api.json<Project[]>('/projects'), api.json<Labeler[]>('/agentic-labelers')])
+    Promise.all([api.json('/keys', keysSchema), api.json('/projects', projectsSchema), api.json('/agentic-labelers', labelersSchema)])
       .then(([keys, projects, labelers]) => {if (mounted) {setKeys(keys); setProjects(projects); setLabelers(labelers);}})
       .catch(error => {if (mounted) setError(error.message);});
     return () => {mounted = false;};
@@ -252,7 +258,7 @@ function Workspace({api, logout, section, project, traceId, models}: {
   useEffect(() => {
     if (!key || section !== 'projects') return;
     let mounted = true;
-    api.json<Project[]>(`/projects?${new URLSearchParams({key_id: key})}`)
+    api.json(`/projects?${new URLSearchParams({key_id: key})}`, projectsSchema)
       .then(items => {if (mounted) setFilteredProjects(items);})
       .catch(error => {if (mounted) setError(error.message);});
     return () => {mounted = false;};
@@ -279,7 +285,7 @@ function Workspace({api, logout, section, project, traceId, models}: {
     let mounted = true;
     let timer: number;
     function fetchData() {
-      api.json<{traces: Trace[]; more: boolean}>('/traces/search', 'POST', JSON.parse(traceRequest)).then(next => {
+      api.json('/traces/search', tracePageSchema, 'POST', JSON.parse(traceRequest)).then(next => {
         if (!mounted) return;
         setTracePage({...next, path: traceRequest});
         if (next.traces.some(trace => trace.cells.some(cell => !['ready', 'failed'].includes(cell.stage)))) {
@@ -313,7 +319,7 @@ function Workspace({api, logout, section, project, traceId, models}: {
     event.preventDefault();
     setBusy(true);
     setError('');
-    api.json<Project>('/projects', 'POST', {name: projectName.trim()}).then(created => {
+    api.json('/projects', projectSchema, 'POST', {name: projectName.trim()}).then(created => {
       setProjectName('');
       void navigate(gatewayQuery(modelsPath(created.id), {...query, key: ''}));
       refresh();
@@ -325,7 +331,7 @@ function Workspace({api, logout, section, project, traceId, models}: {
   useEffect(() => {
     if (section !== 'traces' || !selectedTrace || (visibleTrace && !rule)) return;
     let active = true;
-    api.json<{traces: Trace[]}>(`/traces?${new URLSearchParams({trace_id: selectedTrace})}`)
+    api.json(`/traces?${new URLSearchParams({trace_id: selectedTrace})}`, tracesSchema)
       .then(result => {if (active) setFallbackTrace(result.traces[0]);})
       .catch(error => {if (active) setError(error.message);});
     return () => {active = false;};
@@ -387,7 +393,7 @@ function Workspace({api, logout, section, project, traceId, models}: {
       below_confidence: sampleThreshold,
     };
     try {
-      const next = await api.json<{id: number; run_ids: number[]}>('/agent-requests', 'POST', {labeler_id: selectedLabeler.id, ...target});
+      const next = await api.json('/agent-requests', queuedRequestSchema, 'POST', {labeler_id: selectedLabeler.id, ...target});
       setQueuedAgent(next);
       await setQuery({agentRequest: next.id});
     } catch (error) {
@@ -401,7 +407,7 @@ function Workspace({api, logout, section, project, traceId, models}: {
     if (!query.agentRequest) return;
     setStoppingAgent(true);
     try {
-      await api.json(`/agent-requests/${query.agentRequest}/cancel`, 'POST');
+      await api.request(`/agent-requests/${query.agentRequest}/cancel`, 'POST');
     } catch (error) {
       setError((error as Error).message);
       setStoppingAgent(false);

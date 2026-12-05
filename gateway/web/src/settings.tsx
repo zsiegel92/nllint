@@ -1,3 +1,4 @@
+import {createdKeySchema, routingSchema} from './api-schemas';
 import {useEffect, useState} from 'react';
 import type {FormEvent} from 'react';
 import type {Api, Key, Project, Provider, ProviderEdit, Routing} from './api';
@@ -25,7 +26,7 @@ export function ModelSettings({api, project, close}: {api: Api; project: Project
   const path = `/projects/${project.id}/routing`;
   useEffect(() => {
     let mounted = true;
-    api.json<Routing>(path).then(value => {if (mounted) setRouting(value);})
+    api.json(path, routingSchema).then(value => {if (mounted) setRouting(value);})
       .catch(error => {if (mounted) setError(error.message);});
     return () => {mounted = false;};
   }, [api, path]);
@@ -37,7 +38,7 @@ export function ModelSettings({api, project, close}: {api: Api; project: Project
     setError('');
     setSaved(false);
     setPending(true);
-    api.json<Routing>(path, 'PUT', {
+    api.json(path, routingSchema, 'PUT', {
       decision: editRoute(form, 'decision', routing.decision),
       ranges: editRoute(form, 'ranges', routing.ranges),
     }).then(value => {
@@ -81,7 +82,7 @@ export function Keys({api, keys, refresh, onError}: {api: Api; keys: Key[]; refr
   function create(event: FormEvent) {
     event.preventDefault();
     setPending(true);
-    api.json<Key & {secret: string}>('/keys', 'POST', {name: name.trim()}).then(key => {
+    api.json('/keys', createdKeySchema, 'POST', {name: name.trim()}).then(key => {
       setSecret(key.secret);
       setName('');
       refresh();

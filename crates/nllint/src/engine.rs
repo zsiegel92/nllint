@@ -398,7 +398,10 @@ async fn lint_file(context: Arc<FileContext>, job: FileJob) -> anyhow::Result<Fi
                     .strip_prefix(&context.root)
                     .unwrap_or(&rule.source_path)
                     .to_owned(),
-                message: rule.message.clone(),
+                message: format!(
+                    "{}\nApply a fix only when it improves the code.",
+                    rule.message
+                ),
                 confidence: selected
                     .iter()
                     .map(|finding| finding.confidence)

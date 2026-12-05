@@ -11,6 +11,10 @@ from .settings import Settings
 from .upstream import ChatResponse, DecisionResponse
 
 
+class IncompleteDecisionResponse(ValueError):
+    """The provider omitted one or more requested answers."""
+
+
 class Providers:
     def __init__(self, settings: Settings):
         self.settings = settings
@@ -75,6 +79,10 @@ class Providers:
             payload = DecisionResponse.model_validate_json(
                 response.raise_for_status().content
             )
+            if not questions.keys() <= payload.answers.keys():
+                raise IncompleteDecisionResponse(
+                    "Decision provider omitted requested answers"
+                )
             model = payload.model or model
             results = {}
             for key in instructions:

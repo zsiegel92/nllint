@@ -53,7 +53,7 @@ function LabelerEditRow({api, item, onSaved, onDeleted, onCancel, onError}: {
     }
     setSaving(true);
     try {
-      await api.json(item ? `/agentic-labelers/${item.id}` : '/agentic-labelers?create_only=true', item ? 'PUT' : 'POST', {
+      await api.request(item ? `/agentic-labelers/${item.id}` : '/agentic-labelers?create_only=true', item ? 'PUT' : 'POST', {
         name,
         model,
         reasoning_effort: data.get('reasoning_effort') || null,

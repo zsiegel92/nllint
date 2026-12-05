@@ -1,3 +1,4 @@
+import {agentRequestSchema} from './api-schemas';
 import {useEffect, useState} from 'react';
 import {FilePenLine} from 'lucide-react';
 import {Link} from 'react-router';
@@ -66,7 +67,7 @@ export function useAgentRequest(api: Api, id: number | null, refresh: () => void
     let active = true;
     let timer: number;
     function poll() {
-      api.json<AgentRequest>(`/agent-requests/${id}`).then(next => {
+      api.json(`/agent-requests/${id}`, agentRequestSchema).then(next => {
         if (!active) return;
         setStatus(next);
         if (next.done) refresh();

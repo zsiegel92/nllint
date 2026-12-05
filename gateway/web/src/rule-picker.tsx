@@ -1,3 +1,4 @@
+import {ruleVersionsSchema} from './api-schemas';
 import {useEffect, useState} from 'react';
 import type {Api, RuleVersion} from './api';
 import {SelectColumn} from './select-table';
@@ -24,7 +25,7 @@ export function RulePicker(props: RulePickerProps) {
   useEffect(() => {
     let active = true;
     const timer = window.setTimeout(() => {
-      api.json<RuleVersion[]>(`/rules?${query}`).then(rules => {
+      api.json(`/rules?${query}`, ruleVersionsSchema).then(rules => {
         if (active) setResult({scope, query, rules});
       }).catch(() => {
         if (active) setResult({scope, query, rules: null});

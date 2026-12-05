@@ -63,6 +63,8 @@ Build and install the [VS Code extension](ide-extension/README.md) with `make id
 
 ## Review results and tune rules
 
+Apply a lint fix only when it improves the code. Annotate false positives and refine rules that would otherwise encourage changes that reduce correctness, clarity, or maintainability.
+
 Open **Traces** to review recorded lint requests. Each row is a file snapshot, and each rule cell is a run. The pipeline first checks the file, then suggests candidate ranges and checks each candidate. Use **Find** to look for missed ranges, rejected candidates, or disagreements.
 
 - Open **File decisions** to mark whether the file violates the rule. If the pipeline missed a violation, **Find and annotate ranges** starts range processing immediately. Otherwise it starts after the configured delay.

@@ -1,3 +1,4 @@
+import {annotationHistorySchema, historySchema, providerHistorySchema, runSchema, sourceSchema} from './api-schemas';
 import {AgentResults} from './agentic';
 import {useEffect, useMemo, useState} from 'react';
 import * as ToggleGroup from '@radix-ui/react-toggle-group';
@@ -186,7 +187,7 @@ function RuleDetails({api, trace, cell, tab, refresh}: {api: Api; trace: Trace; 
   useEffect(() => {
     if (tab === 'history' || tab === 'annotations') return;
     let active = true;
-    api.json<Run>(`/runs/${cell.run_id}`).then(result => {if (active) setRun(result);})
+    api.json(`/runs/${cell.run_id}`, runSchema).then(result => {if (active) setRun(result);})
       .catch(error => {if (active) setError(error.message);});
     return () => {active = false;};
   }, [api, cell.run_id, tab]);
@@ -194,15 +195,15 @@ function RuleDetails({api, trace, cell, tab, refresh}: {api: Api; trace: Trace; 
   useEffect(() => {
     let active = true;
     if (tab === 'history') {
-      api.json<History[]>(`/history?${new URLSearchParams({project_id: String(trace.project_id), rule: cell.rule_path})}`)
+      api.json(`/history?${new URLSearchParams({project_id: String(trace.project_id), rule: cell.rule_path})}`, historySchema)
         .then(result => {if (active) setHistory(result);})
         .catch(error => {if (active) setError(error.message);});
     } else if (tab === 'annotations') {
-      api.json<{events: AnnotationEvent[]; more: boolean}>(`/pairs/${cell.pair_id}/history?offset=${eventPage * 30}`)
+      api.json(`/pairs/${cell.pair_id}/history?offset=${eventPage * 30}`, annotationHistorySchema)
         .then(result => {if (active) setEvents(result);})
         .catch(error => {if (active) setError(error.message);});
     } else if (tab === 'provider') {
-      api.json<ProviderHistory>(`/runs/${cell.run_id}/provider-requests`)
+      api.json(`/runs/${cell.run_id}/provider-requests`, providerHistorySchema)
         .then(result => {if (active) setProvider(result);})
         .catch(error => {if (active) setError(error.message);});
     }
@@ -214,7 +215,7 @@ function RuleDetails({api, trace, cell, tab, refresh}: {api: Api; trace: Trace; 
     {tab === 'provider' && run?.langfuse_url && <a href={run.langfuse_url} target="_blank" rel="noreferrer">Langfuse ↗</a>}
     {error && <p role="alert" className="error">{error}</p>}
     {cell.stage === 'failed' && <div className="error">Processing failed{cell.error ? ` · ${cell.error}` : ''}. <button type="button"
-      onClick={() => api.json(`/runs/${cell.run_id}/retry`, 'POST').then(refresh).catch(error => setError(error.message))}>Retry</button></div>}
+      onClick={() => api.request(`/runs/${cell.run_id}/retry`, 'POST').then(refresh).catch(error => setError(error.message))}>Retry</button></div>}
     {tab === 'definition' && (run ? <CodeBlock source={run.rule} language="markdown"/> : <p role="status">Loading rule…</p>)}
     {tab === 'history' && (otherVersions ? (otherVersions.length > 0
       ? otherVersions.map(item => <Disclosure key={`${item.project}-${item.rule_hash}`}
@@ -273,7 +274,7 @@ export function ReviewPanel({api, trace, cell, mode, close, refresh, saveFile, s
 
   useEffect(() => {
     let active = true;
-    api.json<{source: string}>(`/traces/${encodeURIComponent(trace.id)}/source`)
+    api.json(`/traces/${encodeURIComponent(trace.id)}/source`, sourceSchema)
       .then(result => {if (active) setSource(result.source);})
       .catch(error => {if (active) setError(error.message);});
     return () => {active = false;};

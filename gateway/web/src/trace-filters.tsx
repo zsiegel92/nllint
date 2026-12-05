@@ -1,3 +1,5 @@
+import type {z} from 'zod';
+import {searchOptionsSchema} from './api-schemas';
 import {useQueryStates} from 'nuqs';
 import {useEffect, useState} from 'react';
 import {useNavigate} from 'react-router';
@@ -7,14 +9,10 @@ import {Disclosure} from './disclosure';
 import {closedReview, evaluationSplits, gatewayQuery, navigation, tracePath, traceSorts} from './navigation';
 import {RulePicker} from './rule-picker';
 import {SelectColumn, SelectTable} from './select-table';
-import type {SelectOption} from './select-table';
 
 type TraceQuery = ReturnType<typeof useQueryStates<typeof navigation>>;
 type Sort = typeof traceSorts[number];
-type SearchOptions = {
-  issues: (SelectOption<string> & {preferredSort: Sort})[];
-  sorts: SelectOption<Sort>[];
-};
+type SearchOptions = z.infer<typeof searchOptionsSchema>;
 
 const splitOptions = evaluationSplits.map(value => ({value, label: value.charAt(0).toUpperCase() + value.slice(1)}));
 const reviewerOptions = Object.entries(annotationSources).map(([value, label]) => ({value, label}));
@@ -61,7 +59,7 @@ export function TraceFilters({api, query, setQuery, project, projects, keys, lab
   }, [hasAdvancedFilters]);
   useEffect(() => {
     let active = true;
-    api.json<SearchOptions>('/trace-search-options')
+    api.json('/trace-search-options', searchOptionsSchema)
       .then(result => {if (active) setOptions(result);})
       .catch(error => {if (active) {setOptions(null); onError(error.message);}});
     return () => {active = false;};
