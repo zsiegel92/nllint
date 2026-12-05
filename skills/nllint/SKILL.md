@@ -127,3 +127,10 @@ curl --fail-with-body "${NLLINT_GATEWAY_BASE_URL%/}/v1/traces/search" \
 6. **Export the dataset you used.** `create_eval_set` returns an authenticated JSONL `export_path`. In the web app, open **Datasets**, choose the annotations to include, and click **Download JSONL**. Use `reviewer_origin=human` or `reviewer_origin=mcp` on the export URL for current annotations from that source. To export raw trace records, send explicit `{trace_id, run_id}` pairs to `POST /v1/export/selection` and choose which agent results, current annotations, and annotation history to include. Keep held-out source and answers out of edits to the candidate prompt.
 
 Use a stable interpretation of the rule while optimizing wording. If you change what the rule is intended to detect, curate a new reference set for that behavior.
+
+## Evaluate the hosted reviewer
+
+1. Independently label representative runs. Select both violations and near misses, and hold back separate source files for the final comparison. Use explicit file negatives only after reviewing the whole file. Leave unreviewed ranges unknown.
+2. Freeze the run IDs with `create_eval_set` and `annotation_source: "best"`. This captures current human and MCP judgments and preserves their attribution in the dataset's JSONL export.
+3. Test each reviewer change on its own Git revision. Run or deploy each clean checkout and call `run_hosted_eval` with the same `set_id` and labeler. On Modal, set `NLLINT_REVIEWER_REVISION` to the deployed commit hash. Finish each batch before switching builds. Compare repeated runs when the outcome is close.
+4. Poll `hosted_eval_report` with each `request_id`. Compare file decisions, known positive range coverage, exact judged ranges, unjudged predictions, failures and usage. Pick a candidate using development results, then evaluate it and the baseline on held-out files. These experiments do not replace stored hosted labels.

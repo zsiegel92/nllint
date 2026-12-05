@@ -299,6 +299,7 @@ CREATE TABLE IF NOT EXISTS agent_requests (
 CREATE INDEX IF NOT EXISTS agent_requests_by_labeler ON agent_requests (user_id,labeler_id);
 ALTER TABLE agent_requests ADD COLUMN IF NOT EXISTS idempotency_key uuid;
 ALTER TABLE agent_requests ADD COLUMN IF NOT EXISTS request_fingerprint text;
+ALTER TABLE agent_requests ADD COLUMN IF NOT EXISTS reviewer_evaluation jsonb;
 CREATE UNIQUE INDEX IF NOT EXISTS agent_requests_by_idempotency_key
     ON agent_requests (user_id,labeler_id,idempotency_key) WHERE idempotency_key IS NOT NULL;
 

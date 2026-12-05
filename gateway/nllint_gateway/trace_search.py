@@ -1,6 +1,7 @@
 """Composable trace selection for the control plane, MCP, and agent context tools."""
 
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Literal
 
 from fastapi import HTTPException
@@ -428,6 +429,7 @@ async def sample_runs(
     trace_ids: list[str],
     priority_trace_ids: list[str],
     all_on_page: bool,
+    harness_version: str,
 ):
     eligible, args = search_scope(search)
     return await conn.fetch(
@@ -443,12 +445,15 @@ async def sample_runs(
         AND NOT EXISTS (
             SELECT 1 FROM agentic_labels a JOIN agentic_labelers l ON l.id=a.labeler_id
             WHERE a.run_id=r.id AND a.labeler_id=$16 AND {HOSTED_CONFIG_MATCH}
+              AND coalesce(a.labeler_identity->>'harness_version','2')=$20::text
         )
         AND NOT EXISTS (
             SELECT 1 FROM agent_request_items i JOIN agent_requests j ON j.id=i.request_id
             JOIN agentic_labelers l ON l.id=j.labeler_id
             WHERE i.run_id=r.id AND i.status='pending' AND j.labeler_id=$16
+            AND j.reviewer_evaluation IS NULL
             AND {labeler_config_matches("j.labeler")}
+            AND coalesce(j.labeler->>'harness_version','2')=$20::text
         )
         GROUP BY r.id,q.confidence
         ORDER BY bool_or(t.id=ANY($19::text[])) DESC,q.confidence ASC,r.id
@@ -461,6 +466,7 @@ async def sample_runs(
         below,
         trace_ids,
         priority_trace_ids,
+        harness_version,
     )
 
 
@@ -470,6 +476,7 @@ async def search_rows(
     *,
     pipeline_only=False,
     exclude_test=False,
+    before: datetime | None = None,
 ):
     eligible, args = search_scope(
         search, pipeline_only=pipeline_only, exclude_test=exclude_test
@@ -511,9 +518,10 @@ async def search_rows(
             AND {SOURCE_SCOPE}
         ) scored
         WHERE {TRACE_SCOPE} AND scored.matching_run_ids IS NOT NULL
+          AND ($16::timestamptz IS NULL OR t.created_at <= $16)
         ORDER BY {TRACE_SORTS[search.sort].order_by} LIMIT $5 OFFSET $6
         """
-    return await conn.fetch(sql, *args)
+    return await conn.fetch(sql, *args, before)
 
 
 Disagreement = Literal["both", "mcp-only", "hosted-only"]
@@ -632,6 +640,7 @@ async def accelerated_rows(conn, query: AcceleratedSearch):
                    i.result->'labeler_identity' AS labeler_identity
             FROM agent_request_items i JOIN agent_requests j ON j.id=i.request_id
             WHERE i.request_id=$16::bigint AND i.status='completed' AND i.result ? 'ranges'
+              AND j.reviewer_evaluation IS NULL
         ), candidates AS (
             SELECT t.id AS trace_id,t.file_path,t.created_at,p.name AS project,tr.rule_id,
                    f.rule_path,r.id AS run_id,f.id AS pair_id,q.confidence AS file_confidence,

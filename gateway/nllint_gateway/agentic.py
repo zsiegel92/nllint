@@ -1,7 +1,9 @@
 import asyncio
 import json
 import logging
+import os
 from datetime import datetime
+from time import monotonic
 from typing import Annotated, Literal
 
 import httpx
@@ -19,6 +21,7 @@ from .trace_search import TraceSearch, search_rows
 
 router = APIRouter(prefix="/api", dependencies=[Depends(operator)])
 HARNESS_VERSION = "2"
+REVIEWER_REVISION = os.environ.get("NLLINT_REVIEWER_REVISION") or None
 logger = logging.getLogger(__name__)
 
 
@@ -39,6 +42,7 @@ class Labeler(Strict):
 class LabelerSnapshot(Labeler):
     id: int
     configured_via: str | None = None
+    harness_version: str | None = None
 
 
 async def get_labeler(conn, labeler_id: int | None, *, for_update: bool = False):
@@ -88,11 +92,20 @@ class AgentFeedback(Strict):
     source: str
 
 
+class AgentUsage(Strict):
+    requests: int
+    tool_calls: int
+    input_tokens: int
+    output_tokens: int
+    seconds: float
+
+
 class AgentEvaluation(Strict):
     labeler_id: int
     ranges: list[LineRange]
     labeler_identity: AgentIdentity
     feedback: AgentFeedback | None = None
+    usage: AgentUsage | None = None
 
     @property
     def violates(self) -> bool:
@@ -242,6 +255,8 @@ async def evaluate_run(
     *,
     feedback: bool = False,
     exclude_test_context: bool = False,
+    context_before: datetime | None = None,
+    measure_usage: bool = False,
 ) -> tuple[AgentEvaluation, datetime]:
     async with services.db.tenant(principal.user_id, readonly=True) as conn:
         target = await conn.fetchrow(
@@ -264,6 +279,7 @@ async def evaluate_run(
         await services.wait_for_agent_capacity()
 
     try:
+        start = monotonic()
         async with (
             asyncio.timeout(180),
             httpx.AsyncClient(timeout=90, event_hooks={"request": [reserve]}) as http,
@@ -275,6 +291,7 @@ async def evaluate_run(
                 labeler,
                 http,
                 exclude_test_context=exclude_test_context,
+                context_before=context_before,
             )
     except Exception as error:
         logger.warning(
@@ -283,6 +300,7 @@ async def evaluate_run(
         raise HTTPException(
             502, "Agentic labeling failed. Check the model and try again."
         ) from error
+    usage = outcome.usage() if measure_usage else None
     return AgentEvaluation(
         labeler_id=labeler.id,
         ranges=outcome.output.ranges,
@@ -304,6 +322,15 @@ async def evaluate_run(
             rule=target["rule"][:4000], source=target["source"][:6000]
         )
         if feedback
+        else None,
+        usage=AgentUsage(
+            requests=usage.requests,
+            tool_calls=usage.tool_calls,
+            input_tokens=usage.input_tokens,
+            output_tokens=usage.output_tokens,
+            seconds=round(monotonic() - start, 3),
+        )
+        if usage is not None
         else None,
     ), target["started_at"]
 
@@ -333,7 +360,7 @@ async def save_label(conn, run_id: int, result: AgentEvaluation, started_at: dat
     )
     if saved:
         return {
-            **result.model_dump(exclude={"feedback"}),
+            **result.model_dump(exclude={"feedback", "usage"}),
             "violates": result.violates,
         }
     row = await conn.fetchrow(
@@ -359,6 +386,7 @@ async def run_agent(
     http: httpx.AsyncClient,
     *,
     exclude_test_context: bool = False,
+    context_before: datetime | None = None,
 ):
     limit = labeler.max_tool_calls
     model = OpenRouterModel(
@@ -412,6 +440,7 @@ async def run_agent(
                             query,
                             pipeline_only=True,
                             exclude_test=exclude_test_context,
+                            before=context_before,
                         )
                     )[: query.limit]
                 except HTTPException as error:

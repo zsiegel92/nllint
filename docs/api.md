@@ -68,6 +68,14 @@ Interactive MCP reviewers should follow relevant definitions, callers, tests, an
 
 For REST, send the query object to `POST /v1/accelerated-annotation/search`. It accepts the same project, key, rule, path, source, split, and confidence filters as trace search. Pass `reviewer: "human"` to use the same queue as the browser. Human candidates are exact ranges where at least one agent disagrees with the pipeline. A completed hosted review that omits a pipeline-positive range counts as a negative verdict for that range. Filter with `disagreement` using `both`, `mcp-only`, or `hosted-only`. The default `leverage` sort uses that order and breaks ties by descending file-check confidence. You can also sort by `confidence-desc`, `confidence-asc`, or `newest`.
 
+## Compare hosted reviewer versions
+
+Freeze selected completed runs with `create_eval_set` or `POST /v1/eval-sets` using `annotation_source: "best"`. The dataset captures active human and MCP file and range judgments. A human whole-file negative takes precedence over contradictory MCP ranges. A positive range can establish a positive file verdict. A collection of rejected ranges alone leaves the file verdict unknown. The frozen JSONL export includes the source, rule, prompt, judgment provenance, and original pipeline ranges.
+
+Queue an experiment with `run_hosted_eval` or `POST /v1/eval-sets/{set_id}/hosted-evaluations`. Each deployment runs the reviewer from its checked-out source. Build and run each Git revision separately against the same frozen dataset and labeler. On Modal, pass `NLLINT_REVIEWER_REVISION=$(git rev-parse HEAD)` when deploying a clean checkout so reports record the tested commit. Finish a batch before switching builds. Pass `split` to evaluate a subset. The worker uses trace snapshots available when the dataset was created and saves results separately from hosted labels.
+
+Poll `hosted_eval_report` or `GET /v1/hosted-evaluations/{request_id}`. Reports include file and exact range scores, overlap with confirmed ranges, unjudged predictions, failures, model requests, tool calls and token usage. Each exact range score applies to judged spans or a file with a complete expected range list. A prediction outside partially judged spans is counted as unjudged. Check the number of known positives and completed cases before drawing conclusions. The pipeline and hosted scores cover the same completed examples. Use a separate held-out dataset or the test split for the final comparison.
+
 ## Download JSONL
 
 - Use `GET /v1/export/{kind}` to download by project, API key, rule, or trace. Use `files`, `ranges`, or `adjudication` for labeled examples. Use `all` for full run records or `annotated` for runs with annotations. Add `include_agentic=true` to include saved labeler results.

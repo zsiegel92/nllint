@@ -107,6 +107,7 @@ async def create_request(
                 trace_ids=body.sample_trace_ids,
                 priority_trace_ids=body.sample_priority_trace_ids,
                 all_on_page=body.sample_all_on_page,
+                harness_version=agentic.HARNESS_VERSION,
             )
             ids = [row["id"] for row in rows]
         else:
@@ -118,7 +119,7 @@ async def create_request(
                 raise HTTPException(404, "One or more runs were not found")
         return await enqueue(
             conn,
-            labeler,
+            labeler.model_copy(update={"harness_version": agentic.HARNESS_VERSION}),
             actor,
             ids,
             idempotency_key=body.idempotency_key,
@@ -133,14 +134,15 @@ async def enqueue(
     ids: Sequence[int | None],
     *,
     reviewer_prompt_job: alignment.ReviewerPromptJob | None = None,
+    reviewer_evaluation_json: str | None = None,
     idempotency_key=None,
     request_fingerprint=None,
 ):
     request_id = await conn.fetchval(
         """
         INSERT INTO agent_requests(
-            labeler_id,labeler,origin,key_id,optimization,idempotency_key,request_fingerprint
-        ) VALUES ($1,$2::jsonb,$3,$4,$5::jsonb,$6,$7) RETURNING id
+            labeler_id,labeler,origin,key_id,optimization,idempotency_key,request_fingerprint,reviewer_evaluation
+        ) VALUES ($1,$2::jsonb,$3,$4,$5::jsonb,$6,$7,$8::jsonb) RETURNING id
         """,
         labeler.id,
         labeler.model_dump_json(),
@@ -151,6 +153,7 @@ async def enqueue(
         else None,
         idempotency_key,
         request_fingerprint,
+        reviewer_evaluation_json,
     )
     await conn.executemany(
         "INSERT INTO agent_request_items(request_id,position,run_id) VALUES ($1,$2,$3)",
@@ -272,7 +275,7 @@ class AgentWorker:
             job = await conn.fetchrow(
                 """
                 SELECT i.request_id,i.position,i.run_id,j.origin,j.key_id,j.labeler::text,
-                       j.optimization::text AS reviewer_prompt_job
+                       j.optimization::text AS reviewer_prompt_job,j.reviewer_evaluation::text
                 FROM agent_request_items i JOIN agent_requests j ON j.id=i.request_id
                 WHERE i.status='pending' AND ($1::bigint IS NULL OR (i.request_id=$1 AND i.position=$2))
                 ORDER BY i.request_id,i.position LIMIT 1 FOR UPDATE OF i SKIP LOCKED
@@ -321,8 +324,31 @@ class AgentWorker:
             )
             return result.model_dump()
         run_id = job["run_id"]
+        if job["reviewer_evaluation"] is not None:
+            from .reviewer_eval import ReviewerEvalJob
+
+            evaluation = ReviewerEvalJob.model_validate_json(job["reviewer_evaluation"])
+            if evaluation.harness != agentic.HARNESS_VERSION or (
+                evaluation.revision is not None
+                and evaluation.revision != agentic.REVIEWER_REVISION
+            ):
+                raise HTTPException(
+                    409, "The reviewer build changed since this evaluation was queued"
+                )
+            result, _ = await agentic.evaluate_run(
+                run_id,
+                labeler,
+                actor,
+                self.services,
+                context_before=evaluation.context_before,
+                measure_usage=True,
+            )
+            return result.model_dump(mode="json", exclude={"feedback"})
         result, started = await agentic.evaluate_run(
-            run_id, labeler, actor, self.services
+            run_id,
+            labeler,
+            actor,
+            self.services,
         )
         result = await agentic.save_label(conn, run_id, result, started)
         pipeline = await conn.fetchrow(

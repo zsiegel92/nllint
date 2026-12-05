@@ -1735,6 +1735,65 @@ class GatewayTest(unittest.TestCase):
             [(2, True, False)],
         )
 
+        self.check_hosted_evaluation(client, key, labeler_id, traces, mcp_tool)
+
+    def check_hosted_evaluation(self, client, key, labeler_id, traces, mcp_tool):
+        run_ids = [traces[path]["run_id"] for path in ("low.py", "mid.py", "high.py")]
+        dataset = mcp_tool(
+            "create_eval_set",
+            {
+                "dataset": {
+                    "name": "Hosted reviewer fixture",
+                    "annotation_source": "best",
+                    "examples": [{"run_id": run_id} for run_id in run_ids],
+                }
+            },
+        )
+        export = client.get(f"/v1/eval-sets/{dataset['id']}/export", headers=key)
+        records = {
+            row["run_id"]: row["reference"]
+            for row in map(json.loads, export.text.splitlines())
+        }
+        low = records[run_ids[0]]["judged_ranges"]
+        self.assertEqual(
+            [(span["decision"], span["labeler_identity"]["type"]) for span in low],
+            [(False, "HUMAN"), (True, "BOT")],
+        )
+
+        def model(_messages, info):
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        info.output_tools[0].name, {"ranges": [{"start": 1, "end": 1}]}
+                    )
+                ]
+            )
+
+        with patch(
+            "nllint_gateway.agentic.OpenRouterModel", return_value=FunctionModel(model)
+        ):
+            batch = mcp_tool(
+                "run_hosted_eval",
+                {
+                    "set_id": dataset["id"],
+                    "config": {"labeler_id": labeler_id},
+                },
+            )
+            self.wait_for_request(client, key, batch["id"])
+        result = mcp_tool("hosted_eval_report", {"request_id": batch["id"]})
+        self.assertEqual(
+            result,
+            self.json(client.get(f"/v1/hosted-evaluations/{batch['id']}", headers=key)),
+        )
+        self.assertTrue(result["done"])
+        self.assertEqual(result["counts"], {"completed": 3})
+        self.assertEqual(result["usage"]["tool_calls"], 0)
+        self.assertEqual(result["hosted"]["files"], {"tp": 1, "fp": 1})
+        self.assertEqual(result["hosted"]["judged_ranges"], {"fp": 3, "fn": 1, "tn": 2})
+        self.assertEqual(result["pipeline"]["files"], {"fn": 1, "fp": 1})
+        high = mcp_tool("read_run", {"run_id": run_ids[-1]})
+        self.assertEqual(high["agentic_labels"], [])
+
     def check_human_alignment(self, client, key, labeler_id, rule, mcp_tool):
         project = "alignment-fixture"
         counts = dict.fromkeys(("train", "validation", "test"), 0)

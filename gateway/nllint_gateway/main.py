@@ -28,6 +28,7 @@ from . import (
     mcp_server,
     review,
     reviewer_prompt_optimization,
+    reviewer_eval,
 )
 from .db import Database
 from .dispatch import DispatchJobs
@@ -145,6 +146,7 @@ def create_app(dispatch: DispatchJobs | None = None) -> FastAPI:
         annotation_workflow.router,
         alignment.router,
         reviewer_prompt_optimization.router,
+        reviewer_eval.router,
     ):
         app.include_router(router, prefix="/api", dependencies=[Depends(auth.operator)])
     app.include_router(evaluation.router)

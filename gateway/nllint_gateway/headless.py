@@ -14,6 +14,7 @@ from . import (
     evaluation,
     review,
     reviewer_prompt_optimization,
+    reviewer_eval,
 )
 from .auth import client_key
 from .contracts import RangeAnnotation, Strict
@@ -175,6 +176,7 @@ router.add_api_route(
 )
 
 router.include_router(agent_queue.router, tags=["Agent labelers"])
+router.include_router(reviewer_eval.router)
 router.include_router(annotation_workflow.router)
 router.include_router(alignment.router, tags=["Evaluation sets"])
 router.include_router(reviewer_prompt_optimization.router, tags=["Agent labelers"])

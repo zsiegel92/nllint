@@ -12,12 +12,13 @@ from .auth import Principal, operator
 from .contracts import LineRange, Strict
 from .review import TraceSelection, check_reviewer, decode_identity, training_records
 from .services import ReviewServices, principal_for, services_for
-from .trace_search import RULE_VERSION_ID
+from .trace_search import PIPELINE_POSITIVE_RANGE, RULE_VERSION_ID
 
 router = APIRouter(prefix="/api", dependencies=[Depends(operator)])
 
 
 AnnotationSource = Literal["human", "mcp"]
+ReferenceSource = Literal["human", "mcp", "best"]
 
 
 class Reference(Strict):
@@ -35,11 +36,18 @@ class Reference(Strict):
     )
 
 
+class JudgedRange(LineRange):
+    decision: bool
+    labeler_identity: dict[str, JsonValue]
+
+
 class FrozenVerdict(Strict):
     violates: bool | None = None
     ranges: list[LineRange] | None = None
     labeler_identity: dict[str, JsonValue] | None = None
     annotation_event_id: int | None = None
+    judged_ranges: list[JudgedRange] | None = None
+    pipeline_ranges: list[LineRange] | None = None
 
 
 class EvalReference(FrozenVerdict):
@@ -59,9 +67,9 @@ class NewEvalSet(Strict):
     name: Annotated[
         str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)
     ]
-    annotation_source: AnnotationSource | None = Field(
+    annotation_source: ReferenceSource | None = Field(
         default=None,
-        description="Optionally freeze expected file decisions from this source.",
+        description="Freeze expected decisions. Best uses current human annotations first and MCP annotations as fallback, including partial range judgments.",
     )
     examples: list[Reference] = Field(min_length=1, max_length=250)
 
@@ -109,8 +117,10 @@ async def resolve_member(conn, example: Reference | TraceSelection):
 
 
 async def freeze_reference(
-    conn, example: Reference, source: AnnotationSource, row
+    conn, example: Reference, source: ReferenceSource, row
 ) -> FrozenVerdict:
+    if source == "best":
+        return await freeze_best(conn, example, row)
     if example.annotation_event_id is not None:
         event = await conn.fetchrow(
             """
@@ -142,6 +152,56 @@ async def freeze_reference(
         labeler_identity=identity,
         annotation_event_id=example.annotation_event_id,
     )
+
+
+async def freeze_best(conn, example: Reference, row) -> FrozenVerdict:
+    if example.annotation_event_id is not None:
+        raise HTTPException(
+            422, "Choose human or MCP to freeze a specific file annotation event"
+        )
+    identity = decode_identity(row["labeler_identity"])
+    expected = row["file_label"] if reference_identity(identity) else None
+    ranges = await conn.fetch(
+        """SELECT start_line AS start,end_line AS end,decision,labeler_identity::text
+           FROM range_annotations WHERE pair_id=$1 ORDER BY start_line,end_line""",
+        row["pair_id"],
+    )
+    judged = []
+    for span in ranges:
+        author = decode_identity(span["labeler_identity"])
+        if reference_identity(author):
+            judged.append(JudgedRange(**{**dict(span), "labeler_identity": author}))
+    if expected is False and check_reviewer(identity, "human"):
+        judged = [span for span in judged if not span.decision]
+    elif expected is False and any(
+        span.decision and check_reviewer(span.labeler_identity, "human")
+        for span in judged
+    ):
+        expected, identity = None, None
+    elif expected is False:
+        judged = [span for span in judged if not span.decision]
+    if expected is None and not judged:
+        raise HTTPException(
+            422, f"Run {example.run_id} has no current human or MCP judgments"
+        )
+    pipeline = await conn.fetch(
+        f"""SELECT j.start_line AS start,j.end_line AS end FROM runs r
+            JOIN questions q ON q.run_id=r.id AND q.stage='file'
+            JOIN questions j ON {PIPELINE_POSITIVE_RANGE}
+            WHERE r.id=$1 AND r.stage='ready' ORDER BY j.start_line,j.end_line""",
+        example.run_id,
+    )
+    return FrozenVerdict(
+        violates=expected,
+        ranges=[] if expected is False else None,
+        labeler_identity=identity if expected is not None else None,
+        judged_ranges=judged,
+        pipeline_ranges=[LineRange(**dict(span)) for span in pipeline],
+    )
+
+
+def reference_identity(identity) -> bool:
+    return check_reviewer(identity, "human") or check_reviewer(identity, "mcp")
 
 
 def member_reference(member, verdict: FrozenVerdict | None = None) -> EvalReference:
@@ -190,7 +250,16 @@ async def create_set(body: NewEvalSet, principal: Principal, services: ReviewSer
             )
             members[key] = member_reference(member, verdict)
         versions = {ref.rule_version for ref in members.values()}
-        if source is not None:
+        if source == "best":
+            targets = {
+                (ref.file_hash, ref.rule_version, ref.prompt_hash)
+                for ref in members.values()
+            }
+            if len(targets) != len(members):
+                raise HTTPException(
+                    422, "Choose one trace per source, rule revision, and prompt"
+                )
+        elif source is not None:
             if len(versions) != 1:
                 raise HTTPException(
                     422,
@@ -285,6 +354,10 @@ async def append_examples(
     return {**dict(dataset), "added": added}
 
 
+def binary_outcome(expected: bool, predicted: bool) -> str:
+    return ("tp" if predicted else "fn") if expected else ("fp" if predicted else "tn")
+
+
 def metrics(counts):
     tp, fp, fn = (counts[key] for key in ("tp", "fp", "fn"))
     return {
@@ -375,11 +448,7 @@ async def score_set(
                 else "incomplete"
             )
         else:
-            outcome = (
-                ("tp" if predicted else "fn")
-                if expected
-                else ("fp" if predicted else "tn")
-            )
+            outcome = binary_outcome(expected, predicted)
             if expected_ranges is not None:
                 exact_range_examples += 1
                 expected_spans = {(span.start, span.end) for span in expected_ranges}

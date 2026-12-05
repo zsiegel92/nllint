@@ -16,10 +16,11 @@ from . import (
     evaluation,
     review,
     reviewer_prompt_optimization,
+    reviewer_eval,
 )
 from .auth import Principal
 from .contracts import BotIdentity, FileAnnotation, RangeAnnotation
-from .trace_search import AcceleratedSearch, TraceSearch
+from .trace_search import AcceleratedSearch, EvalSplit, TraceSearch
 
 
 def make_mcp(services: review.ReviewServices):
@@ -326,6 +327,7 @@ def make_mcp(services: review.ReviewServices):
         Pass trace_id alongside run_id to retain the exact trace for a reused run.
         To freeze expected answers for one rule revision, explicitly set annotation_source
         to "human" or "mcp". Use the current label or a matching past annotation_event_id.
+        Use "best" to freeze current human and MCP file and range judgments for hosted evaluation.
         Returns a set ID and a REST path for downloading its JSONL.
         """
         result = await evaluation.create_set(dataset, principal(ctx), services)
@@ -342,5 +344,30 @@ def make_mcp(services: review.ReviewServices):
         threshold. Pass examples='none' for counts and metrics without the example rows.
         """
         return await evaluation.score_set(set_id, query, principal(ctx), services)
+
+    @mcp.tool()
+    async def run_hosted_eval(
+        set_id: int, ctx: Context, config: reviewer_eval.ReviewerEval | None = None
+    ) -> dict[str, Any]:
+        """Queue a hosted reviewer experiment against a frozen dataset without writing annotations.
+
+        Runs the installed reviewer. Compare Git revisions using the same frozen dataset,
+        split, model, and labeler settings on each build.
+        Poll hosted_eval_report using the returned request ID.
+        """
+        return await reviewer_eval.start_eval(set_id, config, principal(ctx), services)
+
+    @mcp.tool()
+    async def hosted_eval_report(
+        request_id: int, ctx: Context, split: EvalSplit | None = None
+    ) -> dict[str, Any]:
+        """Read a hosted eval's progress, file and exact judged-range scores, and usage.
+
+        Unjudged predictions are counted separately. An optional split filters the report.
+        Pipeline scores use the same completed examples as the hosted reviewer.
+        """
+        return await reviewer_eval.eval_report(
+            request_id, principal(ctx), services, split
+        )
 
     return mcp

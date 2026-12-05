@@ -14,7 +14,12 @@ app = modal.App("nllint-gateway")
 image = (
     modal.Image.debian_slim(python_version="3.13")
     .uv_sync(uv_project_dir=str(ROOT), extra_options="--no-dev")
-    .env({"NLLINT_WEB_DIR": "/opt/nllint/web"})
+    .env(
+        {
+            "NLLINT_WEB_DIR": "/opt/nllint/web",
+            "NLLINT_REVIEWER_REVISION": os.environ.get("NLLINT_REVIEWER_REVISION", ""),
+        }
+    )
     .add_local_python_source("nllint_gateway")
     .add_local_file(
         ROOT / "nllint_gateway" / "schema.sql", "/root/nllint_gateway/schema.sql"
