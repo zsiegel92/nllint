@@ -70,7 +70,6 @@ pub enum ReviewCommand {
     /// Compare predictions against human file annotations.
     Alignment(JsonBody),
     /// Queue prompt optimization for a hosted reviewer.
-    #[command(alias = "optimize-agent")]
     OptimizeReviewerPrompt(JsonBody),
 }
 

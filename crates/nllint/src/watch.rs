@@ -540,8 +540,7 @@ enum Status {
 struct Diagnostic {
     path: PathBuf,
     rule_id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pair_id: Option<i64>,
+    pair_id: i64,
     rule_path: PathBuf,
     message: String,
     severity: Severity,
@@ -744,7 +743,7 @@ mod tests {
                 path: "src/a.ts".into(),
                 rule_id: "rule".into(),
                 rule_path: ".nllint-rules/rule.md".into(),
-                pair_id: None,
+                pair_id: 1,
                 message: "Rule".into(),
                 confidence: 0.9,
                 severity: Severity::Error,
@@ -817,7 +816,7 @@ mod tests {
             path: PathBuf::from(path),
             rule_id: "rule".into(),
             rule_path: ".nllint-rules/rule.md".into(),
-            pair_id: None,
+            pair_id: 1,
             message: "Rule message".into(),
             confidence: 0.9,
             severity: Severity::Error,

@@ -202,7 +202,7 @@ function toDiagnostics(
 			value: lint.ruleId,
 			target: vscode.Uri.file(path.resolve(root, lint.rulePath)),
 		};
-		if (lint.pairId !== undefined && lint.regions.length)
+		if (lint.regions.length)
 			annotationTargets.set(
 				diagnostic,
 				[

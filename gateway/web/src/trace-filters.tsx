@@ -18,19 +18,14 @@ const splitOptions = evaluationSplits.map(value => ({value, label: value.charAt(
 const reviewerOptions = Object.entries(annotationSources).map(([value, label]) => ({value, label}));
 const matchOptions = [{value: 'all', label: 'Match all'}, {value: 'any', label: 'Match any'}] as const;
 
-function findIssues({issues, issue, extraIssue}: TraceQuery[0]) {
-  return [...new Set([...issues, issue, extraIssue].filter(value => value && value !== 'all'))];
-}
-
 export function traceSearchQuery(scope: URLSearchParams, query: TraceQuery[0]) {
   const key = scope.get('key_id');
   return {
     key_id: key ? Number(key) : undefined,
     project: scope.get('project'),
     trace_id: scope.get('trace_id'),
-    rule: scope.get('rule'),
     rule_version: scope.getAll('rule_version'),
-    issues: findIssues(query),
+    issues: query.issues,
     match: query.match,
     sort: query.sort,
     path: query.pathContains.trim() || null,
@@ -50,7 +45,7 @@ export function TraceFilters({api, query, setQuery, project, projects, keys, lab
 }) {
   const navigate = useNavigate();
   const [options, setOptions] = useState<SearchOptions | null>();
-  const {sort, key, rule, rules} = query;
+  const {sort, key, issues, rules} = query;
   const hasAdvancedFilters = Boolean(query.pathContains || query.sourceContains ||
     query.filterAgent || query.peerAgent || query.reviewerOrigin || query.minConfidence || query.maxConfidence);
   const [expanded, setExpanded] = useState(hasAdvancedFilters);
@@ -65,7 +60,6 @@ export function TraceFilters({api, query, setQuery, project, projects, keys, lab
     return () => {active = false;};
   }, [api, onError]);
 
-  const issues = findIssues(query);
   const comparePeers = issues.includes('agent-agent-disagreements') || sort === 'disagreement' || sort === 'active';
   const compareAgent = comparePeers || ['agent-disagreements', 'agent-review-disagreements', 'agent-unlabeled'].some(filter => issues.includes(filter));
   const compareReviewer = sort === 'disagreement' || issues.includes('disagreements') || issues.includes('agent-review-disagreements');
@@ -80,7 +74,7 @@ export function TraceFilters({api, query, setQuery, project, projects, keys, lab
           onClick={() => void setQuery({match: value, page: null})}>{label}</button>)}
       </div>}
       onChange={next => void setQuery({
-        issues: next, issue: null, extraIssue: null, page: null,
+        issues: next, page: null,
         sort: sort === 'relevance' && !issues.length
           ? options?.issues.find(item => item.value === next[0])?.preferredSort ?? sort : sort,
       })}/>
@@ -88,12 +82,12 @@ export function TraceFilters({api, query, setQuery, project, projects, keys, lab
       onChange={next => void setQuery({sort: next, page: null})}/>
     <SelectColumn label="Project" clearable value={project || null} noSelectionOverlayText="All projects"
       options={projects.map(item => ({value: item.name, label: item.name}))}
-      onChange={next => void navigate(gatewayQuery(tracePath(next ?? undefined), {...query, ...closedReview, rules: null, rule: null, page: null}))}/>
+      onChange={next => void navigate(gatewayQuery(tracePath(next ?? undefined), {...query, ...closedReview, rules: null, page: null}))}/>
     <SelectColumn label="API key" clearable value={key || null} noSelectionOverlayText="All keys"
       options={keys.map(item => ({value: String(item.id), label: item.name}))}
       onChange={next => void setQuery({key: next, page: null})}/>
-    <RulePicker api={api} scope={ruleScope} multiple value={rules} legacyPath={rule}
-      onChange={rules => void setQuery({rules, rule: null, page: null})}/>
+    <RulePicker api={api} scope={ruleScope} multiple value={rules}
+      onChange={rules => void setQuery({rules, page: null})}/>
     <SelectColumn label="Evaluation split" clearable value={query.split} options={splitOptions}
       noSelectionOverlayText="All splits" onChange={split => void setQuery({split, page: null})}/>
   </SelectTable>;

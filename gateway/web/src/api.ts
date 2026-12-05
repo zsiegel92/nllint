@@ -26,17 +26,17 @@ export type History = z.infer<typeof historySchema.element>;
 export type AnnotationEvent = z.infer<typeof annotationHistorySchema.shape.events.element>;
 
 export const annotationSources = {
-  human: 'Any human', webapp: 'Browser', ide: 'IDE', mcp: 'MCP', cli: 'CLI', api: 'REST API', legacy: 'Legacy',
+  human: 'Any human', webapp: 'Browser', ide: 'IDE', mcp: 'MCP', cli: 'CLI', api: 'REST API', unattributed: 'Unattributed',
 } as const;
 
 export function sourceName(origin: string | null) {
-  if (origin === null) return annotationSources.legacy;
+  if (origin === null) return annotationSources.unattributed;
   if (origin === 'builtin') return 'Built-in';
   return annotationSources[origin as keyof typeof annotationSources] ?? origin;
 }
 
 export function attribution(identity: Identity | null, showChannel = false) {
-  if (!identity) return 'Legacy annotation';
+  if (!identity) return 'Unattributed annotation';
   if (identity.type === 'HUMAN') return showChannel ? `Human · ${sourceName(identity.origin)}` : 'Human';
   const author = ['mcp', 'cli', 'api'].includes(identity.origin) ? `${sourceName(identity.origin)} bot` : 'Bot';
   const name = identity.name || identity.model;
