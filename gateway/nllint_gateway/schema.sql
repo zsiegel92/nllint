@@ -247,8 +247,10 @@ DROP INDEX IF EXISTS agentic_labelers_user_name_kind;
 ALTER TABLE agentic_labelers DROP CONSTRAINT IF EXISTS agentic_labelers_user_id_name_key;
 
 CREATE OR REPLACE FUNCTION nllint_seed_default_labeler(owner_id bigint) RETURNS void
-LANGUAGE plpgsql SET search_path=pg_catalog SET nllint.user_id=''
+LANGUAGE plpgsql SET search_path=pg_catalog
 AS $$
+DECLARE
+    previous_user_id text := current_setting('nllint.user_id', true);
 BEGIN
     PERFORM set_config('nllint.user_id', owner_id::text, true);
     INSERT INTO public.agentic_labelers
@@ -261,6 +263,7 @@ BEGIN
         WHERE user_id=owner_id AND name='gpt-sol-6.2-low' AND built_in
     )
     ON CONFLICT (user_id,name,built_in) WHERE deleted_at IS NULL DO NOTHING;
+    PERFORM set_config('nllint.user_id', coalesce(previous_user_id, ''), true);
 END $$;
 
 CREATE OR REPLACE FUNCTION nllint_seed_user_labeler() RETURNS trigger

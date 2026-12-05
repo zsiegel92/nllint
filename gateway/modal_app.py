@@ -9,10 +9,6 @@ from nllint_gateway.dispatch import Job, JobKind
 ROOT = Path(__file__).resolve().parent
 WEB = ROOT / "web" / "dist"
 API_ONLY = os.getenv("NLLINT_MODAL_API_ONLY") == "1"
-if not API_ONLY and not (WEB / "index.html").is_file():
-    raise RuntimeError(
-        "Build the control plane with npm --prefix web ci && npm --prefix web run build"
-    )
 
 app = modal.App("nllint-gateway")
 image = (
@@ -25,7 +21,11 @@ image = (
     )
 )
 
-if not API_ONLY:
+if modal.is_local() and not API_ONLY:
+    if not (WEB / "index.html").is_file():
+        raise RuntimeError(
+            "Build the control plane with npm --prefix web ci && npm --prefix web run build"
+        )
     image = image.add_local_dir(WEB, "/opt/nllint/web")
 
 
