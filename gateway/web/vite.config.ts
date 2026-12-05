@@ -8,5 +8,16 @@ export default defineConfig(() => {
   }
   const local = ['127.0.0.1', 'localhost', '[::1]'].includes(target.hostname);
   const proxy = { target: target.origin, changeOrigin: !local };
-  return { server: { proxy: { '/api': proxy, '/healthz': proxy, '/v1': proxy } } };
+  return {
+    build: {
+      rollupOptions: {
+        // Base UI marks modules "use client" for React Server Components; this SPA has no server components.
+        onwarn(warning, warn) {
+          if (warning.code === 'MODULE_LEVEL_DIRECTIVE' && warning.message.includes('"use client"')) return;
+          warn(warning);
+        },
+      },
+    },
+    server: { proxy: { '/api': proxy, '/healthz': proxy, '/v1': proxy } },
+  };
 });

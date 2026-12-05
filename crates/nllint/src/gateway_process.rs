@@ -42,16 +42,16 @@ pub async fn serve(detach: bool) -> anyhow::Result<i32> {
 }
 
 fn build_web(gateway: &Path, log: Option<&File>) -> anyhow::Result<()> {
-    for args in [&["ci", "--no-audit", "--no-fund"][..], &["run", "build"]] {
-        let mut command = Command::new("npm");
+    for args in [&["install", "--frozen-lockfile"][..], &["run", "build"]] {
+        let mut command = Command::new("pnpm");
         command
             .current_dir(gateway)
-            .args(["--prefix", "web"])
+            .args(["--dir", "web"])
             .args(args);
         if let Some(log) = log {
             command.stdout(log.try_clone()?).stderr(log.try_clone()?);
         }
-        anyhow::ensure!(command.status()?.success(), "npm {} failed", args.join(" "));
+        anyhow::ensure!(command.status()?.success(), "pnpm {} failed", args.join(" "));
     }
     Ok(())
 }

@@ -28,7 +28,7 @@ image = (
 if modal.is_local():
     if not (WEB / "index.html").is_file():
         raise RuntimeError(
-            "Build the control plane with npm --prefix web ci && npm --prefix web run build"
+            "Build the control plane with pnpm --dir web install --frozen-lockfile && pnpm --dir web run build"
         )
     image = image.add_local_dir(WEB, "/opt/nllint/web")
 

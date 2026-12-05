@@ -13,7 +13,7 @@ IDE_DEPS := ide-extension/node_modules/.nllint-installed
 GATEWAY_PYTHON = uv run --locked --directory gateway
 GATEWAY_RUN = $(GATEWAY_PYTHON) --env-file "$(abspath $(ENV_FILE))"
 UVICORN = $(GATEWAY_RUN) uvicorn nllint_gateway.main:app --host $(API_HOST) --port $(API_PORT)
-VITE = npm --prefix gateway/web run dev -- --host 127.0.0.1 --port $(WEB_PORT) --strictPort
+VITE = pnpm --dir gateway/web run dev -- --host 127.0.0.1 --port $(WEB_PORT) --strictPort
 
 .PHONY: help dev api-dev web-dev serve web-install web-build modal-serve deploy worker
 .PHONY: db-migrate db-check daemon-start daemon-stop daemon-restart cli-build cli-release cli-install cli-run cli-watch ide-package ide-install skill-install check test
@@ -42,12 +42,12 @@ serve: web-build ## Serve built frontend assets and FastAPI locally on API_PORT
 
 web-install: $(WEB_DEPS) ## Install frontend dependencies from the lockfile
 
-$(WEB_DEPS): gateway/web/package.json gateway/web/package-lock.json
-	npm --prefix gateway/web ci --no-audit --no-fund
+$(WEB_DEPS): gateway/web/package.json gateway/web/pnpm-lock.yaml
+	pnpm --dir gateway/web install --frozen-lockfile
 	@touch $@
 
 web-build: web-install ## Build the Vite frontend
-	npm --prefix gateway/web run build
+	pnpm --dir gateway/web run build
 
 ##@ Modal
 modal-serve: web-build ## Run a temporary Modal gateway with built frontend assets
@@ -113,7 +113,7 @@ lint-python: ## Run Ruff and Pyright on the gateway, tests, and tools
 	$(GATEWAY_PYTHON) pyright --project pyproject.toml
 
 lint-typescript: web-install $(IDE_DEPS) ## Type-check the web app and type-check and lint the extension
-	npm --prefix gateway/web run typecheck
+	pnpm --dir gateway/web run typecheck
 	pnpm --dir ide-extension run typecheck
 	pnpm --dir ide-extension run lint
 
