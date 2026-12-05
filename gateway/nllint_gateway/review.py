@@ -23,6 +23,8 @@ from .services import ReviewServices, principal_for, request_db, services_for
 from .settings import Settings
 from .trace_search import (
     ANNOTATION_FILTERS,
+    AcceleratedSearch,
+    accelerated_rows,
     FILTERS,
     RANGE_COUNTS,
     RULE_VERSION_ID,
@@ -388,6 +390,27 @@ async def find_traces(
     }
 
 
+@router.post("/accelerated-annotation/search")
+async def search_accelerated(body: AcceleratedSearch, request: Request):
+    return await find_accelerated(
+        body, principal_for(request), services_for(request.app)
+    )
+
+
+async def find_accelerated(
+    body: AcceleratedSearch, principal: Principal, services: ReviewServices
+):
+    async with services.db.tenant(principal.user_id, readonly=True) as conn:
+        rows = await accelerated_rows(conn, body)
+    return {
+        "candidates": [
+            {**dict(row), "created_at": row["created_at"].isoformat()}
+            for row in rows[: body.limit]
+        ],
+        "more": len(rows) > body.limit,
+    }
+
+
 @router.get("/traces/{trace_id}/source")
 async def trace_source(trace_id: str, request: Request):
     return await read_source(
@@ -616,6 +639,20 @@ def protect_annotation(raw):
         )
 
 
+def check_mcp_decision(expected, current, raw):
+    if expected is None:
+        return
+    identity = decode_identity(raw) or {}
+    if (
+        current != expected
+        or identity.get("origin") != "mcp"
+        or identity.get("type") != "BOT"
+    ):
+        raise HTTPException(
+            409, "The MCP annotation changed. Refresh the review queue."
+        )
+
+
 def annotation_identity(principal: Principal, settings: Settings, body, target, kind):
     identity = body.labeler_identity
     user_id = principal.user_id
@@ -723,6 +760,9 @@ async def write_file_annotation(
     labeler = annotation_identity(principal, settings, body, ["file", pair_id], kind)
     async with services.db.tenant(principal.user_id) as conn:
         pair = await lock_pair(conn, pair_id)
+        check_mcp_decision(
+            body.expected_mcp_decision, pair["file_label"], pair["labeler_identity"]
+        )
         if kind == "BOT":
             if pair["file_label"] is not None:
                 protect_annotation(pair["labeler_identity"])
@@ -928,17 +968,22 @@ async def write_range_annotation(
         )
         if body.end > len(source_lines(source)):
             raise HTTPException(422, "Range is outside the file")
-        if kind == "BOT":
+        if kind == "BOT" or body.expected_mcp_decision is not None:
             existing = await conn.fetchrow(
                 """
-                SELECT labeler_identity FROM range_annotations
+                SELECT decision,labeler_identity FROM range_annotations
                 WHERE (pair_id,start_line,end_line)=($1,$2,$3)
             """,
                 pair_id,
                 body.start,
                 body.end,
             )
-            if existing is not None:
+            check_mcp_decision(
+                body.expected_mcp_decision,
+                existing["decision"] if existing else None,
+                existing["labeler_identity"] if existing else None,
+            )
+            if kind == "BOT" and existing is not None:
                 protect_annotation(existing["labeler_identity"])
         if body.decision is None:
             result = await conn.execute(

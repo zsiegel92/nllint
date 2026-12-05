@@ -18,7 +18,7 @@ from . import (
 )
 from .auth import Principal
 from .contracts import BotIdentity, FileAnnotation, RangeAnnotation
-from .trace_search import TraceSearch
+from .trace_search import AcceleratedSearch, TraceSearch
 
 
 def make_mcp(services: review.ReviewServices):
@@ -34,6 +34,8 @@ def make_mcp(services: review.ReviewServices):
             "within a trace. Search by project and use matching_run_ids to find runs to inspect. "
             "Use the pair_id from read_run to annotate a file or range. Saved labeler results "
             "are second opinions. Explicit annotations can change CLI and editor diagnostics. "
+            "For accelerated annotation, queue a low-confidence sample with request_agent_annotations, "
+            "then use accelerated_annotation_candidates to find disagreements worth labeling. "
             "Save an evaluation set to score later rule revisions against fixed answers."
         ),
     )
@@ -54,6 +56,19 @@ def make_mcp(services: review.ReviewServices):
         Set summary_only to skip snippets and ranges. Advance offset by limit if more is true.
         """
         return await review.find_traces(query, principal(ctx), services)
+
+    @mcp.tool()
+    async def accelerated_annotation_candidates(
+        query: AcceleratedSearch, ctx: Context
+    ) -> dict[str, Any]:
+        """Find hosted/pipeline disagreements awaiting an MCP review, highest pipeline confidence first.
+
+        Queue a low-confidence sample with request_agent_annotations, poll agent_annotation_request,
+        then pass the request_id here or search across completed results by project and labeler.
+        Use read_run on each run_id for source, rule and ranges before calling annotate_file or
+        annotate_range with the pair_id. reviewer="human" previews the human disagreement queue.
+        """
+        return await review.find_accelerated(query, principal(ctx), services)
 
     @mcp.tool()
     async def read_source(trace_id: str, ctx: Context) -> dict[str, Any]:

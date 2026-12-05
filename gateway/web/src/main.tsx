@@ -1,3 +1,4 @@
+import {AcceleratedAnnotation} from './accelerated-annotation';
 import {AlignmentPanel, BuildDataset, Datasets} from './evaluation';
 import {AgentRequestResults, useAgentRequest} from './agentic';
 import {LabelerSettings} from './labeler-settings';
@@ -82,7 +83,7 @@ function App() {
   if (matched.route.id === 'legacy-datasets') {
     return <Navigate replace to={{pathname: sectionPaths.datasets, search: location.search, hash: location.hash}}/>;
   }
-  const section: Section = matched.route.id === 'datasets' ? 'datasets' : matched.route.id === 'labelers' ? 'labelers' : matched.route.id === 'keys' ? 'keys'
+  const section: Section = matched.route.id === 'accelerated' ? 'accelerated' : matched.route.id === 'datasets' ? 'datasets' : matched.route.id === 'labelers' ? 'labelers' : matched.route.id === 'keys' ? 'keys'
     : matched.route.id === 'projects' || matched.route.id === 'models' ? 'projects' : 'traces';
   return <Workspace api={api} section={section} project={matched.params.projectId ?? ''}
     traceId={matched.params.traceId} models={matched.params.pipelineId} logout={() => {
@@ -421,6 +422,7 @@ function Workspace({api, logout, section, project, traceId, models}: {
       <Link className="brand" to="/traces"><img className="brand-icon" src="/favicon.ico" alt=""/> NLLint Gateway</Link>
       <nav aria-label="Workspace">
         <Link to="/traces" aria-current={section === 'traces' ? 'page' : undefined}>Traces</Link>
+        <Link to={sectionPaths.accelerated} aria-current={section === 'accelerated' ? 'page' : undefined}>Accelerated annotation</Link>
         <Link to="/pipelines" aria-current={section === 'projects' ? 'page' : undefined}>Projects</Link>
         <Link to="/agentic-labelers" aria-current={section === 'labelers' ? 'page' : undefined}>Agent labelers</Link>
         <Link to={sectionPaths.datasets} aria-current={section === 'datasets' ? 'page' : undefined}>Datasets</Link>
@@ -522,6 +524,7 @@ function Workspace({api, logout, section, project, traceId, models}: {
           </div>
             : <p role="status">Loading traces…</p>}
         </>}
+        {section === 'accelerated' && <AcceleratedAnnotation api={api} projects={projects} keys={keys} labelers={labelers} onError={setError}/>}
         {section === 'datasets' && <>
           <Datasets api={api} onError={setError}/>
           <AlignmentPanel api={api} projects={projects} labelers={labelers} onError={setError}/>

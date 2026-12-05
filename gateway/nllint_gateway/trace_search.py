@@ -79,14 +79,17 @@ HOSTED_CONFIG_MATCH = """
 """
 
 
-AGENT_PIPELINE_DIFFERENCE = """
-    (options.agent_id IS NULL OR a.labeler_id=options.agent_id) AND (
+PIPELINE_DIFFERENCE = """(
         (jsonb_array_length(a.ranges)>0) IS DISTINCT FROM q.decision
         OR ARRAY(SELECT format('%s:%s', value->>'start',value->>'end')
                  FROM jsonb_array_elements(a.ranges) ORDER BY 1) <>
            ARRAY(SELECT format('%s:%s', j.start_line,j.end_line)
                  FROM questions j WHERE j.run_id=r.id AND j.stage='adjudication' AND j.decision AND q.decision ORDER BY 1)
     )
+"""
+
+AGENT_PIPELINE_DIFFERENCE = f"""
+    (options.agent_id IS NULL OR a.labeler_id=options.agent_id) AND {PIPELINE_DIFFERENCE}
 """
 
 
@@ -265,7 +268,7 @@ EvalSplit = Literal["train", "validation", "test"]
 ReviewerOrigin = Literal["human", "webapp", "ide", "api", "mcp", "cli", "legacy"]
 
 
-class TraceSearch(Strict):
+class TraceScope(Strict):
     split: EvalSplit | None = Field(
         default=None, description="Stable split assigned from source content."
     )
@@ -282,6 +285,31 @@ class TraceSearch(Strict):
         max_length=100,
         description="Match any of these rule version IDs.",
     )
+    path: str | None = Field(
+        default=None,
+        max_length=500,
+        description="Case-insensitive substring of the file path.",
+    )
+    source_text: str | None = Field(
+        default=None,
+        max_length=500,
+        description="Case-insensitive substring of the stored source.",
+    )
+    min_confidence: float | None = Field(
+        default=None, ge=0, le=1, description="Minimum pipeline file-check confidence."
+    )
+    max_confidence: float | None = Field(
+        default=None, ge=0, le=1, description="Maximum pipeline file-check confidence."
+    )
+    limit: int = Field(
+        default=20, ge=1, le=100, description="Maximum number of traces per page."
+    )
+    offset: int = Field(
+        default=0, ge=0, description="Number of traces to skip before this page."
+    )
+
+
+class TraceSearch(TraceScope):
     positive_rule_versions_only: bool = Field(
         default=False,
         description="When filtering by rule version, require a positive pipeline file check.",
@@ -314,46 +342,37 @@ class TraceSearch(Strict):
     match: Literal["all", "any"] = Field(
         default="all", description="Require all or any issues on the same run."
     )
-    path: str | None = Field(
-        default=None,
-        max_length=500,
-        description="Case-insensitive substring of the file path.",
-    )
-    source_text: str | None = Field(
-        default=None,
-        max_length=500,
-        description="Case-insensitive substring of the stored source.",
-    )
-    min_confidence: float | None = Field(
-        default=None, ge=0, le=1, description="Minimum pipeline file-check confidence."
-    )
-    max_confidence: float | None = Field(
-        default=None, ge=0, le=1, description="Maximum pipeline file-check confidence."
-    )
     sort: TraceSort = Field(
         default="relevance",
         description="Active ranks human, explicit agent, and hosted disagreements, then file uncertainty.",
     )
-    limit: int = Field(
-        default=20, ge=1, le=100, description="Maximum number of traces per page."
-    )
-    offset: int = Field(
-        default=0, ge=0, description="Number of traces to skip before this page."
-    )
 
 
-async def search_rows(
-    conn,
-    search: TraceSearch,
-    *,
-    pipeline_only=False,
-    sample_labeler=None,
-    below=1.0,
-    sample_trace_ids=(),
-    sample_priority_trace_ids=(),
-    sample_all_on_page=False,
-    exclude_test=False,
-):
+OPTIONS = """
+    WITH options AS (
+        SELECT $12::bigint AS agent_id, $13::bigint AS peer_id, $14::text AS reviewer_origin
+    )
+"""
+
+TRACES = "traces t JOIN projects p ON p.id=t.project_id"
+RUNS = """
+    trace_runs tr JOIN runs r ON r.id=tr.run_id JOIN file_rules f ON f.id=r.pair_id
+    LEFT JOIN questions q ON q.run_id=r.id AND q.stage='file'
+"""
+TRACE_SCOPE = """
+    ($1::bigint IS NULL OR t.key_id=$1) AND ($2::text IS NULL OR p.name=$2)
+    AND ($3::text IS NULL OR t.id=$3)
+    AND ($8::text IS NULL OR strpos(lower(t.file_path),lower($8))>0)
+"""
+SOURCE_SCOPE = """
+    ($9::text IS NULL OR EXISTS (
+        SELECT 1 FROM texts body WHERE (body.key_id,body.hash)=(f.key_id,f.file_hash)
+        AND strpos(lower(body.body),lower($9))>0
+    ))
+"""
+
+
+def search_scope(search: TraceSearch, *, pipeline_only=False, exclude_test=False):
     allowed = FILTERS.keys() - ANNOTATION_FILTERS if pipeline_only else FILTERS.keys()
     if any(issue not in allowed for issue in search.issues):
         raise HTTPException(400, "Unknown or unavailable issue filter")
@@ -365,19 +384,6 @@ async def search_rows(
     rule_match = f"{RULE_VERSION_ID}=ANY($7::text[])"
     if search.positive_rule_versions_only:
         rule_match = f"q.decision AND ({rule_match})"
-    disagreements = (
-        "FALSE"
-        if pipeline_only or search.sort != "disagreement"
-        else " OR ".join(
-            f"({FILTERS[name].predicate})"
-            for name in (
-                "disagreements",
-                "agent-disagreements",
-                "agent-review-disagreements",
-                "agent-agent-disagreements",
-            )
-        )
-    )
     eligible = f"""($4::text IS NULL OR f.rule_path=$4) AND ({predicate})
         AND ($15::text IS NULL OR ({SPLIT_SQL})=$15)
         AND (cardinality($7::text[])=0 OR ({rule_match}))
@@ -385,44 +391,6 @@ async def search_rows(
         AND ($11::double precision IS NULL OR q.confidence <= $11)"""
     if exclude_test:
         eligible += f" AND ({SPLIT_SQL}) <> 'test'"
-    options = """
-        WITH options AS (
-            SELECT $12::bigint AS agent_id, $13::bigint AS peer_id, $14::text AS reviewer_origin
-        )
-"""
-    sql = f"""
-        {options}
-        SELECT t.id,t.file_path,t.created_at,t.key_id,k.name AS key_name,p.name AS project,p.id AS project_id,
-               scored.score,scored.confidence_min,scored.confidence_max,scored.matching_run_ids,scored.disagreements,scored.review_priority
-        FROM traces t JOIN projects p ON p.id=t.project_id JOIN api_keys k ON k.id=t.key_id
-        CROSS JOIN options
-        CROSS JOIN LATERAL (
-            SELECT
-                max({review_priority() if search.sort == "active" and not pipeline_only else "0"})
-                    FILTER (WHERE match.eligible) AS review_priority,
-                sum(CASE WHEN q.decision THEN {FILE_POSITIVE_POINTS} ELSE 0 END
-                    + {RANGE_POSITIVE_POINTS} * counts.range_positives
-                    + {ADJUDICATED_POSITIVE_POINTS} * counts.adjudicated_positives)::bigint AS score,
-                min(q.confidence) FILTER (WHERE match.eligible) AS confidence_min,
-                max(q.confidence) FILTER (WHERE match.eligible) AS confidence_max,
-                count(*) FILTER (WHERE match.eligible AND ({disagreements})) AS disagreements,
-                array_agg(r.id ORDER BY r.id) FILTER (WHERE match.eligible) AS matching_run_ids
-            FROM trace_runs tr JOIN runs r ON r.id=tr.run_id
-            JOIN file_rules f ON f.id=r.pair_id
-            LEFT JOIN questions q ON q.run_id=r.id AND q.stage='file'
-            {RANGE_COUNTS}
-            CROSS JOIN LATERAL (SELECT {eligible} AS eligible) match
-            WHERE tr.trace_id=t.id
-            AND ($9::text IS NULL OR EXISTS (
-                SELECT 1 FROM texts body WHERE (body.key_id,body.hash)=(f.key_id,f.file_hash)
-                AND strpos(lower(body.body),lower($9))>0
-            ))
-        ) scored
-        WHERE ($1::bigint IS NULL OR t.key_id=$1) AND ($2::text IS NULL OR p.name=$2)
-        AND ($3::text IS NULL OR t.id=$3) AND scored.matching_run_ids IS NOT NULL
-        AND ($8::text IS NULL OR strpos(lower(t.file_path),lower($8))>0)
-        ORDER BY {TRACE_SORTS[search.sort].order_by} LIMIT $5 OFFSET $6
-        """
     args = (
         search.key_id,
         search.project,
@@ -441,24 +409,72 @@ async def search_rows(
         search.split,
     )
 
+    return eligible, args
+
+
+async def search_rows(
+    conn,
+    search: TraceSearch,
+    *,
+    pipeline_only=False,
+    sample_labeler=None,
+    below=1.0,
+    sample_trace_ids=(),
+    sample_priority_trace_ids=(),
+    sample_all_on_page=False,
+    exclude_test=False,
+):
+    eligible, args = search_scope(
+        search, pipeline_only=pipeline_only, exclude_test=exclude_test
+    )
+    disagreements = (
+        "FALSE"
+        if pipeline_only or search.sort != "disagreement"
+        else " OR ".join(
+            f"({FILTERS[name].predicate})"
+            for name in (
+                "disagreements",
+                "agent-disagreements",
+                "agent-review-disagreements",
+                "agent-agent-disagreements",
+            )
+        )
+    )
+    sql = f"""
+        {OPTIONS}
+        SELECT t.id,t.file_path,t.created_at,t.key_id,k.name AS key_name,p.name AS project,p.id AS project_id,
+               scored.score,scored.confidence_min,scored.confidence_max,scored.matching_run_ids,scored.disagreements,scored.review_priority
+        FROM {TRACES} JOIN api_keys k ON k.id=t.key_id
+        CROSS JOIN options
+        CROSS JOIN LATERAL (
+            SELECT
+                max({review_priority() if search.sort == "active" and not pipeline_only else "0"})
+                    FILTER (WHERE match.eligible) AS review_priority,
+                sum(CASE WHEN q.decision THEN {FILE_POSITIVE_POINTS} ELSE 0 END
+                    + {RANGE_POSITIVE_POINTS} * counts.range_positives
+                    + {ADJUDICATED_POSITIVE_POINTS} * counts.adjudicated_positives)::bigint AS score,
+                min(q.confidence) FILTER (WHERE match.eligible) AS confidence_min,
+                max(q.confidence) FILTER (WHERE match.eligible) AS confidence_max,
+                count(*) FILTER (WHERE match.eligible AND ({disagreements})) AS disagreements,
+                array_agg(r.id ORDER BY r.id) FILTER (WHERE match.eligible) AS matching_run_ids
+            FROM {RUNS}
+            {RANGE_COUNTS}
+            CROSS JOIN LATERAL (SELECT {eligible} AS eligible) match
+            WHERE tr.trace_id=t.id
+            AND {SOURCE_SCOPE}
+        ) scored
+        WHERE {TRACE_SCOPE} AND scored.matching_run_ids IS NOT NULL
+        ORDER BY {TRACE_SORTS[search.sort].order_by} LIMIT $5 OFFSET $6
+        """
     if sample_labeler is not None:
         return await conn.fetch(
             f"""
-            {options}
+            {OPTIONS}
             SELECT r.id, q.confidence
-            FROM traces t JOIN projects p ON p.id=t.project_id
-            JOIN trace_runs tr ON tr.trace_id=t.id JOIN runs r ON r.id=tr.run_id
-            JOIN file_rules f ON f.id=r.pair_id
-            JOIN questions q ON q.run_id=r.id AND q.stage='file'
+            FROM {TRACES} JOIN ({RUNS}) ON tr.trace_id=t.id
             CROSS JOIN options
-            WHERE ($1::bigint IS NULL OR t.key_id=$1) AND ($2::text IS NULL OR p.name=$2)
-            AND ($3::text IS NULL OR t.id=$3)
-            AND ($8::text IS NULL OR strpos(lower(t.file_path),lower($8))>0)
-            AND ($9::text IS NULL OR EXISTS (
-                SELECT 1 FROM texts body WHERE (body.key_id,body.hash)=(f.key_id,f.file_hash)
-                AND strpos(lower(body.body),lower($9))>0
-            ))
-            AND ({eligible}) AND r.stage='ready'
+            WHERE {TRACE_SCOPE} AND {SOURCE_SCOPE} AND ({eligible})
+            AND r.stage='ready' AND q.decision IS NOT NULL
             AND ($17::double precision = 1 OR q.confidence < $17)
             AND (cardinality($18::text[])=0 OR t.id=ANY($18::text[]))
             AND NOT EXISTS (
@@ -485,3 +501,157 @@ async def search_rows(
             sample_priority_trace_ids,
         )
     return await conn.fetch(sql, *args)
+
+
+Disagreement = Literal["both", "pipeline-only", "hosted-only"]
+AcceleratedSort = Literal["leverage", "confidence-desc", "confidence-asc", "newest"]
+
+
+class AcceleratedSearch(TraceScope):
+    reviewer: Literal["mcp", "human"] = Field(
+        default="mcp", description="Find work for the MCP agent or the human reviewer."
+    )
+    agent_labeler_id: int | None = Field(default=None, ge=1)
+    request_id: int | None = Field(
+        default=None,
+        ge=1,
+        description="Restrict hosted comparisons to completed runs from this request.",
+    )
+    disagreement: Disagreement | None = Field(
+        default=None, description="Restrict human candidates to this disagreement tier."
+    )
+    sort: AcceleratedSort = Field(
+        default="leverage",
+        description="Human leverage order is both, pipeline only without a hosted result, then hosted only. MCP candidates are always sorted by descending file-check confidence.",
+    )
+    limit: int = Field(default=20, ge=1, le=100, description="Maximum candidates.")
+    offset: int = Field(default=0, ge=0, description="Number of candidates to skip.")
+
+
+HOSTED_RESULTS = """
+    SELECT a.labeler_id,a.ranges,a.labeler_identity FROM agentic_labels a
+    WHERE $16::bigint IS NULL AND a.run_id=r.id
+    UNION ALL
+    SELECT j.labeler_id,i.result->'ranges',i.result->'labeler_identity'
+    FROM agent_request_items i JOIN agent_requests j ON j.id=i.request_id
+    WHERE i.request_id=$16 AND i.run_id=r.id AND i.status='completed' AND i.result ? 'ranges'
+"""
+# Compare the same binary decision across all reviewers, including exact ranges.
+# A missing pipeline or hosted span is a negative decision for that span.
+HUMAN_COMPARISONS = f"""
+    CROSS JOIN LATERAL (
+        SELECT NULL::int AS start_line,NULL::int AS end_line,
+               f.file_label AS mcp_decision,q.decision AS pipeline_decision
+        WHERE f.file_label IS NOT NULL
+          AND f.labeler_identity->>'origin'='mcp' AND f.labeler_identity->>'type'='BOT'
+        UNION ALL
+        SELECT l.start_line,l.end_line,l.decision,q.decision AND EXISTS (
+            SELECT 1 FROM questions j
+            WHERE j.run_id=r.id AND j.stage='adjudication' AND j.decision
+              AND (j.start_line,j.end_line)=(l.start_line,l.end_line)
+        )
+        FROM range_annotations l WHERE l.pair_id=f.id
+          AND l.labeler_identity->>'origin'='mcp' AND l.labeler_identity->>'type'='BOT'
+    ) target
+    LEFT JOIN LATERAL (
+        SELECT a.labeler_id,a.labeler_identity->>'name' AS labeler_name,verdict.decision
+        FROM ({HOSTED_RESULTS}) a
+        CROSS JOIN LATERAL (
+            SELECT CASE WHEN target.start_line IS NULL THEN jsonb_array_length(a.ranges)>0
+                        ELSE a.ranges @> jsonb_build_array(jsonb_build_object(
+                             'start',target.start_line,'end',target.end_line))
+                   END AS decision
+        ) verdict
+        WHERE options.agent_id IS NULL OR a.labeler_id=options.agent_id
+        ORDER BY (verdict.decision = target.mcp_decision),a.labeler_id
+        LIMIT 1
+    ) hosted ON TRUE
+    CROSS JOIN LATERAL (
+        SELECT CASE
+            WHEN target.mcp_decision<>hosted.decision THEN
+                CASE WHEN target.mcp_decision<>target.pipeline_decision THEN 'both'
+                     ELSE 'hosted-only' END
+            WHEN hosted.labeler_id IS NULL AND $16 IS NULL AND options.agent_id IS NULL
+                 AND target.mcp_decision<>target.pipeline_decision THEN 'pipeline-only'
+        END AS disagreement
+    ) comparison
+"""
+
+# Keep one representative of a shared run for MCP, or one card per writable
+# annotation target for humans. A human decision applies across reruns of a pair.
+ACCELERATED_SORTS = {
+    "leverage": "leverage DESC, file_confidence DESC NULLS LAST, created_at DESC",
+    "confidence-desc": "file_confidence DESC NULLS LAST, leverage DESC, created_at DESC",
+    "confidence-asc": "file_confidence ASC NULLS LAST, leverage DESC, created_at DESC",
+    "newest": "created_at DESC, leverage DESC, file_confidence DESC NULLS LAST",
+}
+
+
+async def accelerated_rows(conn, query: AcceleratedSearch):
+    scope = TraceSearch(
+        **query.model_dump(include=set(TraceScope.model_fields)),
+        agent_labeler_id=query.agent_labeler_id,
+    )
+    eligible, args = search_scope(scope)
+    human = query.reviewer == "human"
+    if human:
+        fields = """
+            target.start_line,target.end_line,target.mcp_decision,target.pipeline_decision,
+            hosted.labeler_id AS hosted_labeler_id,hosted.labeler_name AS hosted_labeler_name,
+            hosted.decision AS hosted_decision,comparison.disagreement,
+            CASE comparison.disagreement WHEN 'both' THEN 3 WHEN 'pipeline-only' THEN 2 ELSE 1 END AS leverage
+        """
+        joins = HUMAN_COMPARISONS
+        where = """(r.stage='ready' OR target.start_line IS NULL)
+            AND comparison.disagreement IS NOT NULL"""
+        partition = "pair_id,start_line,end_line"
+        order = ACCELERATED_SORTS[query.sort]
+    else:
+        fields = """
+            NULL::int AS start_line,NULL::int AS end_line,NULL::boolean AS mcp_decision,
+            q.decision AS pipeline_decision,hosted.labeler_id AS hosted_labeler_id,
+            hosted.labeler_name AS hosted_labeler_name,hosted.decision AS hosted_decision,
+            'hosted-pipeline' AS disagreement,1 AS leverage
+        """
+        joins = f"""
+            JOIN LATERAL (
+                SELECT a.labeler_id,a.labeler_identity->>'name' AS labeler_name,
+                       jsonb_array_length(a.ranges)>0 AS decision
+                FROM ({HOSTED_RESULTS}) a
+                WHERE (options.agent_id IS NULL OR a.labeler_id=options.agent_id) AND {PIPELINE_DIFFERENCE}
+                ORDER BY a.labeler_id LIMIT 1
+            ) hosted ON TRUE
+        """
+        where = f"""r.stage='ready' AND NOT ({HAS_MCP} OR {HAS_HUMAN} OR
+            {has_annotation("{identity} IS NULL")})"""
+        partition = "run_id"
+        order = ACCELERATED_SORTS["confidence-desc"]
+    return await conn.fetch(
+        f"""
+        {OPTIONS}, candidates AS (
+            SELECT t.id AS trace_id,t.file_path,t.created_at,p.name AS project,tr.rule_id,
+                   f.rule_path,r.id AS run_id,f.id AS pair_id,q.confidence AS file_confidence,
+                   (t.id=r.batch_id) AS original_trace,{fields}
+            FROM {TRACES} JOIN ({RUNS}) ON tr.trace_id=t.id
+            CROSS JOIN options
+            {joins}
+            WHERE {TRACE_SCOPE} AND {SOURCE_SCOPE} AND ({eligible})
+              AND q.decision IS NOT NULL AND ({where})
+        ), ranked AS (
+            SELECT *,row_number() OVER (
+                PARTITION BY {partition}
+                ORDER BY leverage DESC,file_confidence DESC NULLS LAST,original_trace DESC,created_at DESC,run_id,trace_id
+            ) AS duplicate_rank
+            FROM candidates
+        )
+        SELECT trace_id,file_path,created_at,project,rule_id,rule_path,run_id,pair_id,file_confidence,
+               start_line,end_line,mcp_decision,pipeline_decision,hosted_labeler_id,hosted_labeler_name,
+               hosted_decision,disagreement,leverage
+        FROM ranked WHERE duplicate_rank=1 AND ($17::text IS NULL OR disagreement=$17)
+        ORDER BY {order},run_id,start_line NULLS FIRST,end_line,trace_id
+        LIMIT $5 OFFSET $6
+        """,
+        *args,
+        query.request_id,
+        query.disagreement if human else None,
+    )

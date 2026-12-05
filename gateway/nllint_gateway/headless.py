@@ -31,6 +31,13 @@ router.add_api_route(
     "The matching_run_ids list identifies the runs that satisfy the query.",
 )
 router.add_api_route(
+    "/accelerated-annotation/search",
+    review.search_accelerated,
+    methods=["POST"],
+    tags=["Trace review"],
+    summary="Find accelerated annotation candidates",
+)
+router.add_api_route(
     "/traces/{trace_id}/source",
     review.trace_source,
     methods=["GET"],

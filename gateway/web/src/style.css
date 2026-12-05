@@ -502,3 +502,15 @@ td > :is(.stage-card, .annotation-verdict) + :is(.stage-card, .annotation-verdic
 .agent-request-table caption { text-align: start; padding: .65rem 1rem; color: var(--muted); font-weight: 650; }
 .human-alignment { margin-bottom: 1.75rem; }
 .alignment-counts { font-size: .85rem; }
+
+.annotation-queue { display: grid; gap: .8rem; margin: 1rem auto 0; max-width: 70rem; }
+.annotation-card { min-width: 0; display: grid; gap: .85rem; padding: clamp(.75rem, 2vw, 1.5rem); border: 1px solid var(--line); border-radius: 8px; background: var(--panel); }
+.annotation-card h2 { margin: .2rem 0; overflow-wrap: anywhere; }
+.annotation-card p { margin: .3rem 0; }
+.annotation-card .code-block { margin: 0; max-height: 26rem; overflow: auto; }
+.annotation-comparison { touch-action: pan-y pinch-zoom; display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 11rem), 1fr)); gap: .65rem; margin: 0; }
+.annotation-comparison > div { padding: .65rem .8rem; background: var(--surface-subtle); border-radius: 6px; overflow-wrap: anywhere; }
+.annotation-comparison dd { margin: .25rem 0 0; font-weight: 600; }
+.annotation-comparison small { display: block; font-weight: 400; }
+.annotation-source { min-width: 0; }
+.annotation-actions { position: sticky; bottom: 0; display: flex; flex-wrap: wrap; justify-content: center; gap: .65rem; padding: .65rem; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; }

@@ -1358,6 +1358,7 @@ class GatewayTest(unittest.TestCase):
                 status = self.wait_for_request(client, key, page_first["id"])
                 self.assertEqual(status["counts"]["completed"], 2)
 
+            self.check_accelerated_annotation(client, key, replacement["id"], mcp_tool)
             self.login(client, other)
             other_labelers = self.json(client.get("/api/agentic-labelers"))
             self.assertEqual(len(other_labelers), 1)
@@ -1442,6 +1443,177 @@ class GatewayTest(unittest.TestCase):
                 project_id,
             )
             asyncio.run(self.assert_rls(user, other, project_id))
+
+    def check_accelerated_annotation(self, client, key, labeler_id, mcp_tool):
+        project = "accelerated-fixture"
+        confidence = {"low.py": 0.2, "mid.py": 0.55, "high.py": 0.6, "outside.py": 0.9}
+
+        async def decisions(
+            _, batch, state, instructions, stage, metadata, route, *, audit=None
+        ):
+            return {
+                key: (False, confidence[metadata["file"]], route["model"])
+                for key in instructions
+            }
+
+        traces = {}
+        with patch.object(Providers, "decisions", decisions):
+            for index, path in enumerate(confidence):
+                trace_id = self.submit(
+                    client,
+                    key,
+                    {
+                        "project": project,
+                        "path": path,
+                        "source": f"x = {index}\ny = 1\nz = 2\n",
+                        "rules": [
+                            {
+                                "id": "review",
+                                "path": "review.md",
+                                "text": "Review this file.",
+                            }
+                        ],
+                    },
+                )
+                self.wait(client, key, trace_id)
+                traces[path] = self.json(
+                    client.get("/api/traces", params={"trace_id": trace_id})
+                )["traces"][0]["cells"][0]
+
+        with patch(
+            "nllint_gateway.agentic.OpenRouterModel",
+            return_value=FunctionModel(
+                lambda messages, info: ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            info.output_tools[0].name,
+                            {"ranges": [{"start": 1, "end": 1}]},
+                        )
+                    ]
+                )
+            ),
+        ):
+            request = mcp_tool(
+                "request_agent_annotations",
+                {
+                    "request": {
+                        "labeler_id": labeler_id,
+                        "sample": {"project": project, "limit": 2},
+                        "below_confidence": 0.65,
+                    }
+                },
+            )
+            self.assertEqual(
+                request["run_ids"],
+                [traces[path]["run_id"] for path in ("low.py", "mid.py")],
+            )
+            status = self.wait_for_request(
+                client, key, request["id"], disagreements_only=True
+            )
+            self.assertEqual(
+                [item["file_path"] for item in status["items"]], ["mid.py", "low.py"]
+            )
+
+        query = {"project": project, "request_id": request["id"]}
+        tool = "accelerated_annotation_candidates"
+        result = mcp_tool(tool, {"query": {**query, "limit": 1}})
+        self.assertTrue(result["more"])
+        self.assertEqual(result["candidates"][0]["file_path"], "mid.py")
+        self.assertEqual(
+            mcp_tool(tool, {"query": {**query, "limit": 1, "offset": 1}})["candidates"][
+                0
+            ]["file_path"],
+            "low.py",
+        )
+
+        for path, line, decision in (
+            ("low.py", 2, True),
+            ("mid.py", 1, False),
+            ("high.py", 2, True),
+        ):
+            mcp_tool(
+                "annotate_range",
+                {
+                    "pair_id": traces[path]["pair_id"],
+                    "start": line,
+                    "end": line,
+                    "decision": decision,
+                },
+            )
+        self.assertEqual(mcp_tool(tool, {"query": query})["candidates"], [])
+
+        human = {"project": project, "reviewer": "human"}
+        path = "/accelerated-annotation/search"
+        browser = self.json(client.post(f"/api{path}", headers=UI, json=human))
+        self.assertEqual(
+            browser, self.json(client.post(f"/v1{path}", headers=key, json=human))
+        )
+        self.assertEqual(browser, mcp_tool(tool, {"query": human}))
+        self.assertEqual(
+            [
+                (row["file_path"], row["disagreement"], row["start_line"])
+                for row in browser["candidates"]
+            ],
+            [
+                ("low.py", "both", 2),
+                ("high.py", "pipeline-only", 2),
+                ("mid.py", "hosted-only", 1),
+            ],
+        )
+        self.assertEqual(
+            [
+                row["file_path"]
+                for row in mcp_tool(
+                    tool,
+                    {
+                        "query": {
+                            **human,
+                            "sort": "confidence-desc",
+                            "agent_labeler_id": labeler_id,
+                        }
+                    },
+                )["candidates"]
+            ],
+            ["mid.py", "low.py"],
+        )
+        pair_id = traces["low.py"]["pair_id"]
+        annotation = f"/api/pairs/{pair_id}/range"
+        body = {"start": 2, "end": 2, "decision": False, "expected_mcp_decision": True}
+        self.json(client.put(annotation, headers=UI, json=body))
+        self.assertEqual(client.put(annotation, headers=UI, json=body).status_code, 409)
+        self.assertEqual(
+            mcp_tool(tool, {"query": {**human, "disagreement": "both"}})["candidates"],
+            [],
+        )
+
+        high = traces["high.py"]
+        mcp_tool(
+            "annotate_file",
+            {
+                "pair_id": high["pair_id"],
+                "run_id": high["run_id"],
+                "decision": True,
+            },
+        )
+        file_candidate = next(
+            row
+            for row in mcp_tool(tool, {"query": human})["candidates"]
+            if row["start_line"] is None
+        )
+        self.assertEqual(file_candidate["disagreement"], "pipeline-only")
+        self.assertEqual(file_candidate["pair_id"], high["pair_id"])
+        file_path = f"/api/pairs/{high['pair_id']}/file"
+        self.json(
+            client.put(
+                file_path,
+                headers=UI,
+                json={
+                    "run_id": high["run_id"],
+                    "decision": False,
+                    "expected_mcp_decision": True,
+                },
+            )
+        )
 
     def check_human_alignment(self, client, key, labeler_id, rule, mcp_tool):
         project = "alignment-fixture"

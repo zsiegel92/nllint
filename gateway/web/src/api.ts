@@ -135,12 +135,12 @@ export class Api {
     return (await this.request(path, method, payload)).json();
   }
 
-  file(pair: number, run: number, decision: Label, rejectAll = false) {
-    return this.json(`/pairs/${pair}/file`, 'PUT', {decision, labeler_type: 'HUMAN', reject_all: rejectAll, run_id: run});
+  file(pair: number, run: number, decision: Label, rejectAll = false, expectedMcpDecision?: boolean) {
+    return this.json(`/pairs/${pair}/file`, 'PUT', {decision, labeler_type: 'HUMAN', reject_all: rejectAll, run_id: run, expected_mcp_decision: expectedMcpDecision});
   }
 
-  range(pair: number, start: number, end: number, decision: Label) {
-    return this.json(`/pairs/${pair}/range`, 'PUT', {start, end, decision, labeler_type: 'HUMAN'});
+  range(pair: number, start: number, end: number, decision: Label, expectedMcpDecision?: boolean) {
+    return this.json(`/pairs/${pair}/range`, 'PUT', {start, end, decision, labeler_type: 'HUMAN', expected_mcp_decision: expectedMcpDecision});
   }
 }
 

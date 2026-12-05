@@ -12,7 +12,7 @@ from .auth import Principal
 from .contracts import Strict
 from .db import claim_worker_slot, notify_work
 from .services import ReviewServices, principal_for, services_for
-from .trace_search import TraceSearch, search_rows
+from .trace_search import PIPELINE_DIFFERENCE, TraceSearch, search_rows
 
 router = APIRouter()
 LOG = logging.getLogger(__name__)
@@ -143,13 +143,16 @@ async def get_request(
                 request_id,
             )
         rows = await conn.fetch(
-            """SELECT i.run_id,i.status,i.result::text,r.batch_id AS trace_id,f.file_path,tr.rule_id
+            """SELECT i.run_id,i.status,i.result::text,r.batch_id AS trace_id,f.file_path,tr.rule_id,q.confidence AS file_confidence
             FROM agent_request_items i
             LEFT JOIN runs r ON r.id=i.run_id
             LEFT JOIN file_rules f ON f.id=r.pair_id
             LEFT JOIN trace_runs tr ON tr.run_id=r.id AND tr.trace_id=r.batch_id
-            WHERE i.request_id=$1 ORDER BY i.position""",
+            LEFT JOIN questions q ON q.run_id=r.id AND q.stage='file'
+            WHERE i.request_id=$1
+            ORDER BY CASE WHEN $2 THEN q.confidence END DESC NULLS LAST,i.position""",
             request_id,
+            disagreements_only,
         )
     counts = dict.fromkeys(("pending", "completed", "failed", "cancelled"), 0)
     items = []
@@ -256,28 +259,20 @@ class AgentWorker:
         )
         result = await agentic.save_label(conn, run_id, result, started)
         pipeline = await conn.fetchrow(
-            """
-            SELECT r.stage,r.batch_id,p.name AS project,q.decision,ARRAY(
-                SELECT format('%s:%s', j.start_line,j.end_line) FROM questions j
-                WHERE j.run_id=r.id AND j.stage='adjudication' AND j.decision AND q.decision ORDER BY 1
-            ) AS ranges
+            f"""
+            SELECT r.batch_id,p.name AS project,
+                   CASE WHEN r.stage='ready' THEN {PIPELINE_DIFFERENCE} END AS pipeline_disagrees
             FROM runs r JOIN file_rules f ON f.id=r.pair_id JOIN projects p ON p.id=f.project_id
+            JOIN (SELECT $2::jsonb AS ranges) a ON TRUE
             LEFT JOIN questions q ON q.run_id=r.id AND q.stage='file'
             WHERE r.id=$1
             """,
             run_id,
-        )
-        ranges = sorted(
-            f"{region['start']}:{region['end']}" for region in result["ranges"]
+            json.dumps(result["ranges"]),
         )
         return {
             **result,
             "trace_id": pipeline["batch_id"],
             "project": pipeline["project"],
-            "pipeline_disagrees": (
-                result["violates"] != pipeline["decision"]
-                or ranges != pipeline["ranges"]
-            )
-            if pipeline["stage"] == "ready"
-            else None,
+            "pipeline_disagrees": pipeline["pipeline_disagrees"],
         }

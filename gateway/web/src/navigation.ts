@@ -1,6 +1,6 @@
 import {createSerializer, parseAsArrayOf, parseAsInteger, parseAsString, parseAsStringLiteral} from 'nuqs';
 
-export const sectionPaths = {traces: '/traces', projects: '/pipelines', keys: '/api-keys', labelers: '/agentic-labelers', datasets: '/datasets'} as const;
+export const sectionPaths = {traces: '/traces', projects: '/pipelines', keys: '/api-keys', labelers: '/agentic-labelers', datasets: '/datasets', accelerated: '/accelerated-annotation'} as const;
 export type Section = keyof typeof sectionPaths;
 
 export const routes = [
@@ -12,6 +12,7 @@ export const routes = [
   {id: 'models', path: '/pipelines/:pipelineId/models'},
   {id: 'labelers', path: '/agentic-labelers'},
   {id: 'datasets', path: sectionPaths.datasets},
+  {id: 'accelerated', path: sectionPaths.accelerated},
   {id: 'legacy-datasets', path: '/eval-sets'},
   {id: 'keys', path: '/api-keys'},
   {id: 'find', path: '/find-ranges/:runId'},
