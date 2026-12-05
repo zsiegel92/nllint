@@ -1,0 +1,16 @@
+{
+  "$schema": "./schema/nllint.schema.json",
+  "project_id": "nllint",
+  "rule_sets": [
+    {
+      "match": ["**/*.py", "**/*.ts", "**/*.tsx"],
+      "exclude": ["**/*.d.ts"],
+      "warn": { "validate-network-data": 0.8 }
+    },
+    {
+      "match": ["**/*.py", "**/*.ts", "**/*.tsx", "**/*.rs", "**/*.sql", "**/*.sh"],
+      "exclude": ["**/*.d.ts"],
+      "warn": { "no-signpost-comments": 0.8 }
+    }
+  ]
+}
