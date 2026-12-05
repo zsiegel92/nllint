@@ -23,9 +23,11 @@ from .services import ReviewServices, principal_for, request_db, services_for
 from .settings import Settings
 from .trace_search import (
     ANNOTATION_FILTERS,
+    FILTERS,
     RANGE_COUNTS,
     RULE_VERSION_ID,
     SPLIT_SQL,
+    TRACE_SORTS,
     EvalSplit,
     ReviewerOrigin,
     TraceSearch,
@@ -233,7 +235,8 @@ async def rules(
                 WHERE strpos(lower(name),lower($4)) > 0 OR id=ANY($5::text[])
                 OR $4='' OR strpos(lower(path),lower($4)) > 0
                 GROUP BY id,name,path,hash,project
-                ORDER BY id=ANY($5::text[]) DESC,name,path,project,hash LIMIT 60
+                ORDER BY id=ANY($5::text[]) DESC,name,path,project,hash
+                LIMIT 60 + cardinality($5::text[])
             )
             SELECT p.id,p.name,p.path,p.hash,p.project,
                    count(*) FILTER (WHERE q.decision)::int AS file_positives,
@@ -252,6 +255,20 @@ async def rules(
             rule_version,
         )
     return [dict(row) for row in rows]
+
+
+@router.get("/trace-search-options")
+async def trace_search_options():
+    return {
+        "issues": [
+            {"value": name, "label": issue.label, "preferredSort": issue.preferred_sort}
+            for name, issue in FILTERS.items()
+            if name != "all"
+        ],
+        "sorts": [
+            {"value": name, "label": sort.label} for name, sort in TRACE_SORTS.items()
+        ],
+    }
 
 
 @router.get("/traces")

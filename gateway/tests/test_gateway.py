@@ -792,6 +792,49 @@ class GatewayTest(unittest.TestCase):
             self.assertEqual(
                 disagreement["traces"][0]["matching_run_ids"], [first["run_id"]]
             )
+            catalog = self.json(client.get("/api/trace-search-options"))
+            issue_ids = [item["value"] for item in catalog["issues"]]
+            self.assertEqual(
+                issue_ids[:3],
+                ["has-human-annotation", "has-hosted-annotation", "has-mcp-annotation"],
+            )
+            self.assertEqual(
+                issue_ids[-2:],
+                ["mcp-without-human-annotation", "hosted-without-mcp-annotation"],
+            )
+            for issues, match, expected in (
+                (["has-human-annotation"], "all", [second["run_id"]]),
+                (["has-hosted-annotation"], "all", [first["run_id"]]),
+                (["has-mcp-annotation"], "all", [first["run_id"]]),
+                (["mcp-without-human-annotation"], "all", [first["run_id"]]),
+                (["hosted-without-mcp-annotation"], "all", []),
+                (["agent-disagreements", "has-human-annotation"], "all", []),
+                (
+                    ["agent-disagreements", "has-human-annotation"],
+                    "any",
+                    sorted([first["run_id"], second["run_id"]]),
+                ),
+            ):
+                with self.subTest(issues=issues, match=match):
+                    query = {
+                        "trace_id": trace_id,
+                        "issues": issues,
+                        "match": match,
+                        "sort": "confidence-desc",
+                    }
+                    browser = self.json(
+                        client.post("/api/traces/search", headers=UI, json=query)
+                    )
+                    mcp = mcp_tool("search_traces", {"query": query})
+                    self.assertEqual(mcp["more"], browser["more"])
+                    for result in (browser, mcp):
+                        self.assertEqual(
+                            [
+                                (trace["id"], trace["matching_run_ids"])
+                                for trace in result["traces"]
+                            ],
+                            [(trace_id, expected)] if expected else [],
+                        )
             exported = client.get(
                 "/api/export/ranges",
                 params={"trace_id": trace_id, "include_agentic": True},
@@ -931,6 +974,19 @@ class GatewayTest(unittest.TestCase):
                     status["items"][0]["result"]["labeler_identity"]["invoked_via"],
                     "mcp",
                 )
+            hosted_only = mcp_tool(
+                "search_traces",
+                {
+                    "query": {
+                        "trace_id": trace_id,
+                        "issues": ["hosted-without-mcp-annotation"],
+                    }
+                },
+            )
+            self.assertEqual(
+                hosted_only["traces"][0]["matching_run_ids"],
+                sorted([first["run_id"], second["run_id"]]),
+            )
             # Finish an older evaluation after the winning label has been committed.
             winner = status["items"][0]["result"]
             stale = {

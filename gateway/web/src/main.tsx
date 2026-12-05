@@ -2,7 +2,7 @@ import {AlignmentPanel, BuildDataset, Datasets} from './evaluation';
 import {AgentRequestResults, useAgentRequest} from './agentic';
 import {LabelerSettings} from './labeler-settings';
 import {Keys, ModelSettings} from './settings';
-import {sampleQuery, TraceFilters, traceSearchParams} from './trace-filters';
+import {TraceFilters, traceSearchQuery} from './trace-filters';
 import {useCallback, useEffect, useMemo, useState} from 'react';
 import type {FormEvent} from 'react';
 import {createRoot} from 'react-dom/client';
@@ -270,15 +270,15 @@ function Workspace({api, logout, section, project, traceId, models}: {
   if (project) ruleScope.set('project', project);
   if (key) ruleScope.set('key_id', key);
   if (traceId) ruleScope.set('trace_id', traceId);
-  const traceParams = traceSearchParams(scope, query, {limit: pageSize, offset: page * pageSize});
-  const traceRequest = `/traces?${traceParams}`;
+  const search = traceSearchQuery(scope, query);
+  const traceRequest = JSON.stringify({...search, limit: pageSize, offset: page * pageSize});
   const data = tracePage?.path === traceRequest ? tracePage : undefined;
   useEffect(() => {
     if (section !== 'traces') return;
     let mounted = true;
     let timer: number;
     function fetchData() {
-      api.json<{traces: Trace[]; more: boolean}>(traceRequest).then(next => {
+      api.json<{traces: Trace[]; more: boolean}>('/traces/search', 'POST', JSON.parse(traceRequest)).then(next => {
         if (!mounted) return;
         setTracePage({...next, path: traceRequest});
         if (next.traces.some(trace => trace.cells.some(cell => !['ready', 'failed'].includes(cell.stage)))) {
@@ -320,7 +320,7 @@ function Workspace({api, logout, section, project, traceId, models}: {
   }
 
   const traces = data?.traces ?? [];
-  const visibleTrace = traces.find(trace => trace.id === selectedTrace);
+  const visibleTrace = tracePage?.traces.find(trace => trace.id === selectedTrace);
   useEffect(() => {
     if (section !== 'traces' || !selectedTrace || (visibleTrace && !rule)) return;
     let active = true;
@@ -333,8 +333,7 @@ function Workspace({api, logout, section, project, traceId, models}: {
   const agentStatus = useAgentRequest(api, section === 'traces' ? query.agentRequest : null, refresh, setError);
   const agentBusy = submittingRuns !== null || Boolean(query.agentRequest && !agentStatus?.done);
   const selectedLabeler = labelers.find(item => item.id === query.agent) ?? labelers[0];
-  const pageSelection = traces.flatMap(trace => trace.matching_run_ids
-    .filter(id => trace.cells.some(cell => cell.run_id === id)).map(run_id => ({trace_id: trace.id, run_id})));
+  const pageSelection = traces.flatMap(trace => trace.matching_run_ids.map(run_id => ({trace_id: trace.id, run_id})));
   const visibleLabeledRuns = new Set(traces.flatMap(trace => trace.cells)
     .filter(cell => cell.agentic_labels.some(result => result.labeler_id === selectedLabeler?.id)).map(cell => cell.run_id));
   if (agentStatus && agentStatus.labeler_id === selectedLabeler?.id) {
@@ -379,7 +378,7 @@ function Workspace({api, logout, section, project, traceId, models}: {
     setStoppingAgent(false);
     setError('');
     const target = ids ? {run_ids: ids} : {
-      sample: sampleQuery(traceParams, sampleAllOnPage ? undefined : sampleCount),
+      sample: {...search, limit: sampleAllOnPage ? undefined : sampleCount},
       ...(sampleAllOnPage
         ? {sample_trace_ids: traces.map(trace => trace.id)}
         : {sample_priority_trace_ids: traces.map(trace => trace.id)}),
@@ -440,7 +439,7 @@ function Workspace({api, logout, section, project, traceId, models}: {
           {traceId && <Link to={gatewayQuery(tracePath(project), {...query, ...closedReview, page: null})}>← Project traces</Link>}
           <section className="trace-filter-group" aria-label="Trace filters">
             <TraceFilters api={api} query={query} setQuery={setQuery} project={project}
-              projects={projects} keys={keys} labelers={labelers} ruleScope={ruleScope.toString()}/>
+              projects={projects} keys={keys} labelers={labelers} ruleScope={ruleScope.toString()} onError={setError}/>
             {!agentOnly && <TableStages selected={stages} onChange={stages => void setQuery({stages})}/>}
           </section>
           <section className="trace-actions" aria-label="Trace actions">
@@ -509,16 +508,18 @@ function Workspace({api, logout, section, project, traceId, models}: {
             return trace && item.run_id !== null ? gatewayQuery(tracePath(project, traceId), {
               ...query, run: item.run_id, reviewTrace: trace, mode: 'ranges', range: null, syntax: null,
             }) : undefined;
-          }}/> : data ? <Matrix selected={selected} onSelect={toggleItem} agentOnly={agentOnly}
-            compareLink={trace => gatewayQuery(tracePath(trace.project), {pathContains: trace.file_path, key: String(trace.key_id), sort: 'newest'})}
-            agent={{run: ids => void queueAgent(ids), labeler: selectedLabeler, busy: agentBusy, pendingRuns: pendingAgentRuns,
-              labeledRuns: visibleLabeledRuns}} traces={traces} stages={stages} open={open}
-            languages={selectedTrace && language ? {[selectedTrace]: language} : {}}
-            openFile={trace => open(trace, undefined, 'files')}
-            traceLink={trace => gatewayQuery(tracePath(trace.project, trace.id), {...query, ...closedReview, page: null})}
-            selectedRules={rules} onRule={version => void setQuery({
-              rules: rules.includes(version) ? rules.filter(id => id !== version) : [...rules, version], rule: null, page: null,
-            })}/>
+          }}/> : tracePage ? <div inert={!data}>
+            <Matrix selected={selected} onSelect={toggleItem} agentOnly={agentOnly}
+              compareLink={trace => gatewayQuery(tracePath(trace.project), {pathContains: trace.file_path, key: String(trace.key_id), sort: 'newest'})}
+              agent={{run: ids => void queueAgent(ids), labeler: selectedLabeler, busy: agentBusy, pendingRuns: pendingAgentRuns,
+                labeledRuns: visibleLabeledRuns}} traces={tracePage.traces} stages={stages} open={open}
+              languages={selectedTrace && language ? {[selectedTrace]: language} : {}}
+              openFile={trace => open(trace, undefined, 'files')}
+              traceLink={trace => gatewayQuery(tracePath(trace.project, trace.id), {...query, ...closedReview, page: null})}
+              selectedRules={rules} onRule={version => void setQuery({
+                rules: rules.includes(version) ? rules.filter(id => id !== version) : [...rules, version], rule: null, page: null,
+              })}/>
+          </div>
             : <p role="status">Loading traces…</p>}
         </>}
         {section === 'datasets' && <>

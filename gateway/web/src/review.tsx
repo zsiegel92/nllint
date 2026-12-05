@@ -81,9 +81,11 @@ export function Matrix({traces, stages, agentOnly, open, openFile, onRule, langu
   };
   onRule: (version: string) => void; selectedRules: string[];
 }) {
-  const visibleTraces = agentOnly ? traces.map(trace => ({
-    ...trace, cells: trace.cells.filter(cell => cell.agentic_labels.length > 0),
-  })).filter(trace => trace.cells.length > 0) : traces;
+  const visibleTraces = traces.map(trace => {
+    const matching = new Set(trace.matching_run_ids);
+    return {...trace, cells: trace.cells.filter(cell =>
+      matching.has(cell.run_id) && (!agentOnly || cell.agentic_labels.length > 0))};
+  }).filter(trace => trace.cells.length > 0);
   if (!visibleTraces.length) return <div className="empty">
     {agentOnly ? 'No agent results on this page.' : 'No traces match these filters.'}
   </div>;

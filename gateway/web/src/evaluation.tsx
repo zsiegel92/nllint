@@ -6,8 +6,9 @@ import {parseAsInteger, useQueryState} from 'nuqs';
 import {useAgentRequest} from './agentic';
 import type {Api, Labeler, Project} from './api';
 import {Link} from 'react-router';
-import {gatewayQuery, sectionPaths, tracePath} from './navigation';
+import {evaluationSplits, gatewayQuery, sectionPaths, tracePath} from './navigation';
 import {RulePicker} from './rule-picker';
+import {SelectColumn, SelectTable} from './select-table';
 import {TraceSelectionPanel} from './trace-selection';
 import type {TraceSelectionActions} from './trace-selection';
 
@@ -82,8 +83,8 @@ function spans(items: Span[] | null) {
 
 export function Datasets({api, onError}: {api: Api; onError: (message: string) => void}) {
   const [sets, setSets] = useState<EvalSet[]>([]);
-  const [setId, setSetId] = useState('');
-  const [versions, setVersions] = useState<string[]>([]);
+  const [setId, setSetId] = useState<number | null>(null);
+  const [version, setVersion] = useState<string | null>(null);
   const [threshold, setThreshold] = useState('0.8');
   const [score, setScore] = useState<Score>();
   const [baselineScore, setBaselineScore] = useState<Score>();
@@ -96,13 +97,13 @@ export function Datasets({api, onError}: {api: Api; onError: (message: string) =
   }, [api, onError]);
   async function evaluate(event: FormEvent) {
     event.preventDefault();
+    if (setId === null || version === null || busy) return;
     setScore(undefined);
     setBaselineScore(undefined);
     setBusy(true);
     try {
       const path = `/eval-sets/${setId}/score`;
-      const version = versions.at(-1);
-      const baseline = sets.find(item => String(item.id) === setId)?.baseline_rule_version;
+      const baseline = sets.find(item => item.id === setId)?.baseline_rule_version;
       const [candidate, original] = await Promise.all([
         api.json<Score>(path, 'POST', {rule_version: version, threshold: Number(threshold)}),
         baseline && baseline !== version
@@ -128,19 +129,23 @@ export function Datasets({api, onError}: {api: Api; onError: (message: string) =
           aria-label={`Download JSONL for ${item.name}`}><Download size={16} aria-hidden="true"/>Download JSONL</a></td>
       </tr>)}</tbody>
     </table> : <p className="empty">No datasets yet.</p>}
-    {sets.length > 0 && <form className="create-project" onSubmit={evaluate}>
-      <label>Dataset<select value={setId} required onChange={event => {
-        setSetId(event.target.value); setScore(undefined);
-        const baseline = sets.find(item => String(item.id) === event.target.value);
-        setVersions(baseline ? [baseline.baseline_rule_version] : []);
-      }}>
-        <option value="">Choose a dataset</option>
-        {sets.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
-      </select></label>
-      <RulePicker api={api} scope="" selected={versions} onChange={next => {setVersions(next.slice(-1)); setScore(undefined);}}/>
+    {sets.length > 0 && <form className="dataset-score" onSubmit={evaluate}>
+      <SelectTable>
+        <SelectColumn label="Dataset" clearable value={setId} noSelectionOverlayText="Choose a dataset"
+          options={sets.map(item => ({value: item.id, label: item.name}))} disabled={busy}
+          onChange={id => {
+            setSetId(id);
+            setVersion(sets.find(item => item.id === id)?.baseline_rule_version ?? null);
+            setScore(undefined);
+          }}/>
+        <RulePicker api={api} value={version} disabled={busy}
+          onChange={next => {setVersion(next); setScore(undefined);}}/>
+      </SelectTable>
+      <div className="create-project">
       <label>Minimum range confidence<input type="number" min={0} max={1} step={0.01} required
         value={threshold} onChange={event => {setThreshold(event.target.value); setScore(undefined);}}/></label>
-      <button className="primary" disabled={busy || !setId || !versions.length}>Score revision</button>
+      <button className="primary" disabled={busy || setId === null || !version}>Score revision</button>
+      </div>
     </form>}
     {score && <section>
       <h2>File outcomes</h2>
@@ -169,7 +174,7 @@ export function Datasets({api, onError}: {api: Api; onError: (message: string) =
   </>;
 }
 
-const splits = ['train', 'validation', 'test'] as const;
+const splits = evaluationSplits;
 type Split = typeof splits[number];
 type Alignment = {
   ready: boolean; minimum: number; counts: Record<Split, number>;
@@ -227,18 +232,20 @@ export function AlignmentPanel({api, projects, labelers, onError}: {
   const requirement = `Requires ${state?.minimum ?? 10} distinct files with human file decisions per split.`;
   return <section className="human-alignment">
     <h2>Human alignment</h2>
+    <SelectTable>
+      <SelectColumn label="Project" clearable value={project || null} noSelectionOverlayText="All projects" disabled={busy}
+        options={projects.map(item => ({value: item.name, label: item.name}))}
+        onChange={next => setProject(next ?? '')}/>
+      <SelectColumn label="Evaluation split" value={split} disabled={busy}
+        options={splits.map(value => ({value, label: value[0].toUpperCase() + value.slice(1)}))}
+        onChange={next => {setSplit(next); setMeasured(undefined);}}/>
+      {labelerId === undefined ? <SelectColumn<number> label="Hosted labeler" clearable value={null}
+        options={[]} disabled onChange={() => {}} emptyText="No labelers"/> :
+        <SelectColumn label="Hosted labeler" value={labelerId} disabled={busy}
+          options={labelers.map(item => ({value: item.id, label: item.name, detail: item.model}))}
+          onChange={next => {setLabeler(next); setMeasured(undefined);}}/>}
+    </SelectTable>
     <div className="filters">
-      <label>Project<select disabled={busy} value={project} onChange={event => setProject(event.target.value)}>
-        <option value="">All projects</option>
-        {projects.map(item => <option key={item.id} value={item.name}>{item.name}</option>)}
-      </select></label>
-      <label>Split<select disabled={busy} value={split} onChange={event => {setSplit(event.target.value as Split); setMeasured(undefined);}}>
-        {splits.map(item => <option key={item}>{item}</option>)}
-      </select></label>
-      <label>Hosted labeler<select disabled={busy || !labelers.length} value={labelerId ?? ''} onChange={event => {setLabeler(Number(event.target.value)); setMeasured(undefined);}}>
-        {!labelers.length && <option value="">No labelers</option>}
-        {labelers.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
-      </select></label>
       <label title="Minimum pipeline range confidence">Finding threshold<input type="number" min={0} max={1} step="any" disabled={busy}
         value={Number.isNaN(threshold) ? '' : threshold} onChange={event => {setThreshold(event.target.valueAsNumber); setMeasured(undefined);}}/></label>
     </div>

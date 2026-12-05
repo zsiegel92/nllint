@@ -1,5 +1,6 @@
 """Composable trace selection for the control plane, MCP, and agent context tools."""
 
+from dataclasses import dataclass
 from typing import Literal
 
 from fastapi import HTTPException
@@ -32,14 +33,34 @@ CROSS JOIN LATERAL (
          WHERE a.run_id=r.id AND a.stage='adjudication' AND a.decision) AS adjudicated_positives
 ) counts
 """
+
+
+@dataclass(frozen=True)
+class SearchSort:
+    label: str
+    order_by: str
+
+
 TRACE_SORTS = {
-    "active": "scored.review_priority DESC NULLS LAST, scored.confidence_min ASC NULLS LAST, t.created_at DESC, t.id",
-    "relevance": "scored.score DESC, t.created_at DESC, t.id",
-    "newest": "t.created_at DESC, t.id",
-    "confidence-asc": "scored.confidence_min ASC NULLS LAST, t.created_at DESC, t.id",
-    "confidence-desc": "scored.confidence_max DESC NULLS LAST, t.created_at DESC, t.id",
-    "path": "t.file_path, t.created_at DESC, t.id",
-    "disagreement": "scored.disagreements DESC, scored.confidence_max DESC NULLS LAST, t.created_at DESC, t.id",
+    "active": SearchSort(
+        "Review priority",
+        "scored.review_priority DESC NULLS LAST, scored.confidence_min ASC NULLS LAST, t.created_at DESC, t.id",
+    ),
+    "relevance": SearchSort("Relevance", "scored.score DESC, t.created_at DESC, t.id"),
+    "disagreement": SearchSort(
+        "Most disagreeing rules",
+        "scored.disagreements DESC, scored.confidence_max DESC NULLS LAST, t.created_at DESC, t.id",
+    ),
+    "newest": SearchSort("Newest", "t.created_at DESC, t.id"),
+    "confidence-asc": SearchSort(
+        "Lowest file-check confidence",
+        "scored.confidence_min ASC NULLS LAST, t.created_at DESC, t.id",
+    ),
+    "confidence-desc": SearchSort(
+        "Highest file-check confidence",
+        "scored.confidence_max DESC NULLS LAST, t.created_at DESC, t.id",
+    ),
+    "path": SearchSort("File path", "t.file_path, t.created_at DESC, t.id"),
 }
 
 
@@ -72,7 +93,7 @@ AGENT_PIPELINE_DIFFERENCE = """
 def review_priority():
     def has_conflict(reviewer):
         return " OR ".join(
-            f"({FILTERS[issue].replace('options.reviewer_origin', reviewer)})"
+            f"({FILTERS[issue].predicate.replace('options.reviewer_origin', reviewer)})"
             for issue in ("disagreements", "agent-review-disagreements")
         )
 
@@ -87,43 +108,108 @@ def review_priority():
             (SELECT max((a.labeler_identity->>'confidence')::double precision)
              FROM range_annotations a WHERE a.pair_id=f.id AND a.labeler_identity->>'type'='BOT'), 0
         )
-        WHEN ({FILTERS["agent-disagreements"]}) THEN 2 + coalesce((
+        WHEN ({FILTERS["agent-disagreements"].predicate}) THEN 2 + coalesce((
             SELECT max((a.labeler_identity->>'confidence')::double precision) * 0.9
             FROM agentic_labels a WHERE a.run_id=r.id AND ({AGENT_PIPELINE_DIFFERENCE})
         ),0)
-        WHEN ({FILTERS["agent-agent-disagreements"]}) THEN 2
+        WHEN ({FILTERS["agent-agent-disagreements"].predicate}) THEN 2
         WHEN q.confidence IS NOT NULL THEN 1 - q.confidence
         ELSE 0 END"""
 
 
+def has_annotation(identity_predicate: str) -> str:
+    return f"""(
+        (f.file_label IS NOT NULL AND coalesce(({identity_predicate.format(identity="f.labeler_identity")}), false))
+        OR EXISTS (SELECT 1 FROM range_annotations a WHERE a.pair_id=f.id
+            AND ({identity_predicate.format(identity="a.labeler_identity")}))
+    )"""
+
+
+HAS_HUMAN = has_annotation("{identity}->>'type'='HUMAN'")
+HAS_MCP = has_annotation("{identity}->>'origin'='mcp'")
+HAS_HOSTED = "EXISTS (SELECT 1 FROM agentic_labels a WHERE a.run_id=r.id)"
+
+
+@dataclass(frozen=True)
+class IssueFilter:
+    label: str
+    predicate: str
+    annotations: bool = False
+    preferred_sort: str = "relevance"
+
+
 FILTERS = {
-    "all": "TRUE",
-    "file-range-positives": """q.decision AND EXISTS (
+    "all": IssueFilter("All traces", "TRUE"),
+    "has-human-annotation": IssueFilter(
+        "Has human annotation", HAS_HUMAN, annotations=True
+    ),
+    "has-hosted-annotation": IssueFilter(
+        "Has hosted agent annotation", HAS_HOSTED, annotations=True
+    ),
+    "has-mcp-annotation": IssueFilter("Has MCP annotation", HAS_MCP, annotations=True),
+    "file-range-positives": IssueFilter(
+        "File flagged, ranges suggested",
+        """q.decision AND EXISTS (
         SELECT 1 FROM range_candidates c WHERE c.run_id=r.id)""",
-    "adjudicated-positives": """EXISTS (
+    ),
+    "adjudicated-positives": IssueFilter(
+        "Pipeline confirmed a range",
+        """EXISTS (
         SELECT 1 FROM questions a WHERE a.run_id=r.id AND a.stage='adjudication' AND a.decision)""",
-    "no-ranges": """q.decision AND r.stage='ready'
+    ),
+    "no-ranges": IssueFilter(
+        "File flagged, no ranges found",
+        """q.decision AND r.stage='ready'
         AND NOT EXISTS (SELECT 1 FROM range_candidates c WHERE c.run_id=r.id)""",
-    "all-rejected": """q.decision AND r.stage='ready'
+    ),
+    "all-rejected": IssueFilter(
+        "File flagged, all ranges rejected",
+        """q.decision AND r.stage='ready'
         AND EXISTS (SELECT 1 FROM range_candidates c WHERE c.run_id=r.id)
         AND NOT EXISTS (SELECT 1 FROM questions a WHERE a.run_id=r.id AND a.stage='adjudication' AND a.decision)""",
-    "disagreements": f"""(q.decision IS NOT NULL AND f.file_label <> q.decision
+    ),
+    "disagreements": IssueFilter(
+        "Annotation disagrees with pipeline",
+        f"""(q.decision IS NOT NULL AND f.file_label <> q.decision
         AND {reviewer_matches("f.labeler_identity")}) OR EXISTS (
         SELECT 1 FROM range_annotations a LEFT JOIN questions j
         ON j.run_id=r.id AND j.stage='adjudication' AND j.start_line=a.start_line AND j.end_line=a.end_line
         WHERE a.pair_id=f.id AND {reviewer_matches("a.labeler_identity")} AND (a.decision <> j.decision OR (a.decision AND j.run_id IS NULL)))""",
-    "rejected-candidates": """EXISTS (SELECT 1 FROM questions a
+        annotations=True,
+    ),
+    "rejected-candidates": IssueFilter(
+        "Rejected candidates",
+        """EXISTS (SELECT 1 FROM questions a
         WHERE a.run_id=r.id AND a.stage='adjudication' AND NOT a.decision)""",
-    "unreviewed": """(f.file_label IS NULL AND q.decision IS NOT NULL) OR EXISTS (
+    ),
+    "unreviewed": IssueFilter(
+        "Decisions awaiting review",
+        """(f.file_label IS NULL AND q.decision IS NOT NULL) OR EXISTS (
         SELECT 1 FROM questions a WHERE a.run_id=r.id AND a.stage='adjudication' AND NOT EXISTS (
             SELECT 1 FROM range_annotations l WHERE l.pair_id=f.id
             AND (l.start_line,l.end_line)=(a.start_line,a.end_line)))""",
-    "failed": "r.stage='failed'",
-    "low-confidence": "q.confidence <= 0.65",
-    "agent-disagreements": f"""r.stage='ready' AND EXISTS (
+        annotations=True,
+    ),
+    "failed": IssueFilter(
+        "Processing failed",
+        "r.stage='failed'",
+    ),
+    "low-confidence": IssueFilter(
+        "Low file-check confidence",
+        "q.confidence <= 0.65",
+        preferred_sort="confidence-asc",
+    ),
+    "agent-disagreements": IssueFilter(
+        "Agent and pipeline disagree",
+        f"""r.stage='ready' AND EXISTS (
         SELECT 1 FROM agentic_labels a WHERE a.run_id=r.id AND ({AGENT_PIPELINE_DIFFERENCE})
     )""",
-    "agent-review-disagreements": f"""EXISTS (
+        annotations=True,
+        preferred_sort="confidence-desc",
+    ),
+    "agent-review-disagreements": IssueFilter(
+        "Agent and annotation disagree",
+        f"""EXISTS (
         SELECT 1 FROM agentic_labels a WHERE a.run_id=r.id
         AND (options.agent_id IS NULL OR a.labeler_id=options.agent_id) AND (
             (f.file_label IS NOT NULL AND f.file_label <> (jsonb_array_length(a.ranges)>0)
@@ -132,16 +218,37 @@ FILTERS = {
                 AND {reviewer_matches("l.labeler_identity")} AND l.decision <> (a.ranges @> jsonb_build_array(
                     jsonb_build_object('start',l.start_line,'end',l.end_line))))
         ))""",
-    "agent-agent-disagreements": """EXISTS (
+        annotations=True,
+        preferred_sort="disagreement",
+    ),
+    "agent-agent-disagreements": IssueFilter(
+        "Two agents disagree",
+        """EXISTS (
         SELECT 1 FROM agentic_labels a
         JOIN agentic_labels b ON a.run_id=b.run_id AND a.labeler_id<>b.labeler_id
         WHERE a.run_id=r.id AND a.ranges<>b.ranges
         AND (options.agent_id IS NULL OR a.labeler_id=options.agent_id)
         AND (options.peer_id IS NULL OR b.labeler_id=options.peer_id))""",
-    "agent-unlabeled": """NOT EXISTS (SELECT 1 FROM agentic_labels a WHERE a.run_id=r.id
+        annotations=True,
+        preferred_sort="disagreement",
+    ),
+    "agent-unlabeled": IssueFilter(
+        "Agent result missing",
+        """NOT EXISTS (SELECT 1 FROM agentic_labels a WHERE a.run_id=r.id
         AND (options.agent_id IS NULL OR a.labeler_id=options.agent_id))""",
+        annotations=True,
+    ),
+    "mcp-without-human-annotation": IssueFilter(
+        "MCP but no human annotation",
+        f"{HAS_MCP} AND NOT {HAS_HUMAN}",
+        annotations=True,
+    ),
+    "hosted-without-mcp-annotation": IssueFilter(
+        "Hosted but no MCP annotation",
+        f"{HAS_HOSTED} AND NOT {HAS_MCP}",
+        annotations=True,
+    ),
 }
-
 
 TraceSort = Literal[
     "relevance",
@@ -152,15 +259,7 @@ TraceSort = Literal[
     "disagreement",
     "active",
 ]
-ANNOTATION_FILTERS = {
-    "disagreements",
-    "unreviewed",
-    "agent-disagreements",
-    "agent-review-disagreements",
-    "agent-unlabeled",
-    "agent-agent-disagreements",
-}
-
+ANNOTATION_FILTERS = {name for name, issue in FILTERS.items() if issue.annotations}
 
 EvalSplit = Literal["train", "validation", "test"]
 ReviewerOrigin = Literal["human", "webapp", "ide", "api", "mcp", "cli", "legacy"]
@@ -207,7 +306,7 @@ class TraceSearch(Strict):
     )
     issues: list[str] = Field(
         default_factory=list,
-        max_length=12,
+        max_length=len(FILTERS),
         description="Issue filters to apply to runs. Supported values are "
         + ", ".join(FILTERS)
         + ".",
@@ -259,7 +358,10 @@ async def search_rows(
     if any(issue not in allowed for issue in search.issues):
         raise HTTPException(400, "Unknown or unavailable issue filter")
     joiner = " AND " if search.match == "all" else " OR "
-    predicate = joiner.join(f"({FILTERS[issue]})" for issue in search.issues) or "TRUE"
+    predicate = (
+        joiner.join(f"({FILTERS[issue].predicate})" for issue in search.issues)
+        or "TRUE"
+    )
     rule_match = f"{RULE_VERSION_ID}=ANY($7::text[])"
     if search.positive_rule_versions_only:
         rule_match = f"q.decision AND ({rule_match})"
@@ -267,7 +369,7 @@ async def search_rows(
         "FALSE"
         if pipeline_only or search.sort != "disagreement"
         else " OR ".join(
-            f"({FILTERS[name]})"
+            f"({FILTERS[name].predicate})"
             for name in (
                 "disagreements",
                 "agent-disagreements",
@@ -319,7 +421,7 @@ async def search_rows(
         WHERE ($1::bigint IS NULL OR t.key_id=$1) AND ($2::text IS NULL OR p.name=$2)
         AND ($3::text IS NULL OR t.id=$3) AND scored.matching_run_ids IS NOT NULL
         AND ($8::text IS NULL OR strpos(lower(t.file_path),lower($8))>0)
-        ORDER BY {TRACE_SORTS[search.sort]} LIMIT $5 OFFSET $6
+        ORDER BY {TRACE_SORTS[search.sort].order_by} LIMIT $5 OFFSET $6
         """
     args = (
         search.key_id,

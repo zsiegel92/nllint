@@ -27,37 +27,24 @@ export const modelsPath = (projectId: number | string) => `/pipelines/${projectI
 export const findRangesPath = (runId: number | string) => `/find-ranges/${runId}`;
 export const modes = ['files', 'ranges', 'adjudication'] as const;
 export const reviewModes = ['files', 'ranges'] as const;
-export const issueLabels = {
-  all: 'All traces',
-  'file-range-positives': 'File flagged, ranges suggested',
-  'adjudicated-positives': 'Pipeline confirmed a range',
-  'no-ranges': 'File flagged, no ranges found',
-  'all-rejected': 'File flagged, all ranges rejected',
-  disagreements: 'Annotation disagrees with pipeline',
-  'rejected-candidates': 'Rejected candidates',
-  unreviewed: 'Decisions awaiting review',
-  'low-confidence': 'Low file-check confidence',
-  'agent-disagreements': 'Agent and pipeline disagree',
-  'agent-review-disagreements': 'Agent and annotation disagree',
-  'agent-agent-disagreements': 'Two agents disagree',
-  'agent-unlabeled': 'Agent result missing',
-  failed: 'Processing failed',
-};
+export const traceSorts = ['relevance', 'newest', 'confidence-asc', 'confidence-desc', 'path', 'disagreement', 'active'] as const;
+export const evaluationSplits = ['train', 'validation', 'test'] as const;
 
 export const navigation = {
   mode: parseAsStringLiteral(reviewModes).withDefault('files'),
   stages: parseAsArrayOf(parseAsStringLiteral(modes)).withDefault([...modes]),
-  issue: parseAsStringLiteral(Object.keys(issueLabels)).withDefault('all'),
+  issues: parseAsArrayOf(parseAsString).withDefault([]),
+  issue: parseAsString.withDefault('all'),
   key: parseAsString.withDefault(''),
   rule: parseAsString.withDefault(''),
   rules: parseAsArrayOf(parseAsString).withDefault([]),
-  sort: parseAsStringLiteral(['relevance', 'newest', 'confidence-asc', 'confidence-desc', 'path', 'disagreement', 'active']).withDefault('relevance'),
+  sort: parseAsStringLiteral(traceSorts).withDefault('relevance'),
   agent: parseAsInteger,
   agentRequest: parseAsInteger,
   filterAgent: parseAsInteger,
   peerAgent: parseAsInteger,
   reviewerOrigin: parseAsString.withDefault(''),
-  split: parseAsStringLiteral(['train', 'validation', 'test']),
+  split: parseAsStringLiteral(evaluationSplits),
   pathContains: parseAsString.withDefault(''),
   sourceContains: parseAsString.withDefault(''),
   minConfidence: parseAsString.withDefault(''),
