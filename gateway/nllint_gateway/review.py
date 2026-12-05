@@ -968,7 +968,11 @@ async def write_range_annotation(
         )
         if body.end > len(source_lines(source)):
             raise HTTPException(422, "Range is outside the file")
-        if kind == "BOT" or body.expected_mcp_decision is not None:
+        if (
+            kind == "BOT"
+            or body.require_unannotated
+            or body.expected_mcp_decision is not None
+        ):
             existing = await conn.fetchrow(
                 """
                 SELECT decision,labeler_identity FROM range_annotations
@@ -983,6 +987,10 @@ async def write_range_annotation(
                 existing["decision"] if existing else None,
                 existing["labeler_identity"] if existing else None,
             )
+            if body.require_unannotated and existing is not None:
+                raise HTTPException(
+                    409, "The range was annotated. Refresh the review queue."
+                )
             if kind == "BOT" and existing is not None:
                 protect_annotation(existing["labeler_identity"])
         if body.decision is None:

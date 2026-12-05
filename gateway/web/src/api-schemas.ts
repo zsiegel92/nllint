@@ -104,9 +104,9 @@ export const annotationHistorySchema = z.object({
 export const candidatePageSchema = z.object({
   candidates: z.array(z.object({
     trace_id: z.string(), file_path: z.string(), project: z.string(), rule_id: z.string(), run_id: id, pair_id: id,
-    file_confidence: confidence, start_line: line.nullable(), end_line: line.nullable(),
-    mcp_decision: z.boolean(), pipeline_decision: z.boolean(), hosted_decision: labelSchema,
-    hosted_labeler_name: z.string().nullable(), disagreement: z.enum(['both', 'pipeline-only', 'hosted-only']),
+    file_confidence: confidence, start_line: line, end_line: line,
+    mcp_decision: labelSchema, pipeline_decision: z.boolean(), hosted_decision: labelSchema,
+    hosted_labeler_id: id.nullable(), hosted_labeler_name: z.string().nullable(), disagreement: z.enum(['both', 'mcp-only', 'hosted-only']),
   })),
   more: z.boolean(),
 });

@@ -144,6 +144,9 @@ class FileAnnotation(Attribution):
 
 
 class RangeAnnotation(LineRange, Attribution):
+    require_unannotated: bool = Field(
+        default=False, description="Require that the range has no current annotation."
+    )
     decision: bool | None = Field(
         description="True confirms the range, false marks it as no violation, and null clears the annotation.",
     )

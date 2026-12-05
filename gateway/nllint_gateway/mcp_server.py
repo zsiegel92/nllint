@@ -62,12 +62,12 @@ def make_mcp(services: review.ReviewServices):
     async def accelerated_annotation_candidates(
         query: AcceleratedSearch, ctx: Context
     ) -> dict[str, Any]:
-        """Find hosted/pipeline disagreements awaiting an MCP review, highest pipeline confidence first.
+        """Find ranges where the hosted reviewer disagrees with the pipeline, highest file-check confidence first.
 
         Queue a low-confidence sample with request_agent_annotations, poll agent_annotation_request,
         then pass the request_id here or search across completed results by project and labeler.
-        Use read_run on each run_id for source, rule and ranges before calling annotate_file or
-        annotate_range with the pair_id. Then use reviewer="human" with the project to preview
+        Use read_run on each run_id for source, rule and ranges before calling annotate_range
+        with the pair_id and candidate bounds. Then use reviewer="human" with the project to preview
         the human disagreement queue. Share human_review_url to open that project's full queue.
         """
         result = await review.find_accelerated(query, principal(ctx), services)

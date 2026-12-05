@@ -1453,12 +1453,22 @@ class GatewayTest(unittest.TestCase):
             _, batch, state, instructions, stage, metadata, route, *, audit=None
         ):
             return {
-                key: (False, confidence[metadata["file"]], route["model"])
+                key: (
+                    metadata["file"] in ("mid.py", "high.py"),
+                    confidence[metadata["file"]],
+                    route["model"],
+                )
                 for key in instructions
             }
 
+        async def candidates(_, batch, pair, route, *, audit=None):
+            return [LineRange(start=2, end=2)], route["model"]
+
         traces = {}
-        with patch.object(Providers, "decisions", decisions):
+        with (
+            patch.object(Providers, "decisions", decisions),
+            patch.object(Providers, "candidates", candidates),
+        ):
             for index, path in enumerate(confidence):
                 trace_id = self.submit(
                     client,
@@ -1531,17 +1541,26 @@ class GatewayTest(unittest.TestCase):
         result = mcp_tool(tool, {"query": {**query, "limit": 1}})
         self.assertTrue(result["more"])
         self.assertEqual(result["candidates"][0]["file_path"], "mid.py")
+        self.assertEqual(result["candidates"][0]["start_line"], 1)
         self.assertEqual(
-            mcp_tool(tool, {"query": {**query, "limit": 1, "offset": 1}})["candidates"][
+            [
+                row["start_line"]
+                for row in mcp_tool(tool, {"query": query})["candidates"]
+            ],
+            [1, 2, 1],
+        )
+        self.assertEqual(
+            mcp_tool(tool, {"query": {**query, "limit": 1, "offset": 2}})["candidates"][
                 0
             ]["file_path"],
             "low.py",
         )
 
         for path, line, decision in (
+            ("low.py", 1, True),
             ("low.py", 2, True),
             ("mid.py", 1, False),
-            ("high.py", 2, True),
+            ("high.py", 2, False),
         ):
             mcp_tool(
                 "annotate_range",
@@ -1552,7 +1571,11 @@ class GatewayTest(unittest.TestCase):
                     "decision": decision,
                 },
             )
-        self.assertEqual(mcp_tool(tool, {"query": query})["candidates"], [])
+        remaining = mcp_tool(tool, {"query": query})["candidates"]
+        self.assertEqual(
+            [(row["file_path"], row["start_line"]) for row in remaining],
+            [("mid.py", 2)],
+        )
 
         human = {"project": project, "reviewer": "human"}
         path = "/accelerated-annotation/search"
@@ -1572,9 +1595,11 @@ class GatewayTest(unittest.TestCase):
                 for row in browser["candidates"]
             ],
             [
-                ("low.py", "both", 2),
-                ("high.py", "pipeline-only", 2),
+                ("low.py", "both", 1),
+                ("high.py", "mcp-only", 2),
+                ("low.py", "mcp-only", 2),
                 ("mid.py", "hosted-only", 1),
+                ("mid.py", "hosted-only", 2),
             ],
         )
         self.assertEqual(
@@ -1591,11 +1616,11 @@ class GatewayTest(unittest.TestCase):
                     },
                 )["candidates"]
             ],
-            ["mid.py", "low.py"],
+            ["mid.py", "mid.py", "low.py", "low.py"],
         )
         pair_id = traces["low.py"]["pair_id"]
         annotation = f"/api/pairs/{pair_id}/range"
-        body = {"start": 2, "end": 2, "decision": False, "expected_mcp_decision": True}
+        body = {"start": 1, "end": 1, "decision": False, "expected_mcp_decision": True}
         self.json(client.put(annotation, headers=UI, json=body))
         self.assertEqual(client.put(annotation, headers=UI, json=body).status_code, 409)
         self.assertEqual(
@@ -1603,33 +1628,41 @@ class GatewayTest(unittest.TestCase):
             [],
         )
 
+        mid = traces["mid.py"]
+        hosted_only = next(
+            row
+            for row in browser["candidates"]
+            if row["run_id"] == mid["run_id"] and row["start_line"] == 2
+        )
+        self.assertIsNone(hosted_only["mcp_decision"])
+        self.assertTrue(hosted_only["pipeline_decision"])
+        self.assertFalse(hosted_only["hosted_decision"])
+        hosted_annotation = f"/api/pairs/{mid['pair_id']}/range"
+        body = {"start": 2, "end": 2, "decision": False, "require_unannotated": True}
+        self.json(client.put(hosted_annotation, headers=UI, json=body))
+        self.assertEqual(
+            client.put(hosted_annotation, headers=UI, json=body).status_code, 409
+        )
+        self.assertEqual(mcp_tool(tool, {"query": query})["candidates"], [])
+
         high = traces["high.py"]
         mcp_tool(
             "annotate_file",
             {
                 "pair_id": high["pair_id"],
                 "run_id": high["run_id"],
-                "decision": True,
+                "decision": False,
             },
         )
-        file_candidate = next(
-            row
-            for row in mcp_tool(tool, {"query": human})["candidates"]
-            if row["start_line"] is None
-        )
-        self.assertEqual(file_candidate["disagreement"], "pipeline-only")
-        self.assertEqual(file_candidate["pair_id"], high["pair_id"])
-        file_path = f"/api/pairs/{high['pair_id']}/file"
-        self.json(
-            client.put(
-                file_path,
-                headers=UI,
-                json={
-                    "run_id": high["run_id"],
-                    "decision": False,
-                    "expected_mcp_decision": True,
-                },
-            )
+        rows = mcp_tool(tool, {"query": human})["candidates"]
+        self.assertTrue(all(row["start_line"] is not None for row in rows))
+        self.assertEqual(
+            [
+                (row["start_line"], row["pipeline_decision"], row["mcp_decision"])
+                for row in rows
+                if row["pair_id"] == high["pair_id"]
+            ],
+            [(2, True, False)],
         )
 
     def check_human_alignment(self, client, key, labeler_id, rule, mcp_tool):

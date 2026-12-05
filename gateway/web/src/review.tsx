@@ -1,10 +1,10 @@
-import {annotationHistorySchema, historySchema, providerHistorySchema, runSchema, sourceSchema} from './api-schemas';
+import {annotationHistorySchema, historySchema, providerHistorySchema, sourceSchema} from './api-schemas';
 import {AgentResults} from './agentic';
 import {useEffect, useMemo, useState} from 'react';
 import * as ToggleGroup from '@radix-ui/react-toggle-group';
 import {Eye, FilePenLine, Pencil} from 'lucide-react';
 import {Link} from 'react-router';
-import {CodeBlock, highlightLines, languageForPath} from './code';
+import {CodeBlock, languageForPath, RuleDefinition} from './code';
 import type {Language} from './code';
 import {Disclosure} from './disclosure';
 import {findRangesPath, rangeParam} from './navigation';
@@ -12,9 +12,10 @@ import {ReviewStages} from './stage-selector';
 import {TraceSelectionToggle} from './trace-selection';
 import {TooltipButton} from './tooltip-button';
 import {AnnotationVerdict, LabelButtons, RangeLink, rangeStatus, SourceReview} from './source-review';
+import {useReviewRun} from './use-review-run';
 import type {SaveRange} from './source-review';
 import {Api, attribution, label, probability} from './api';
-import type {AnnotationEvent, Cell, History, Label, Labeler, Mode, ProviderHistory, Range, ReviewMode, Run, Trace, TraceSelection} from './api';
+import type {AnnotationEvent, Cell, History, Label, Labeler, Mode, ProviderHistory, Range, ReviewMode, Trace, TraceSelection} from './api';
 
 function Verdict({decision, confidence}: {decision: Label; confidence?: number | null}) {
   return <span className={`badge ${decision === null ? 'neutral' : decision ? 'violation' : 'clear'}`}>
@@ -177,21 +178,18 @@ function ProviderRequestList({history}: {history: ProviderHistory}) {
 const ruleDetailLabels = {definition: 'Rule', history: 'Rule history', provider: 'Provider requests', annotations: 'Annotation history'} as const;
 type RuleDetail = keyof typeof ruleDetailLabels;
 
-function RuleDetails({api, trace, cell, tab, refresh}: {api: Api; trace: Trace; cell: Cell; tab: RuleDetail; refresh: () => void}) {
-  const [run, setRun] = useState<Run>();
+function RuleDetails({api, trace, cell, tab, refresh, loadedRun}: {
+  api: Api; trace: Trace; cell: Cell; tab: RuleDetail; refresh: () => void;
+  loadedRun?: ReturnType<typeof useReviewRun>;
+}) {
+  const wantsRun = tab === 'definition' || tab === 'provider';
+  const fetchedRun = useReviewRun(api, wantsRun && !loadedRun ? cell.run_id : undefined);
+  const {run, error: runError} = loadedRun ?? fetchedRun;
   const [error, setError] = useState('');
   const [history, setHistory] = useState<History[]>();
   const [provider, setProvider] = useState<ProviderHistory>();
   const [events, setEvents] = useState<{events: AnnotationEvent[]; more: boolean}>();
   const [eventPage, setEventPage] = useState(0);
-  useEffect(() => {
-    if (tab === 'history' || tab === 'annotations') return;
-    let active = true;
-    api.json(`/runs/${cell.run_id}`, runSchema).then(result => {if (active) setRun(result);})
-      .catch(error => {if (active) setError(error.message);});
-    return () => {active = false;};
-  }, [api, cell.run_id, tab]);
-
   useEffect(() => {
     let active = true;
     if (tab === 'history') {
@@ -213,10 +211,10 @@ function RuleDetails({api, trace, cell, tab, refresh}: {api: Api; trace: Trace; 
   const otherVersions = history?.filter(item => item.rule_hash !== cell.rule_hash);
   return <div className="rule-card-content">
     {tab === 'provider' && run?.langfuse_url && <a href={run.langfuse_url} target="_blank" rel="noreferrer">Langfuse ↗</a>}
-    {error && <p role="alert" className="error">{error}</p>}
+    {(error || (wantsRun && !loadedRun && runError)) && <p role="alert" className="error">{error || runError}</p>}
     {cell.stage === 'failed' && <div className="error">Processing failed{cell.error ? ` · ${cell.error}` : ''}. <button type="button"
       onClick={() => api.request(`/runs/${cell.run_id}/retry`, 'POST').then(refresh).catch(error => setError(error.message))}>Retry</button></div>}
-    {tab === 'definition' && (run ? <CodeBlock source={run.rule} language="markdown"/> : <p role="status">Loading rule…</p>)}
+    {tab === 'definition' && (run ? <RuleDefinition rule={run.rule}/> : !runError && <p role="status">Loading rule…</p>)}
     {tab === 'history' && (otherVersions ? (otherVersions.length > 0
       ? otherVersions.map(item => <Disclosure key={`${item.project}-${item.rule_hash}`}
         label={`${item.project} · ${new Date(item.first_seen).toLocaleDateString()} · ${item.rule_hash.slice(0, 8)}`}>
@@ -235,9 +233,10 @@ function RuleDetails({api, trace, cell, tab, refresh}: {api: Api; trace: Trace; 
   </div>;
 }
 
-function RuleCard({api, trace, cell, focused, canAnnotate, saveFile, busy, refresh}: {
+function RuleCard({api, trace, cell, focused, canAnnotate, saveFile, busy, refresh, loadedRun}: {
   api: Api; trace: Trace; cell: Cell; focused: boolean; canAnnotate: boolean;
   saveFile: SetFileLabel; busy: boolean; refresh: () => void;
+  loadedRun?: ReturnType<typeof useReviewRun>;
 }) {
   const [tab, setTab] = useState<RuleDetail | ''>(focused ? 'definition' : '');
   return <section className="review-rule">
@@ -256,7 +255,7 @@ function RuleCard({api, trace, cell, focused, canAnnotate, saveFile, busy, refre
     </div>
     {canAnnotate && <FileFollowup cell={cell} save={saveFile} busy={busy}/>}
     <AgentResults cell={cell}/>
-    {tab && <RuleDetails key={tab} api={api} trace={trace} cell={cell} tab={tab} refresh={refresh}/>}
+    {tab && <RuleDetails key={tab} api={api} trace={trace} cell={cell} tab={tab} refresh={refresh} loadedRun={loadedRun}/>}
   </section>;
 }
 
@@ -267,18 +266,21 @@ export function ReviewPanel({api, trace, cell, mode, close, refresh, saveFile, s
   onMode: (mode: ReviewMode) => void; selectedRange: string | null; onRange: (range: Range) => void;
   onAllRules: () => void;
 }) {
-  const [source, setSource] = useState<string>();
-  const [error, setError] = useState('');
+  const [traceSource, setTraceSource] = useState<string>();
+  const [traceSourceError, setTraceSourceError] = useState('');
+  const loadedRun = useReviewRun(api, cell?.run_id);
+  const source = cell ? loadedRun.run?.source : traceSource;
+  const error = cell ? loadedRun.error : traceSourceError;
   const cells = useMemo(() => cell ? [cell] : trace.cells, [cell, trace.cells]);
-  const lines = useMemo(() => highlightLines(source ?? '', language), [source, language]);
 
   useEffect(() => {
+    if (cell) return;
     let active = true;
     api.json(`/traces/${encodeURIComponent(trace.id)}/source`, sourceSchema)
-      .then(result => {if (active) setSource(result.source);})
-      .catch(error => {if (active) setError(error.message);});
+      .then(result => {if (active) setTraceSource(result.source);})
+      .catch(error => {if (active) setTraceSourceError(error.message);});
     return () => {active = false;};
-  }, [api, trace.id]);
+  }, [api, cell?.run_id, trace.id]);
 
   return <aside className="review-panel" aria-label="Review">
     <div className="panel-heading">
@@ -291,13 +293,13 @@ export function ReviewPanel({api, trace, cell, mode, close, refresh, saveFile, s
     </div>
     {error && <p role="alert" className="error">{error}</p>}
     {source === undefined && !error && <p role="status">Loading source…</p>}
-    {source !== undefined && <SourceReview key={mode} title={trace.file_path} lines={lines}
+    {source !== undefined && <SourceReview key={mode} title={trace.file_path} sourceText={source} scrollAtRegionOnOpen
       cells={mode === 'ranges' ? cells : []} language={language} onLanguage={onLanguage}
       focus={mode === 'ranges' && cell ? selectedRange ?? undefined : undefined}
-      onFocus={cell && mode === 'ranges' ? onRange : undefined} save={mode === 'ranges' ? saveRange : undefined} busy={busy}/>}
+      onFocus={cell && mode === 'ranges' ? onRange : undefined} save={saveRange} canEdit={mode === 'ranges'} busy={busy}/>}
     {mode === 'ranges' && cells.every(item => !item.ranges.length && !item.agentic_labels.some(agent => agent.ranges.length)) &&
       <p className="muted">{cells.some(item => item.stage !== 'ready' && item.stage !== 'failed') ? 'Ranges are still processing.' : 'No ranges recorded.'}</p>}
-    {cells.map(item => <RuleCard key={item.run_id} api={api} trace={trace} cell={item} focused={Boolean(cell && mode === 'files')}
-      canAnnotate={mode === 'files'} saveFile={saveFile} busy={busy} refresh={refresh}/>)}
+    {cells.map(item => <RuleCard key={item.run_id} api={api} trace={trace} cell={item} focused={Boolean(cell)}
+      canAnnotate={mode === 'files'} saveFile={saveFile} busy={busy} refresh={refresh} loadedRun={cell ? loadedRun : undefined}/>)}
   </aside>;
 }

@@ -126,3 +126,7 @@ export function CodeBlock({source, language}: {source: string; language: Languag
   const lines = useMemo(() => highlightLines(source, language), [source, language]);
   return <CodeExcerpt lines={lines}/>;
 }
+
+export function RuleDefinition({rule}: {rule: string}) {
+  return <div className="rule-definition"><CodeBlock source={rule} language="markdown"/></div>;
+}

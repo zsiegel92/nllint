@@ -1,10 +1,10 @@
 import {agentRanges} from './agentic';
-import {useEffect, useMemo, useRef, useState} from 'react';
+import {useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState} from 'react';
 import type {CSSProperties, PointerEvent as ReactPointerEvent} from 'react';
 import {ArrowLeft, ArrowRight, Eye} from 'lucide-react';
-import {CodeTokens, SourceHeader} from './code';
-import type {HighlightedLine, Language} from './code';
-import {attribution, label, rangeText} from './api';
+import {CodeTokens, highlightLines, SourceHeader} from './code';
+import type {Language} from './code';
+import {attribution, label, probability, rangeText} from './api';
 import type {Identity, Cell, Label, Range} from './api';
 import {rangeParam} from './navigation';
 
@@ -64,40 +64,114 @@ export function AnnotationVerdict({identity, decision}: {identity: Identity | nu
   </span>;
 }
 
-function RangeControls({marker, save, busy}: {marker: Marker; save: SaveRange; busy: boolean}) {
+function RangeControls({marker, save, busy}: {marker: Marker; save?: SaveRange; busy: boolean}) {
   return <>
     <strong>{marker.cell.rule_id} · {rangeText(marker.range)}</strong>
     <small>{rangeStatus(marker.range)}</small>
     <AnnotationVerdict identity={marker.range.labeler_identity} decision={marker.range.annotation}/>
-    <LabelButtons active={marker.range.annotation} disabled={busy}
-      save={decision => save(marker.cell, marker.range, decision)}/>
+    {save && <LabelButtons active={marker.range.annotation} disabled={busy}
+      save={decision => save(marker.cell, marker.range, decision)}/>}
   </>;
 }
 
-export function SourceReview({title, lines, cells, focus, onFocus, language, onLanguage, save, busy}: {
-  title: string; lines: HighlightedLine[]; cells: Cell[]; focus?: string;
+const markerLabels = {
+  agent: 'Agent violation', violation: 'Pipeline violation', clear: 'Pipeline no violation',
+  candidate: 'Unchecked candidate', human: 'Reviewer-added',
+};
+
+function markerState(range: Range): keyof typeof markerLabels {
+  if (range.agent) return 'agent';
+  if (range.model_decision === true) return 'violation';
+  if (range.model_decision === false) return 'clear';
+  return range.candidate ? 'candidate' : 'human';
+}
+
+export type ReviewDecision = {
+  name: string; decision: Label; confidence?: number | null; text?: string;
+};
+
+function rangeDecisions({cell, range}: Marker): ReviewDecision[] {
+  const checked = cell.ranges.find(item => item.start === range.start && item.end === range.end);
+  const mcp = checked?.labeler_identity?.origin === 'mcp' && checked.labeler_identity.type === 'BOT' ? checked : undefined;
+  const pipelineMissed = cell.stage === 'ready' && !checked?.candidate;
+  return [
+    {name: 'Pipeline', decision: checked?.model_decision ?? (pipelineMissed ? false : null),
+      confidence: checked?.confidence, text: pipelineMissed ? 'No flagged range' : checked?.model_decision == null ? 'Unchecked' : undefined},
+    {name: 'MCP', decision: mcp?.annotation ?? null, confidence: mcp?.labeler_identity?.confidence},
+    ...cell.agentic_labels.map(agent => {
+      const decision = agent.ranges.some(item => item.start === range.start && item.end === range.end);
+      return {name: agent.labeler_identity.name ?? 'Hosted agent', decision, text: decision ? undefined : 'No flagged range'};
+    }),
+  ];
+}
+
+export function ReviewDecisions({decisions}: {decisions: ReviewDecision[]}) {
+  return <dl className="review-decisions">
+    {decisions.map(({name, decision, confidence, text}, index) => <div key={index}>
+      <dt>{name}</dt>
+      <dd><span className={`badge ${decision === null ? 'neutral' : decision ? 'violation' : 'clear'}`}>
+        {text ?? (decision === null ? 'No result' : label(decision))}
+        {confidence != null && ` · ${probability(confidence)}`}
+      </span></dd>
+    </div>)}
+  </dl>;
+}
+
+export function SourceReview({title, sourceText, cells, focus, region, onFocus, language, onLanguage, save,
+  busy = false, canEdit = false, scrollAtRegionOnOpen = false, makeAreaOutsideRegionCollapsible = false,
+  regionDecisions, onDecisionSwipe}: {
+  title: string; sourceText: string; cells: Cell[]; focus?: string; region?: Bounds;
   onFocus?: (range: Range) => void; language: Language; onLanguage: (language: Language) => void;
-  save?: SaveRange; busy: boolean;
+  save?: SaveRange; busy?: boolean; canEdit?: boolean; scrollAtRegionOnOpen?: boolean;
+  makeAreaOutsideRegionCollapsible?: boolean;
+  regionDecisions?: ReviewDecision[]; onDecisionSwipe?: (decision: boolean) => void;
 }) {
   const source = useRef<HTMLDivElement>(null);
   const drag = useRef<number | null>(null);
   const swipe = useRef<{x: number; y: number} | null>(null);
   const dismiss = useRef<number | undefined>(undefined);
+  const [fullContext, setFullContext] = useState(false);
+  const lines = useMemo(() => highlightLines(sourceText, language), [sourceText, language]);
+  const edit = canEdit ? save : undefined;
   const [hover, setHover] = useState<Hover>();
   const [adding, setAdding] = useState(false);
   const [rangeRule, setRangeRule] = useState<number>();
   const [selection, setSelection] = useState<Bounds>();
   const {markers, lanes} = useMemo(() => layout(cells, lines.length), [cells, lines.length]);
-  const focused = focus ? markers.find(marker => rangeParam(marker.range) === focus) : undefined;
+  const focused = region
+    ? markers.find(({range}) => range.start === region.start && range.end === region.end)
+    : focus ? markers.find(marker => rangeParam(marker.range) === focus)
+    : markers.find(({range}) => range.model_decision === true || range.annotation === true || range.agent);
   const focusIndex = focused ? markers.indexOf(focused) : -1;
   const hovered = !adding && hover ? markers.find(marker => marker.key === hover.key) : undefined;
-  const emphasized = focused ?? hovered;
+  const activeRegion = region ?? focused?.range;
   const selectedRule = cells.find(cell => cell.run_id === rangeRule) ?? (cells.length === 1 ? cells[0] : undefined);
+  const hasContext = makeAreaOutsideRegionCollapsible && activeRegion !== undefined &&
+    (activeRegion.start > 5 || activeRegion.end + 4 < lines.length);
+  const collapsed = hasContext && !fullContext && !adding;
+  const firstLine = collapsed && activeRegion ? Math.max(1, activeRegion.start - 4) : 1;
+  const lastLine = collapsed && activeRegion ? Math.min(lines.length, activeRegion.end + 4) : lines.length;
+  const focusStart = activeRegion?.start;
+  const focusEnd = activeRegion?.end;
+  const decisions = regionDecisions ?? (focused ? rangeDecisions(focused) : undefined);
+  const visibleMarkers = markers.filter(({range}) => range.end >= firstLine && range.start <= lastLine);
+  const visibleStates = new Set(visibleMarkers.map(({range}) => markerState(range)));
 
-  useEffect(() => {
-    if (focused) source.current?.querySelector(`[data-line="${focused.range.start}"]`)
-      ?.scrollIntoView({block: 'nearest', inline: 'nearest'});
-  }, [focused?.key, lines.length]);
+  const scrollToRegion = useCallback(() => {
+    const viewport = source.current;
+    if (!viewport || focusStart === undefined) return;
+    const first = viewport.querySelector(`[data-line="${focusStart}"]`);
+    if (!first) return;
+    const last = viewport.querySelector(`[data-line="${Math.min(focusEnd ?? focusStart, lines.length)}"]`) ?? first;
+    const top = first.getBoundingClientRect().top;
+    const height = last.getBoundingClientRect().bottom - top;
+    const padding = Math.max(0, (viewport.clientHeight - height) / 2);
+    viewport.scrollTop += top - viewport.getBoundingClientRect().top - padding;
+  }, [focusStart, focusEnd, lines.length]);
+
+  useLayoutEffect(() => {
+    if (scrollAtRegionOnOpen) scrollToRegion();
+  }, [scrollToRegion, scrollAtRegionOnOpen, collapsed]);
 
   useEffect(() => () => window.clearTimeout(dismiss.current), []);
 
@@ -129,37 +203,56 @@ export function SourceReview({title, lines, cells, focus, onFocus, language, onL
 
   return <section className="source-panel">
     <SourceHeader filename={title} language={language} onLanguage={onLanguage}>
-      {save && cells.length > 0 && lines.length > 0 && <button type="button" onClick={() => {
+      {edit && cells.length > 0 && lines.length > 0 && <button type="button" onClick={() => {
         setAdding(!adding);
         setSelection(undefined);
         setHover(undefined);
       }}>{adding ? 'Cancel' : '+ Add range'}</button>}
     </SourceHeader>
-    {save && markers.length > 0 && <div className="range-legend">
-      {markers.some(marker => marker.range.agent) && <span><i data-state="agent"/> Agent violation</span>}
-      <span><i data-state="candidate"/> Unchecked candidate</span>
-      <span><i data-state="violation"/> Pipeline violation</span>
-      <span><i data-state="clear"/> Pipeline no violation</span>
-      {markers.some(marker => !marker.range.candidate && !marker.range.agent) && <span><i data-state="human"/> Reviewer-added</span>}
+    {visibleStates.size > 0 && <div className="range-legend">
+      {[...visibleStates].map(state => <span key={state}><i data-state={state}/> {markerLabels[state]}</span>)}
     </div>}
-    {focused && save && !adding && <div className="focused-annotation" style={colorStyle(focused.color)}
-      onPointerDown={event => {swipe.current = {x: event.clientX, y: event.clientY};}}
+    {activeRegion && !adding && <div className="focused-annotation"
+      style={colorStyle(focused?.color ?? 'var(--brand)')}
+      onPointerDown={event => {
+        if (event.pointerType === 'touch' && event.isPrimary) swipe.current = {x: event.clientX, y: event.clientY};
+      }}
       onPointerCancel={() => {swipe.current = null;}}
       onPointerUp={event => {
         const start = swipe.current;
         swipe.current = null;
-        if (!start) return;
+        if (!start || busy || event.pointerType !== 'touch' || !event.isPrimary) return;
         const dx = event.clientX - start.x;
-        if (Math.abs(dx) > 45 && Math.abs(dx) > Math.abs(event.clientY - start.y) * 1.5) step(dx > 0 ? -1 : 1);
+        if (Math.abs(dx) > 45 && Math.abs(dx) > Math.abs(event.clientY - start.y) * 1.5) {
+          if (onDecisionSwipe) onDecisionSwipe(dx > 0);
+          else step(dx > 0 ? -1 : 1);
+        }
       }}>
-      <RangeControls marker={focused} save={save} busy={busy}/>
-      {markers.length > 1 && <div className="range-focus-navigation">
-        <button type="button" aria-label="Previous range" disabled={focusIndex === 0} onClick={() => step(-1)}><ArrowLeft size={14}/></button>
+      <div className="range-heading">
+        <strong>{focused?.cell.rule_id}{focused ? ' · ' : ''}{rangeText(activeRegion)}</strong>
+        {!collapsed && <button type="button" className="text-button" onClick={scrollToRegion}>
+          Jump to {rangeText(activeRegion)}
+        </button>}
+      </div>
+      {decisions && <ReviewDecisions decisions={decisions}/>}
+      {focused && edit && <>
+        <AnnotationVerdict identity={focused.range.labeler_identity} decision={focused.range.annotation}/>
+        <LabelButtons active={focused.range.annotation} disabled={busy}
+          save={decision => edit(focused.cell, focused.range, decision)}/>
+      </>}
+      {onFocus && markers.length > 1 && <div className="range-focus-navigation">
+        <button type="button" aria-label="Previous range" disabled={focusIndex <= 0} onClick={() => step(-1)}><ArrowLeft size={14}/></button>
         <small>{focusIndex + 1} of {markers.length}</small>
         <button type="button" aria-label="Next range" disabled={focusIndex + 1 === markers.length} onClick={() => step(1)}><ArrowRight size={14}/></button>
       </div>}
     </div>}
-    {adding && save && <div className="range-instructions">
+    {hasContext && !adding && <div className="source-context">
+      <span>{collapsed ? `Showing lines ${firstLine}–${lastLine} of ${lines.length}` : `Showing all ${lines.length} lines`}</span>
+      <button type="button" onClick={() => setFullContext(value => !value)}>
+        {collapsed ? 'Show full file' : 'Focus on range'}
+      </button>
+    </div>}
+    {adding && edit && <div className="range-instructions">
       {cells.length > 1 && <label>Rule<select value={rangeRule ?? ''} onChange={event => setRangeRule(Number(event.target.value) || undefined)}>
         <option value="">Choose a rule</option>
         {cells.map(cell => <option key={cell.run_id} value={cell.run_id}>{cell.rule_id}</option>)}
@@ -168,7 +261,7 @@ export function SourceReview({title, lines, cells, focus, onFocus, language, onL
         <strong>{rangeText(selection)}</strong>
         <LabelButtons active={null} disabled={busy || !selectedRule} save={decision => {
           if (!selectedRule) return;
-          save(selectedRule, selection, decision);
+          edit(selectedRule, selection, decision);
           setAdding(false);
           setSelection(undefined);
         }}/>
@@ -182,17 +275,20 @@ export function SourceReview({title, lines, cells, focus, onFocus, language, onL
             setSelection({start, end: Math.max(start, Math.min(lines.length, Number(event.target.value)))});}}/></label>
       </div>
     </div>}
-    <div className={`source ${adding ? 'adding' : ''}`} ref={source} onPointerMove={move}
+    <div className={`source ${adding ? 'adding' : ''}`} ref={source}
+      tabIndex={0} role="region" aria-label="Source code" onPointerMove={move}
       onPointerUp={() => {drag.current = null;}} onPointerCancel={() => {drag.current = null;}}>
       <div className="source-sheet">
         <div className="source-code">
-          {lines.map((tokens, index) => {
-            const line = index + 1;
-            const highlight = emphasized && line >= emphasized.range.start && line <= emphasized.range.end ? emphasized : undefined;
+          {lines.slice(firstLine - 1, lastLine).map((tokens, index) => {
+            const line = firstLine + index;
+            const inActiveRegion = activeRegion && line >= activeRegion.start && line <= activeRegion.end;
+            const inHoveredRegion = hovered && line >= hovered.range.start && line <= hovered.range.end;
+            const highlight = inActiveRegion ? activeRegion : inHoveredRegion ? hovered.range : undefined;
             const marked = selection && selection.start <= line && line <= selection.end;
             return <div key={line} data-line={line}
-              className={`source-line ${marked ? 'marked' : ''} ${highlight ? 'range-highlight' : ''} ${highlight?.range.start === line ? 'range-start' : ''} ${highlight?.range.end === line ? 'range-end' : ''}`}
-              style={highlight ? colorStyle(highlight.color) : undefined}>
+              className={`source-line ${marked ? 'marked' : ''} ${highlight ? 'range-highlight' : ''} ${highlight?.start === line ? 'range-start' : ''} ${highlight?.end === line ? 'range-end' : ''}`}
+              style={highlight ? colorStyle((inActiveRegion ? focused?.color : hovered?.color) ?? 'var(--brand)') : undefined}>
               {adding ? <button type="button" className="gutter" aria-label={`Select line ${line}`}
                 onPointerDown={event => {
                   if (event.button !== 0) return;
@@ -207,34 +303,36 @@ export function SourceReview({title, lines, cells, focus, onFocus, language, onL
           })}
         </div>
         {lanes > 0 && <div className="range-rails" style={{gridTemplateColumns: `repeat(${lanes}, var(--range-lane-width))`}}>
-          {markers.map(marker => <div className="range-track" key={marker.key}
-            data-highlighted={marker.key === emphasized?.key} style={{...colorStyle(marker.color),
-              gridColumn: marker.lane + 1, gridRow: `${marker.range.start} / ${Math.min(marker.range.end, lines.length) + 1}`,
+          {visibleMarkers.map(marker => <div className="range-track" key={marker.key}
+            data-highlighted={marker.key === focused?.key || marker.key === hovered?.key} style={{...colorStyle(marker.color),
+              gridColumn: marker.lane + 1, gridRow: `${Math.max(marker.range.start, firstLine) - firstLine + 1} / ${Math.min(marker.range.end, lastLine) - firstLine + 2}`,
             }}>
             <button type="button" className="range-marker"
-              data-state={marker.range.agent ? 'agent' : marker.range.model_decision === null ? marker.range.candidate ? 'candidate' : 'human' : marker.range.model_decision ? 'violation' : 'clear'}
+              data-state={markerState(marker.range)}
               tabIndex={adding ? -1 : 0}
               aria-label={`${marker.cell.rule_id}, ${rangeText(marker.range)}, ${rangeStatus(marker.range)}${marker.range.annotation === null ? '' : `, ${attribution(marker.range.labeler_identity)}: ${label(marker.range.annotation)}`}`}
-              onPointerEnter={event => {if (!adding && !focused) show(marker, event.currentTarget, event.clientY);}}
+              onPointerEnter={event => {if (!adding && marker.key !== focused?.key) show(marker, event.currentTarget, event.clientY);}}
               onPointerLeave={hide}
               onFocus={event => {
-                if (adding || focused) return;
+                if (adding || marker.key === focused?.key) return;
                 if (hover?.key === marker.key) window.clearTimeout(dismiss.current);
                 else show(marker, event.currentTarget);
               }}
               onBlur={hide}
               onClick={event => {
                 if (adding) return;
-                if (onFocus) onFocus(marker.range);
-                else show(marker, event.currentTarget, event.detail ? event.clientY : undefined);
+                if (onFocus) {
+                  setHover(undefined);
+                  onFocus(marker.range);
+                } else if (marker.key !== focused?.key) show(marker, event.currentTarget, event.detail ? event.clientY : undefined);
               }}/>
-            {!focused && save && hover && hovered?.key === marker.key && <div
+            {hover && hovered?.key === marker.key && <div
               className={`range-hover-actions ${hover.above ? 'above' : ''}`} style={{top: hover.offset}}
               onPointerEnter={() => window.clearTimeout(dismiss.current)} onPointerLeave={hide}
               onFocus={() => window.clearTimeout(dismiss.current)} onBlur={event => {
                 if (!event.currentTarget.contains(event.relatedTarget)) hide();
               }}>
-              <RangeControls marker={marker} save={save} busy={busy}/>
+              <RangeControls marker={marker} save={edit} busy={busy}/>
             </div>}
           </div>)}
         </div>}
