@@ -1,6 +1,6 @@
 import type {z} from 'zod';
 import {candidatePageSchema} from './api-schemas';
-import {parseAsString, useQueryState} from 'nuqs';
+import {parseAsInteger, parseAsString, parseAsStringLiteral, useQueryStates} from 'nuqs';
 import {useEffect, useRef, useState} from 'react';
 import {Link} from 'react-router';
 import {probability} from './api';
@@ -9,7 +9,7 @@ import {languageForPath, RuleDefinition} from './code';
 import {SourceReview} from './source-review';
 import {Disclosure} from './disclosure';
 import {useReviewRun} from './use-review-run';
-import {gatewayQuery, rangeParam, tracePath} from './navigation';
+import {gatewayQuery, navigation, rangeParam, tracePath} from './navigation';
 import {RulePicker} from './rule-picker';
 import {SelectColumn, SelectTable} from './select-table';
 
@@ -25,8 +25,15 @@ const sortOptions = [
   {value: 'newest', label: 'Newest'},
 ] as const;
 
-type Disagreement = typeof disagreementOptions[number]['value'];
-type Sort = typeof sortOptions[number]['value'];
+const reviewFilters = {
+  project: parseAsString,
+  key: parseAsInteger,
+  rules: navigation.rules,
+  filterAgent: navigation.filterAgent,
+  disagreement: parseAsStringLiteral(disagreementOptions.map(option => option.value)),
+  sort: parseAsStringLiteral(sortOptions.map(option => option.value)).withDefault('leverage'),
+};
+
 type CandidatePage = z.infer<typeof candidatePageSchema>;
 type Candidate = CandidatePage['candidates'][number];
 const pageSize = 20;
@@ -38,35 +45,31 @@ function candidateKey(candidate: Candidate) {
 export function AcceleratedAnnotation({api, projects, keys, labelers, onError}: {
   api: Api; projects: Project[]; keys: Key[]; labelers: Labeler[]; onError: (message: string) => void;
 }) {
-  const [project, setProject] = useQueryState('project', parseAsString);
-  const [key, setKey] = useState<number | null>(null);
-  const [rules, setRules] = useState<string[]>([]);
-  const [labeler, setLabeler] = useState<number | null>(null);
-  const [disagreement, setDisagreement] = useState<Disagreement | null>(null);
-  const [sort, setSort] = useState<Sort>('leverage');
+  const [{project, key, rules, filterAgent, disagreement, sort}, setFilters] =
+    useQueryStates(reviewFilters, {history: 'push'});
   const scope = new URLSearchParams();
   if (project) scope.set('project', project);
   if (key !== null) scope.set('key_id', String(key));
   const search = JSON.stringify({
-    reviewer: 'human', project, key_id: key, rule_version: rules, agent_labeler_id: labeler, disagreement, sort,
+    reviewer: 'human', project, key_id: key, rule_version: rules, agent_labeler_id: filterAgent, disagreement, sort,
   });
 
   return <>
     <div className="page-heading"><h1>Accelerated annotation</h1></div>
-    <Disclosure label="Review filters">
+    <Disclosure label="Review filters" defaultOpen={Boolean(project || key || rules.length || filterAgent || disagreement || sort !== 'leverage')}>
       <SelectTable>
         <SelectColumn label="Disagreement" clearable value={disagreement} options={[...disagreementOptions]}
-          noSelectionOverlayText="All disagreements" onChange={setDisagreement}/>
-        <SelectColumn label="Sort" value={sort} options={[...sortOptions]} onChange={setSort}/>
+          noSelectionOverlayText="All disagreements" onChange={disagreement => void setFilters({disagreement})}/>
+        <SelectColumn label="Sort" value={sort} options={[...sortOptions]} onChange={sort => void setFilters({sort})}/>
         <SelectColumn label="Project" clearable value={project} noSelectionOverlayText="All projects"
           options={projects.map(item => ({value: item.name, label: item.name}))}
-          onChange={value => {void setProject(value); setRules([]);}}/>
+          onChange={project => void setFilters({project, rules: null})}/>
         <SelectColumn label="API key" clearable value={key} noSelectionOverlayText="All keys"
           options={keys.map(item => ({value: item.id, label: item.name}))}
-          onChange={value => {setKey(value); setRules([]);}}/>
-        <RulePicker api={api} scope={scope.toString()} multiple value={rules} onChange={setRules}/>
-        <SelectColumn label="Hosted labeler" clearable value={labeler} noSelectionOverlayText="Any labeler"
-          options={labelers.map(item => ({value: item.id, label: item.name}))} onChange={setLabeler}/>
+          onChange={key => void setFilters({key, rules: null})}/>
+        <RulePicker api={api} scope={scope.toString()} multiple value={rules} onChange={rules => void setFilters({rules})}/>
+        <SelectColumn label="Hosted labeler" clearable value={filterAgent} noSelectionOverlayText="Any labeler"
+          options={labelers.map(item => ({value: item.id, label: item.name}))} onChange={filterAgent => void setFilters({filterAgent})}/>
       </SelectTable>
     </Disclosure>
     <AnnotationQueue key={search} api={api} search={search} onError={onError}/>
