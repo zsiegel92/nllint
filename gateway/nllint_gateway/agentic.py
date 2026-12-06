@@ -14,8 +14,8 @@ from pydantic_ai import Agent, ModelRetry, UsageLimits
 from pydantic_ai.models.openrouter import OpenRouterModel, OpenRouterModelSettings
 from pydantic_ai.providers.openrouter import OpenRouterProvider
 
-from .auth import Principal, operator
 from . import code_context
+from .auth import Principal, operator
 from .contracts import BotIdentity, LineRange, Strict, source_lines
 from .services import ReviewServices, principal_for, services_for
 
