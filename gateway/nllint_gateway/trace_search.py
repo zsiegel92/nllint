@@ -605,13 +605,14 @@ RANGE_COMPARISONS = f"""
                CASE WHEN annotation.labeler_identity->>'type'='BOT'
                     THEN annotation.decision END AS agent_decision,
                annotation.decision IS NOT NULL AS has_annotation,
-               hosted.labeler_id,hosted.labeler_name,hosted.decision AS hosted_decision
+               hosted.labeler_id,hosted.labeler_name,hosted.trajectory_id,hosted.decision AS hosted_decision
         FROM spans s
         LEFT JOIN annotations annotation USING (start_line,end_line)
         LEFT JOIN pipeline_ranges pipeline USING (start_line,end_line)
         CROSS JOIN LATERAL (SELECT pipeline.start_line IS NOT NULL AS pipeline_decision) verdict
         LEFT JOIN LATERAL (
             SELECT a.labeler_id,a.labeler_identity->>'name' AS labeler_name,
+                   a.labeler_identity->>'trajectory_id' AS trajectory_id,
                    result.decision
             FROM hosted_results a
             CROSS JOIN LATERAL (
@@ -657,6 +658,7 @@ class AcceleratedRow(Strict):
     pipeline_decision: bool
     hosted_labeler_id: int | None
     hosted_labeler_name: str | None
+    hosted_trajectory_id: str | None
     hosted_decision: bool | None
     disagreement: Disagreement
     leverage: int
@@ -694,7 +696,7 @@ async def accelerated_rows(
                    (t.id=r.batch_id) AS original_trace,
                    target.start_line,target.end_line,target.agent_decision,target.pipeline_decision,
                    target.labeler_id AS hosted_labeler_id,target.labeler_name AS hosted_labeler_name,
-                   target.hosted_decision,comparison.disagreement,
+                   target.trajectory_id AS hosted_trajectory_id,target.hosted_decision,comparison.disagreement,
                    CASE comparison.disagreement WHEN 'both' THEN 3 WHEN 'agent-only' THEN 2 ELSE 1 END AS leverage
             FROM {TRACES} JOIN ({RUNS}) ON tr.trace_id=t.id
             CROSS JOIN options
@@ -713,7 +715,7 @@ async def accelerated_rows(
         )
         SELECT trace_id,file_path,created_at,project,rule_id,rule_path,run_id,pair_id,file_confidence,
                start_line,end_line,agent_decision,pipeline_decision,hosted_labeler_id,hosted_labeler_name,
-               hosted_decision,disagreement,leverage
+               hosted_trajectory_id,hosted_decision,disagreement,leverage
         FROM ranked WHERE duplicate_rank=1
         ORDER BY {order},run_id,start_line,end_line,trace_id
         LIMIT $5 OFFSET $6

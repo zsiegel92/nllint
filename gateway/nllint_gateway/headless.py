@@ -127,6 +127,13 @@ router.add_api_route(
     summary="Create or update an agent labeler by name",
 )
 router.add_api_route(
+    "/agent-trajectories/{trajectory_id}",
+    agentic.trajectory_detail,
+    methods=["GET"],
+    tags=["Agent labelers"],
+    summary="Read a hosted review's context lookups",
+)
+router.add_api_route(
     "/runs/{run_id}/agentic-label",
     agentic.label_run,
     methods=["POST"],

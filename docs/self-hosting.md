@@ -35,6 +35,8 @@ Set `NLLINT_APP_URL` to the public HTTPS origin. In GitHub, register an OAuth ap
 
 Set `TYPESAFE_BASE_URL` when using a custom TypeSafe endpoint. Set `TYPESAFE_API_KEY`, `OPENROUTER_API_KEY`, `LANGFUSE_PUBLIC_KEY`, and `LANGFUSE_SECRET_KEY`. Optionally set `LANGFUSE_BASE_URL` and `LANGFUSE_PROJECT_ID` for a different Langfuse deployment and trace links. The range model must support structured outputs. [OpenRouter chat completions](https://openrouter.ai/docs/api/api-reference/chat/send-chat-completion-request)
 
+When Langfuse tracing is enabled, a hosted review creates one Langfuse trace with Pydantic AI's model and tool spans. Instrumentation includes model prompts, tool arguments, and tool responses, which can contain source code. Postgres stores the context lookups independently of Langfuse. Run the normal schema migration before deploying the gateway and workers.
+
 For loopback development, leave GitHub settings empty and set `NLLINT_ADMIN_TOKEN` to a random string of at least 32 characters. Use the local token in the sign-in form.
 
 ## Deploy to Modal

@@ -273,6 +273,18 @@ BEGIN
     PERFORM public.nllint_seed_default_labeler(id) FROM public.users;
 END $$;
 
+CREATE TABLE IF NOT EXISTS agent_trajectories (
+    user_id bigint NOT NULL DEFAULT nllint_user_id() REFERENCES users(id),
+    id text PRIMARY KEY CHECK (id ~ '^[0-9a-f]{32}$'),
+    run_id bigint NOT NULL,
+    labeler_name text NOT NULL,
+    started_at timestamptz NOT NULL,
+    failed boolean NOT NULL,
+    langfuse_trace_id text,
+    events jsonb NOT NULL,
+    FOREIGN KEY (user_id,run_id) REFERENCES runs(user_id,id)
+);
+
 CREATE TABLE IF NOT EXISTS agent_requests (
     user_id bigint NOT NULL DEFAULT nllint_user_id() REFERENCES users(id),
     id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -421,7 +433,7 @@ BEGIN
         'projects','api_keys','streams','texts','file_rules','traces','provider_versions',
         'runs','trace_runs','questions','range_candidates','range_annotations',
         'provider_requests','provider_request_results','agentic_labelers','agentic_labels',
-        'annotation_history','eval_sets','eval_examples','agent_requests','agent_request_items'
+        'annotation_history','eval_sets','eval_examples','agent_requests','agent_request_items','agent_trajectories'
     ] LOOP
         EXECUTE format('ALTER TABLE public.%I ENABLE ROW LEVEL SECURITY', relation);
         EXECUTE format('ALTER TABLE public.%I FORCE ROW LEVEL SECURITY', relation);
@@ -434,7 +446,7 @@ BEGIN
     END LOOP;
 END $$;
 GRANT USAGE ON SEQUENCE agent_requests_id_seq, agentic_labelers_id_seq, annotation_history_id_seq, eval_sets_id_seq TO nllint_runtime;
-REVOKE UPDATE ON annotation_history, eval_sets, eval_examples FROM nllint_runtime;
+REVOKE UPDATE ON annotation_history, eval_sets, eval_examples, agent_trajectories FROM nllint_runtime;
 GRANT DELETE ON range_annotations, agentic_labels TO nllint_runtime;
 GRANT USAGE ON SEQUENCE projects_id_seq, api_keys_id_seq, file_rules_id_seq,
     provider_versions_id_seq, runs_id_seq, provider_requests_id_seq TO nllint_runtime;

@@ -60,6 +60,8 @@ class AgentWorker:
                 status = "completed"
             except HTTPException as error:
                 status, result = "failed", {"error": error.detail}
+                if trajectory_id := (error.headers or {}).get("X-NLLint-Trajectory"):
+                    result["trajectory_id"] = trajectory_id
             except Exception as error:
                 LOG.warning(
                     "Agent request %s failed (%s)",

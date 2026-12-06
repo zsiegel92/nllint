@@ -22,6 +22,7 @@ export const identitySchema = z.object({
 	invoked_via: z.string().optional(),
 	configured_via: z.string().optional(),
 	harness_version: z.string().optional(),
+	trajectory_id: z.string().nullable().optional(),
 	name: z.string().optional(),
 	model: z.string().optional(),
 	user_id: count.optional(),
@@ -63,6 +64,7 @@ const requestItemSchema = z.object({
 		.partial()
 		.extend({
 			error: z.string().optional(),
+			trajectory_id: z.string().optional(),
 			pipeline_disagrees: z.boolean().nullable().optional(),
 			trace_id: z.string().optional(),
 			project: z.string().optional(),
@@ -234,6 +236,7 @@ export const candidatePageSchema = z.object({
 			hosted_decision: labelSchema,
 			hosted_labeler_id: id.nullable(),
 			hosted_labeler_name: z.string().nullable(),
+			hosted_trajectory_id: z.string().nullable(),
 			disagreement: z.enum(["both", "agent-only", "hosted-only"]),
 		}),
 	),
@@ -335,4 +338,20 @@ export const alignmentSchema = z.object({
 		.object({ accuracy: metric, compared: count })
 		.nullable()
 		.optional(),
+});
+
+export const agentTrajectorySchema = z.object({
+	id: z.string(),
+	file_path: z.string(),
+	labeler_name: z.string(),
+	failed: z.boolean(),
+	langfuse_url: z.string().nullable(),
+	events: z.array(
+		z.object({
+			kind: z.enum(["call", "return", "retry"]),
+			tool: z.enum(["search_code", "read_file"]),
+			call_id: z.string(),
+			data: z.json(),
+		}),
+	),
 });

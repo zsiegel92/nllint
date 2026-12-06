@@ -1,3 +1,4 @@
+import { AgentTrajectoryButton } from "./agent-trajectory";
 import { agentRequestSchema } from "./api-schemas";
 import { useEffect, useState } from "react";
 import { FilePenLine } from "lucide-react";
@@ -43,6 +44,7 @@ export function AgentResults({
 			>
 				<FilePenLine size={15} aria-hidden="true" />
 				{agent.labeler_identity.name ?? "Agent labeler"}
+				<AgentTrajectoryButton id={agent.labeler_identity.trajectory_id} />
 			</strong>
 			<small>
 				{label(agent.violates)} · {agent.labeler_identity.model}
@@ -89,7 +91,7 @@ export function AgentRequestResults({
 }) {
 	const results =
 		request?.items.flatMap((item) =>
-			item.status === "completed" && item.result?.violates != null
+			item.result && (item.result.violates != null || item.result.trajectory_id)
 				? [{ item, result: item.result }]
 				: [],
 		) ?? [];
@@ -139,7 +141,15 @@ export function AgentRequestResults({
 								</th>
 								<td>{item.rule_id ?? "—"}</td>
 								<td>
-									<strong>{label(result.violates ?? null)}</strong>
+									<strong>
+										{result.error ?? label(result.violates ?? null)}
+									</strong>
+									<AgentTrajectoryButton
+										id={
+											result.trajectory_id ??
+											result.labeler_identity?.trajectory_id
+										}
+									/>
 									{confidence != null && <> · {probability(confidence)}</>}
 									{result.labeler_identity?.name && (
 										<small>{result.labeler_identity.name}</small>

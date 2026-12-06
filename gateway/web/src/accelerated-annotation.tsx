@@ -455,6 +455,7 @@ function AnnotationCard({
 							},
 							{
 								name: candidate.hosted_labeler_name ?? "Hosted agent",
+								trajectoryId: candidate.hosted_trajectory_id,
 								decision: candidate.hosted_decision,
 								text:
 									candidate.hosted_decision === false

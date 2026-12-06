@@ -1,3 +1,4 @@
+import { AgentTrajectoryButton } from "./agent-trajectory";
 import { agentRanges } from "./agentic";
 import {
 	useCallback,
@@ -210,6 +211,7 @@ export type ReviewDecision = {
 	confidence?: number | null;
 	text?: string;
 	reason?: string;
+	trajectoryId?: string | null;
 };
 
 function rangeDecisions({ cell, range }: Marker): ReviewDecision[] {
@@ -245,6 +247,7 @@ function rangeDecisions({ cell, range }: Marker): ReviewDecision[] {
 			);
 			return {
 				name: agent.labeler_identity.name ?? "Hosted agent",
+				trajectoryId: agent.labeler_identity.trajectory_id,
 				decision,
 				text: decision ? undefined : "No flagged range",
 			};
@@ -259,21 +262,25 @@ export function ReviewDecisions({
 }) {
 	return (
 		<dl className="review-decisions">
-			{decisions.map(({ name, decision, confidence, text, reason }, index) => (
-				// biome-ignore lint/suspicious/noArrayIndexKey: These stateless rendered items are identified by their position.
-				<div key={index}>
-					<dt>{name}</dt>
-					<dd>
-						<span
-							className={`badge ${decision === null ? "neutral" : decision ? "violation" : "clear"}`}
-						>
-							{text ?? (decision === null ? "No result" : label(decision))}
-							{confidence != null && ` · ${probability(confidence)}`}
-						</span>
-						{reason && <p>{reason}</p>}
-					</dd>
-				</div>
-			))}
+			{decisions.map(
+				({ name, decision, confidence, text, reason, trajectoryId }, index) => (
+					// biome-ignore lint/suspicious/noArrayIndexKey: These stateless rendered items are identified by their position.
+					<div key={index}>
+						<dt>
+							{name} <AgentTrajectoryButton id={trajectoryId} />
+						</dt>
+						<dd>
+							<span
+								className={`badge ${decision === null ? "neutral" : decision ? "violation" : "clear"}`}
+							>
+								{text ?? (decision === null ? "No result" : label(decision))}
+								{confidence != null && ` · ${probability(confidence)}`}
+							</span>
+							{reason && <p>{reason}</p>}
+						</dd>
+					</div>
+				),
+			)}
 		</dl>
 	);
 }

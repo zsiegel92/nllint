@@ -602,6 +602,50 @@ class GatewayTest(unittest.TestCase):
             self.assertEqual(agentic["labeler_identity"]["harness_version"], "3")
             self.assertEqual(agentic["labeler_identity"]["origin"], "agentic")
             self.assertEqual(agentic["labeler_identity"]["invoked_via"], "mcp")
+            trajectory_id = agentic["labeler_identity"]["trajectory_id"]
+            trajectory = mcp_tool(
+                "read_agent_trajectory", {"trajectory_id": trajectory_id}
+            )
+            self.assertEqual(
+                trajectory,
+                self.json(
+                    client.get(f"/v1/agent-trajectories/{trajectory_id}", headers=key)
+                ),
+            )
+            self.assertEqual(trajectory["run_id"], first["run_id"])
+            self.assertFalse(trajectory["failed"])
+            self.assertIsNone(trajectory["langfuse_url"])
+            call, returned = trajectory["events"]
+            self.assertEqual((call["kind"], call["tool"]), ("call", "search_code"))
+            self.assertEqual(call["call_id"], returned["call_id"])
+            self.assertEqual(returned["kind"], "return")
+            self.assertEqual(returned["data"][0]["path"], "renamed.py")
+
+            def interrupted_agent(messages, info):
+                if not info.function_tools:
+                    raise RuntimeError("fixture model failed after reading context")
+                return mock_agent(messages, info)
+
+            with patch(
+                "nllint_gateway.agentic.OpenRouterModel",
+                return_value=FunctionModel(interrupted_agent),
+            ):
+                failure = client.post(
+                    f"/v1/runs/{first['run_id']}/agentic-label",
+                    headers=key,
+                    json={"labeler_id": labeler["id"]},
+                )
+            self.assertEqual(failure.status_code, 502)
+            failed_trajectory = mcp_tool(
+                "read_agent_trajectory",
+                {"trajectory_id": failure.headers["X-NLLint-Trajectory"]},
+            )
+            self.assertTrue(failed_trajectory["failed"])
+            self.assertEqual(
+                [event["kind"] for event in failed_trajectory["events"]],
+                ["call", "return"],
+            )
+
             summary = mcp_tool(
                 "search_traces", {"query": {"trace_id": trace_id, "summary_only": True}}
             )
@@ -1426,6 +1470,13 @@ class GatewayTest(unittest.TestCase):
             )
             self.assertEqual(client.delete(custom_path, headers=UI).status_code, 404)
             other_key = self.key(client)
+            self.assertEqual(
+                client.get(
+                    f"/v1/agent-trajectories/{trajectory_id}", headers=other_key
+                ).status_code,
+                404,
+            )
+
             self.assertEqual(self.json(client.get("/api/traces"))["traces"], [])
             self.assertEqual(
                 client.get(f"/api/runs/{first['run_id']}").status_code, 404
@@ -1652,6 +1703,14 @@ class GatewayTest(unittest.TestCase):
         self.assertTrue(result["more"])
         self.assertEqual(result["candidates"][0]["file_path"], "mid.py")
         self.assertEqual(result["candidates"][0]["start_line"], 1)
+        candidate = result["candidates"][0]
+        trajectory = mcp_tool(
+            "read_agent_trajectory",
+            {"trajectory_id": candidate["hosted_trajectory_id"]},
+        )
+        self.assertEqual(trajectory["run_id"], candidate["run_id"])
+        self.assertEqual(trajectory["file_path"], "mid.py")
+
         self.assertEqual(
             [
                 row["start_line"]

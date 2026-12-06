@@ -1799,3 +1799,37 @@ td
 	border: 1px solid var(--line);
 	border-radius: 8px;
 }
+
+.trajectory-icon {
+	display: inline-grid;
+	place-items: center;
+	vertical-align: middle;
+	margin-inline-start: 0.3rem;
+	padding: 0.25rem;
+}
+
+.trajectory-dialog {
+	width: min(48rem, calc(100% - 2rem));
+	max-height: 80vh;
+	overflow: auto;
+	border: 1px solid var(--line);
+	border-radius: 0.6rem;
+	background: var(--panel);
+	color: var(--ink);
+}
+
+.trajectory-dialog::backdrop {
+	background: rgb(0 0 0 / 50%);
+}
+
+.trajectory-dialog > header {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 1rem;
+}
+
+.trajectory-dialog pre {
+	white-space: pre-wrap;
+	overflow-wrap: anywhere;
+}

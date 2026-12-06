@@ -11,6 +11,7 @@ from pydantic import Field
 
 from . import (
     agent_queue,
+    agent_trajectory,
     agentic,
     alignment,
     annotation_workflow,
@@ -74,6 +75,7 @@ def make_mcp(services: review.ReviewServices):
 
         Pass the ID from sample_annotation_candidates to focus on one batch, or search
         completed results by project and labeler. For progress and a human handoff, use annotation_batch.
+        Use read_agent_trajectory with hosted_trajectory_id for the reviewer’s lookups.
         Use read_run for the saved source, rule, and bounds. Investigate relevant code in your
         checkout, including callers and history when they clarify the rule. Use reviewer="human" to preview
         the human disagreement queue. Share human_review_url to open the batch or project queue.
@@ -109,6 +111,19 @@ def make_mcp(services: review.ReviewServices):
         """
         return await annotation_workflow.batch_status(
             request_id, principal(ctx), services, wait_seconds=wait_seconds, limit=limit
+        )
+
+    @mcp.tool()
+    async def read_agent_trajectory(
+        trajectory_id: agent_trajectory.TrajectoryId, ctx: McpContext
+    ) -> dict[str, Any]:
+        """Read the ordered search and file-read calls and results for a hosted review.
+
+        Use hosted_trajectory_id from accelerated_annotation_candidates or trajectory_id
+        from a hosted label's identity. The stored excerpts are the context the reviewer saw.
+        """
+        return await agent_trajectory.read_trajectory(
+            trajectory_id, principal(ctx), services
         )
 
     @mcp.tool()

@@ -5,6 +5,8 @@ from typing import ClassVar, NamedTuple
 
 import httpx
 from langfuse import Langfuse
+from opentelemetry.sdk.trace import TracerProvider
+from pydantic_ai import InstrumentationSettings
 
 from .contracts import LineRange, NumberedRanges, source_lines
 from .provider_audit import ProviderAudit
@@ -65,7 +67,14 @@ class Providers:
         self.http = httpx.AsyncClient(
             timeout=httpx.Timeout(50, connect=10), trust_env=False
         )
+        self.tracer_provider = TracerProvider()
+        self.agent_instrumentation = (
+            InstrumentationSettings(tracer_provider=self.tracer_provider, version=3)
+            if settings.langfuse_tracing_enabled
+            else None
+        )
         self.langfuse = Langfuse(
+            tracer_provider=self.tracer_provider,
             public_key=settings.langfuse_public_key,
             secret_key=settings.langfuse_secret_key.get_secret_value(),
             base_url=settings.langfuse_base_url,
@@ -78,6 +87,15 @@ class Providers:
 
     def trace_id(self, batch: str) -> str:
         return self.langfuse.create_trace_id(seed=batch)
+
+    def hosted_review_observation(self, trace_id: str, run_id: int, labeler_id: int):
+        if not self.settings.langfuse_tracing_enabled:
+            return nullcontext()
+        return self.langfuse.start_as_current_observation(
+            name="hosted-review",
+            trace_context={"trace_id": trace_id},
+            metadata={"run_id": run_id, "labeler_id": labeler_id},
+        )
 
     def observation(
         self,

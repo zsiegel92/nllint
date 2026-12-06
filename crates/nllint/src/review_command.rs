@@ -113,6 +113,8 @@ pub enum ReviewCommand {
     },
     /// Read a rule run and its annotations.
     Run { run_id: u64 },
+    /// Read the context lookups from a hosted review as JSON.
+    Trajectory { trajectory_id: String },
     /// Read the stored source for a trace.
     Source { trace_id: String },
     /// List the history of a file–rule pair.
@@ -318,6 +320,18 @@ pub async fn run(action: ReviewCommand, config_path: Option<PathBuf>) -> anyhow:
         }
         ReviewCommand::Search { query } => (Method::POST, "traces/search".into(), Some(query)),
         ReviewCommand::Run { run_id } => (Method::GET, format!("runs/{run_id}"), None),
+        ReviewCommand::Trajectory { trajectory_id } => {
+            ensure!(
+                trajectory_id.len() == 32
+                    && trajectory_id.bytes().all(|byte| byte.is_ascii_hexdigit()),
+                "invalid trajectory ID"
+            );
+            (
+                Method::GET,
+                format!("agent-trajectories/{trajectory_id}"),
+                None,
+            )
+        }
         ReviewCommand::Source { trace_id } => {
             ensure!(
                 trace_id.len() == 32 && trace_id.bytes().all(|byte| byte.is_ascii_hexdigit()),
@@ -533,6 +547,7 @@ struct Candidate {
     pipeline_decision: bool,
     agent_decision: Option<bool>,
     hosted_decision: Option<bool>,
+    hosted_trajectory_id: Option<String>,
 }
 
 fn print_candidates(page: CandidatePage) -> anyhow::Result<()> {
@@ -560,6 +575,9 @@ fn print_candidates(page: CandidatePage) -> anyhow::Result<()> {
             decision_text(found.agent_decision),
             decision_text(found.hosted_decision)
         )?;
+        if let Some(id) = found.hosted_trajectory_id {
+            writeln!(out, "  Hosted trajectory {id}")?;
+        }
     }
     if page.more {
         writeln!(

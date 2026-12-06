@@ -3,6 +3,7 @@ import json
 import logging
 import os
 from datetime import datetime
+from secrets import token_hex
 from time import monotonic
 from typing import Annotated, Literal, TypedDict
 
@@ -10,12 +11,14 @@ import httpx
 from asyncpg import Record, UniqueViolationError
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import Field, Json, StringConstraints
-from pydantic_ai import Agent, ModelRetry, RunContext, UsageLimits
+from pydantic_ai import Agent, ModelRetry, RunContext, UsageLimits, capture_run_messages
+from pydantic_ai.capabilities import Instrumentation
+from pydantic_ai.messages import ModelMessage
 from pydantic_ai.models.openrouter import OpenRouterModel, OpenRouterModelSettings
 from pydantic_ai.providers.openrouter import OpenRouterProvider
 from pydantic_ai.tools import ToolDefinition
 
-from . import code_context
+from . import agent_trajectory, code_context
 from .auth import Principal, operator
 from .contracts import BotIdentity, LineRange, Strict, source_lines
 from .db import Connection
@@ -82,6 +85,7 @@ class AgentOutput(Strict):
 
 class AgentIdentity(BotIdentity):
     origin: Literal["agentic"] = "agentic"
+    trajectory_id: agent_trajectory.TrajectoryId | None = None
     resolved_model: str | None = None
     max_tool_calls: int | None = None
     reasoning_effort: str | None = None
@@ -252,6 +256,15 @@ async def label_run(run_id: int, body: Labeling, request: Request):
     )
 
 
+@router.get("/agent-trajectories/{trajectory_id}")
+async def trajectory_detail(
+    trajectory_id: agent_trajectory.TrajectoryId, request: Request
+):
+    return await agent_trajectory.read_trajectory(
+        trajectory_id, principal_for(request), services_for(request.app)
+    )
+
+
 async def run_labeler(
     run_id: int, labeler_id: int, principal: Principal, services: ReviewServices
 ):
@@ -293,34 +306,60 @@ async def evaluate_run(
     async def reserve(_request: httpx.Request) -> None:
         await services.wait_for_agent_capacity()
 
+    trajectory_id = token_hex(16)
+    start = monotonic()
+    failed = True
+    messages: list[ModelMessage] = []
     try:
-        start = monotonic()
-        async with (
-            asyncio.timeout(180),
-            httpx.AsyncClient(timeout=90, event_hooks={"request": [reserve]}) as http,
+        with (
+            capture_run_messages() as messages,
+            services.providers.hosted_review_observation(
+                trajectory_id, run_id, labeler.id
+            ),
         ):
-            outcome = await run_agent(
-                principal,
-                services,
-                target,
-                labeler,
-                http,
-                exclude_test_context=exclude_test_context,
-                context_before=context_before,
-            )
+            async with (
+                asyncio.timeout(180),
+                httpx.AsyncClient(
+                    timeout=90, event_hooks={"request": [reserve]}
+                ) as http,
+            ):
+                outcome = await run_agent(
+                    principal,
+                    services,
+                    target,
+                    labeler,
+                    http,
+                    exclude_test_context=exclude_test_context,
+                    context_before=context_before,
+                )
+        failed = False
     except Exception as error:
         logger.warning(
             "Agentic labeling failed for run %s (%s)", run_id, type(error).__name__
         )
         raise HTTPException(
-            502, "Agentic labeling failed. Check the model and try again."
+            502,
+            "Agentic labeling failed. Check the model and try again.",
+            headers={"X-NLLint-Trajectory": trajectory_id},
         ) from error
+    finally:
+        await agent_trajectory.save_trajectory(
+            trajectory_id,
+            run_id,
+            labeler.name,
+            target["started_at"],
+            messages,
+            principal,
+            services,
+            failed=failed,
+        )
     usage = outcome.usage() if measure_usage else None
     return AgentEvaluation(
         labeler_id=labeler.id,
         ranges=outcome.output.ranges,
         labeler_identity=AgentIdentity(
             type="BOT",
+            trajectory_id=trajectory_id,
             name=labeler.name,
             model=labeler.model,
             resolved_model=outcome.response.model_name,
@@ -421,8 +460,13 @@ async def run_agent(
             http_client=http,
         ),
     )
+    instrumentation = services.providers.agent_instrumentation
     agent = Agent(
         model,
+        name="hosted-reviewer",
+        capabilities=[Instrumentation(settings=instrumentation)]
+        if instrumentation
+        else [],
         output_type=AgentOutput,
         instructions=(
             "Apply the supplied lint rule and project prompt to the target file. "

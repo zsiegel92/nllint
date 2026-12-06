@@ -70,6 +70,10 @@ Interactive MCP reviewers should follow relevant definitions, callers, tests, an
 - Save a dataset with `POST /v1/eval-sets` or `create_eval_set`. Each example includes a `run_id` and can include a `trace_id` to preserve the exact trace. To add runs to a saved dataset, post `{"examples": [{"trace_id": "…", "run_id": 123}]}` to `/v1/eval-sets/{set_id}/examples`. Existing members are skipped. To freeze expected answers for a dataset from one rule revision, set `annotation_source` to `"human"` or `"mcp"`. Each frozen example copies a current file annotation or a matching past file annotation by `annotation_event_id`.
 - Run lint on the same source files with the revised rule. Score the stored results with `POST /v1/eval-sets/{set_id}/score` or `score_eval_set`, passing the revised `rule_version` and the range confidence `threshold`. Scores use raw pipeline output. For datasets without frozen answers, `annotation_source` selects the current human (default) or MCP file annotations. Unlabeled examples are counted separately. Exact-range scores use examples with complete expected ranges. Check the missing, failed, and incomplete counts before comparing revisions.
 
+## Hosted review trajectories
+
+New hosted verdicts carry `labeler_identity.trajectory_id`. Accelerated candidates include `hosted_trajectory_id` for the exact hosted verdict used in the comparison, including batch results after a rerun. Use `GET /v1/agent-trajectories/{id}`, `nllint review trajectory <id>`, or `read_agent_trajectory({"trajectory_id":"…"})` to inspect ordered context calls, their arguments, and the returned file excerpts. Older verdicts have no trajectory. The browser opens the same record from the trajectory icon.
+
 ## Accelerated annotation
 
 From a checkout, use `nllint review sample`, `nllint review batch <id>`, and `nllint review candidates <id>`. The CLI calls the same REST handlers listed below.
