@@ -17,6 +17,7 @@ from cryptography.fernet import Fernet
 from fastapi.testclient import TestClient
 from nllint_gateway.agentic import AgentEvaluation, AgentIdentity
 from nllint_gateway.contracts import LineRange
+from nllint_gateway.lint import ReadyLintResult, RuleResult
 from nllint_gateway.main import app
 from nllint_gateway.provider_requests import ProviderRequestOptions
 from nllint_gateway.providers import Decision, Providers
@@ -189,7 +190,7 @@ class GatewayTest(unittest.TestCase):
             trace_id = first_submission["id"]
             self.assertEqual(first_submission["new_rule_ids"], ["a", "b"])
             ready = self.wait(client, key, trace_id)
-            self.assertEqual([row["evaluated"] for row in ready], [True, True])
+            self.assertEqual([row.evaluated for row in ready], [True, True])
             self.assertEqual(
                 self.json(client.get(f"/api/traces/{trace_id}/source")),
                 {"file_path": data["path"], "source": data["source"]},
@@ -199,7 +200,7 @@ class GatewayTest(unittest.TestCase):
             repeated = self.json(client.post("/v1/lint", headers=key, json=data))
             self.assertEqual(repeated["id"], trace_id)
             self.assertEqual(repeated["new_rule_ids"], [])
-            self.assertEqual(repeated["results"], ready)
+            self.assertEqual(repeated["results"], [row.model_dump() for row in ready])
             project = self.json(client.get("/api/projects"))[0]
             self.assertEqual((project["rules"], project["requests"]), (2, 1))
             key_id = self.json(client.get("/api/keys"))[0]["id"]
@@ -250,7 +251,7 @@ class GatewayTest(unittest.TestCase):
                 "",
             )
             self.assertEqual(first["ranges"][0]["preview"], "b\nc")
-            self.assertEqual(ready[1]["ranges"], [])
+            self.assertEqual(ready[1].ranges, [])
             for issue in ("file-range-positives", "adjudicated-positives"):
                 filtered = self.json(
                     client.get(
@@ -280,14 +281,12 @@ class GatewayTest(unittest.TestCase):
 
             renamed = self.submit(client, key, {**data, "path": "renamed.py"})
             renamed_ready = self.wait(client, key, renamed)
+            self.assertEqual([row.evaluated for row in renamed_ready], [False, False])
             self.assertEqual(
-                [row["evaluated"] for row in renamed_ready], [False, False]
+                [(row.rule_id, row.ranges) for row in renamed_ready],
+                [(row.rule_id, row.ranges) for row in ready],
             )
-            self.assertEqual(
-                [(row["rule_id"], row["ranges"]) for row in renamed_ready],
-                [(row["rule_id"], row["ranges"]) for row in ready],
-            )
-            self.assertNotEqual(renamed_ready[0]["pair_id"], ready[0]["pair_id"])
+            self.assertNotEqual(renamed_ready[0].pair_id, ready[0].pair_id)
             self.assertEqual(
                 len(calls), 3, "a different path reused the three model stages"
             )
@@ -381,9 +380,7 @@ class GatewayTest(unittest.TestCase):
             self.assertEqual(
                 batch[1], self.json(client.get(f"/v1/lint/{renamed}", headers=key))
             )
-            self.assertEqual(
-                self.wait(client, key, trace_id)[1]["ranges"][0]["start"], 2
-            )
+            self.assertEqual(self.wait(client, key, trace_id)[1].ranges[0].start, 2)
             labeled_file = self.json(
                 client.get("/api/export/annotated", params={"trace_id": trace_id})
             )
@@ -427,7 +424,7 @@ class GatewayTest(unittest.TestCase):
             self.assertEqual(annotated["labeler_identity"]["user_id"], user)
             self.assertEqual(annotated["labeler_identity"]["origin"], "webapp")
             self.assertEqual(len(annotated["labeler_identity"]["signature"]), 64)
-            self.assertEqual(ready[0]["pair_id"], first["pair_id"])
+            self.assertEqual(ready[0].pair_id, first["pair_id"])
             self.assertEqual(client.post("/v1/traces/search", json={}).status_code, 401)
             search = {"path": "a.py", "source_text": "d", "min_confidence": 0.8}
             self.assertEqual(
@@ -1845,7 +1842,7 @@ class GatewayTest(unittest.TestCase):
     def check_human_alignment(self, client, key, labeler_id, rule, mcp_tool):
         project = "alignment-fixture"
         counts = dict.fromkeys(("train", "validation", "test"), 0)
-        traces = []
+        trace_ids: list[str] = []
         for number in range(200):
             source = f"example = {number}\n"
             first_byte = blake3(source.encode()).digest()[0]
@@ -1859,7 +1856,7 @@ class GatewayTest(unittest.TestCase):
             if counts[split] == 10:
                 continue
             counts[split] += 1
-            traces.append(
+            trace_ids.append(
                 self.submit(
                     client,
                     key,
@@ -1871,14 +1868,14 @@ class GatewayTest(unittest.TestCase):
                     },
                 )
             )
-            if len(traces) == 30:
+            if len(trace_ids) == 30:
                 break
-        self.assertEqual(len(traces), 30)
-        for trace in traces:
-            lint = self.wait(client, key, trace)[0]
+        self.assertEqual(len(trace_ids), 30)
+        for trace_id in trace_ids:
+            (lint_result,) = self.wait(client, key, trace_id)
             self.json(
                 client.put(
-                    f"/api/pairs/{lint['pair_id']}/file",
+                    f"/api/pairs/{lint_result.pair_id}/file",
                     headers=UI,
                     json={"decision": False},
                 )
@@ -2028,17 +2025,17 @@ class GatewayTest(unittest.TestCase):
         self.assertIn(response.status_code, (200, 202), response.text)
         return response.json()["id"]
 
-    def wait(self, client, key, trace_id):
+    def wait(
+        self, client: TestClient, key: dict[str, str], trace_id: str
+    ) -> list[RuleResult]:
         end = monotonic() + 15
         while monotonic() < end:
             response = client.get(f"/v1/lint/{trace_id}", headers=key)
             if response.status_code == 200:
-                body = response.json()
-                self.assertEqual(body["status"], "ready", body)
-                return body["results"]
+                return ReadyLintResult.model_validate_json(response.content).results
             self.assertEqual(response.status_code, 202, response.text)
             sleep(0.05)
-        self.fail("gateway job did not finish")
+        raise AssertionError(f"gateway job {trace_id} did not finish")
 
     def json(self, response, status=200):
         self.assertEqual(response.status_code, status, response.text)
