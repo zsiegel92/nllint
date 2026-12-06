@@ -1,6 +1,6 @@
 # NLLint for VS Code
 
-The extension starts one `nllint watch --stream` process per configured project in a trusted workspace. Findings appear in native editor diagnostics and the Problems panel. Diagnostic codes link to the Markdown rules. The extension supports multi-root workspaces and restarts failed watch processes with backoff.
+The extension starts one `nllint watch --stream` process per configured project in a trusted workspace. While a run is active, the status bar shows how many files and rule checks remain. Each check applies one rule to one file. Hover over the status to see the client and gateway queue counts. Findings appear in native editor diagnostics and the Problems panel. Diagnostic codes link to the Markdown rules. The extension supports multi-root workspaces and restarts failed watch processes with backoff.
 
 ## Install
 

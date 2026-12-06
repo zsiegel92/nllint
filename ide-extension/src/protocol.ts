@@ -10,6 +10,18 @@ export type RunStarted = {
 	changedPaths: readonly string[];
 };
 
+export type RunProgress = {
+	schemaVersion: 1;
+	kind: "run_progress";
+	sequence: number;
+	remainingFiles: number;
+	remainingChecks: number;
+	waiting: number;
+	submitting: number;
+	gatewayPending: number;
+	polling: number;
+};
+
 export type Region = {
 	startLine: number;
 	endLine: number;
@@ -75,7 +87,7 @@ export type FileResult = {
 	diagnostics: readonly LintDiagnostic[];
 };
 
-export type WatchMessage = RunStarted | FileResult | Snapshot;
+export type WatchMessage = RunStarted | RunProgress | FileResult | Snapshot;
 
 // TODO: just use zod for most of what's in this file!
 // Use discriminated union for the different parseX
@@ -87,9 +99,33 @@ export function parseWatchMessage(line: string): WatchMessage {
 	}
 	const kind = text(record.kind, "kind");
 	if (kind === "run_started") return parseStarted(record);
+	if (kind === "run_progress") return parseProgress(record);
 	if (kind === "file_result") return parseFileResult(record);
 	if (kind === "snapshot") return parseSnapshot(record);
 	throw new Error(`unknown message kind ${JSON.stringify(kind)}`);
+}
+
+function parseProgress(record: Record<string, unknown>): RunProgress {
+	const total = nonnegativeInteger(record.total, "total");
+	const completed = nonnegativeInteger(record.completed, "completed");
+	if (completed > total) throw new Error("completed exceeds total");
+	return {
+		schemaVersion: 1,
+		kind: "run_progress",
+		sequence: nonnegativeInteger(record.sequence, "sequence"),
+		remainingFiles: total - completed,
+		remainingChecks: nonnegativeInteger(
+			record.remaining_checks,
+			"remaining_checks",
+		),
+		waiting: nonnegativeInteger(record.waiting, "waiting"),
+		submitting: nonnegativeInteger(record.submitting, "submitting"),
+		gatewayPending: nonnegativeInteger(
+			record.gateway_pending,
+			"gateway_pending",
+		),
+		polling: nonnegativeInteger(record.polling, "polling"),
+	};
 }
 
 function parseFileResult(record: Record<string, unknown>): FileResult {

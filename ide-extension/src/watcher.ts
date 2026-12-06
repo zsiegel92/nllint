@@ -95,7 +95,7 @@ export class WatchSession {
 			["watch", "--stream", "--config", this.configPath],
 			{
 				cwd: path.dirname(this.configPath),
-				env: process.env,
+				env: { ...process.env, NLLINT_WATCH_PROGRESS: "1" },
 				stdio: ["pipe", "pipe", "pipe"],
 				windowsHide: true,
 			},

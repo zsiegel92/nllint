@@ -5,11 +5,11 @@ import path from "node:path";
 import * as vscode from "vscode";
 import { registerAnnotations } from "./annotations.js";
 import { DiagnosticStore } from "./diagnostics.js";
-import type { Snapshot, WatchMessage } from "./protocol.js";
+import type { RunProgress, Snapshot, WatchMessage } from "./protocol.js";
 import { type TraceLevel, WatchSession } from "./watcher.js";
 
 type WatcherState =
-	| { kind: "running" }
+	| { kind: "running"; sequence?: number; progress?: RunProgress }
 	| { kind: "snapshot"; snapshot: Snapshot }
 	| { kind: "unavailable"; message: string };
 
@@ -155,7 +155,12 @@ export class NLLintManager implements vscode.Disposable {
 	private handleMessage(id: string, message: WatchMessage): void {
 		if (!this.sessions.has(id)) return;
 		if (message.kind === "run_started") {
-			this.states.set(id, { kind: "running" });
+			this.states.set(id, { kind: "running", sequence: message.sequence });
+		} else if (message.kind === "run_progress") {
+			const current = this.states.get(id);
+			if (current?.kind !== "running" || current.sequence !== message.sequence)
+				return;
+			this.states.set(id, { ...current, progress: message });
 		} else if (message.kind === "file_result") {
 			this.diagnostics.updateFile(id, message);
 		} else {
@@ -189,13 +194,40 @@ export class NLLintManager implements vscode.Disposable {
 			return;
 		}
 		const states = [...this.states.values()];
+		const running = states.filter((state) => state.kind === "running");
 		const unavailable = states.find((state) => state.kind === "unavailable");
 		if (unavailable?.kind === "unavailable") {
 			this.status.text = "$(error) NLLint unavailable";
 			this.status.tooltip = unavailable.message;
-		} else if (states.some((state) => state.kind === "running")) {
-			this.status.text = "$(sync~spin) NLLint";
-			this.status.tooltip = "NLLint is checking the workspace.";
+		} else if (running.length > 0) {
+			const progress = running.flatMap((state) =>
+				state.progress === undefined ? [] : [state.progress],
+			);
+			if (progress.length === 0) {
+				this.status.text = "$(sync~spin) NLLint";
+				this.status.tooltip = "NLLint is checking the workspace.";
+			} else {
+				const sum = (
+					key:
+						| "remainingFiles"
+						| "remainingChecks"
+						| "waiting"
+						| "submitting"
+						| "gatewayPending"
+						| "polling",
+				) => progress.reduce((total, state) => total + state[key], 0);
+				const files = sum("remainingFiles");
+				const checks = sum("remainingChecks");
+				this.status.text = `$(sync~spin) NLLint ${files} ${files === 1 ? "file" : "files"}, ${checks} ${checks === 1 ? "check" : "checks"} left`;
+				this.status.tooltip = [
+					"Each check applies one rule to one file.",
+					`Client: ${sum("waiting")} waiting, ${sum("submitting")} preparing or sending`,
+					`Gateway: ${sum("gatewayPending")} pending, ${sum("polling")} in current poll round`,
+					...(progress.length < running.length
+						? ["Some active projects have yet to report counts."]
+						: []),
+				].join("\n");
+			}
 		} else {
 			const snapshots = states.flatMap((state) =>
 				state.kind === "snapshot" ? [state.snapshot] : [],
@@ -260,7 +292,7 @@ async function discoverConfigs(
 				return new Promise<string[]>((resolve) => {
 					execFile(
 						executable,
-						["config-path"],
+						["config", "path"],
 						{
 							cwd: folder.uri.fsPath,
 							timeout: 5000,

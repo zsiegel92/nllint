@@ -1,6 +1,6 @@
 use std::{
     path::{Path, PathBuf},
-    process::Stdio,
+    process::{ExitStatus, Stdio},
 };
 
 use anyhow::Context;
@@ -35,6 +35,30 @@ impl CommandPrecondition {
     pub fn new(config: PreconditionConfig) -> Self {
         Self { config }
     }
+
+    pub async fn run(&self, root: &Path) -> anyhow::Result<ExitStatus> {
+        self.process(root).status().await.with_context(|| {
+            format!(
+                "failed to run precondition command {:?}",
+                self.config.command[0]
+            )
+        })
+    }
+
+    fn process(&self, root: &Path) -> Command {
+        let (program, args) = self
+            .config
+            .command
+            .split_first()
+            .expect("validated command");
+        let mut command = Command::new(program);
+        command
+            .args(args)
+            .current_dir(root)
+            .stdin(Stdio::null())
+            .kill_on_drop(true);
+        command
+    }
 }
 
 #[async_trait]
@@ -44,19 +68,12 @@ impl Precondition for CommandPrecondition {
         root: &Path,
         files: &[PathBuf],
     ) -> anyhow::Result<Option<PreconditionFailure>> {
-        let (program, args) = self
-            .config
-            .command
-            .split_first()
-            .expect("validated command");
-        let output = Command::new(program)
-            .args(args)
-            .current_dir(root)
-            .stdin(Stdio::null())
-            .kill_on_drop(true)
-            .output()
-            .await
-            .with_context(|| format!("failed to run precondition command {program:?}"))?;
+        let output = self.process(root).output().await.with_context(|| {
+            format!(
+                "failed to run precondition command {:?}",
+                self.config.command[0]
+            )
+        })?;
         if output.status.success() {
             return Ok(None);
         }

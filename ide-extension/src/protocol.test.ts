@@ -81,3 +81,31 @@ test("parses a streamed file result", () => {
 	assert.equal(message.path, "src/main.ts");
 	assert.equal(message.diagnostics[0]?.severity, "error");
 });
+
+test("parses watcher queue progress", () => {
+	const message = parseWatchMessage(
+		JSON.stringify({
+			schema_version: 1,
+			kind: "run_progress",
+			sequence: 4,
+			total: 12,
+			completed: 5,
+			remaining_checks: 19,
+			waiting: 1,
+			submitting: 2,
+			gateway_pending: 4,
+			polling: 3,
+		}),
+	);
+	assert.deepEqual(message, {
+		schemaVersion: 1,
+		kind: "run_progress",
+		sequence: 4,
+		remainingFiles: 7,
+		remainingChecks: 19,
+		waiting: 1,
+		submitting: 2,
+		gatewayPending: 4,
+		polling: 3,
+	});
+});

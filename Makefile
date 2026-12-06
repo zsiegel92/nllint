@@ -24,10 +24,10 @@ help: ## List commands and their configurable arguments
 	@printf '\n  ENV_FILE=%s  API_HOST=%s  API_PORT=%s  WEB_PORT=%s\n  BACKEND_URL=%s\n  ARGS="..." passes arguments to nllint, cli-run, or cli-watch.\n' "$(ENV_FILE)" "$(API_HOST)" "$(API_PORT)" "$(WEB_PORT)" "$(BACKEND_URL)"
 
 ##@ Local servers
-dev: web-install $(ICON_OUT) ## Run local FastAPI and Vite together with reload
+dev: web-install $(ICON_OUT) ## Run local gateway and Vite together with reload
 	+uv run --no-project python tools/dev.py "$(MAKE)"
 
-api-dev: ## Run local FastAPI with reload for a separate Vite server
+api-dev: ## Run local gateway with reload for a separate Vite server
 	NLLINT_DEV_UI_URL=http://localhost:$(WEB_PORT) $(UVICORN) --reload
 
 web-dev: web-install ## Run Vite against BACKEND_URL (local, Modal serve, or deployed)
@@ -37,7 +37,7 @@ web-dev: web-install ## Run Vite against BACKEND_URL (local, Modal serve, or dep
 vite:
 	NLLINT_VITE_BACKEND_URL="$(BACKEND_URL)" $(VITE)
 
-serve: web-build ## Serve built frontend assets and FastAPI locally on API_PORT
+serve: web-build ## Serve built frontend assets and the gateway locally on API_PORT
 	$(UVICORN)
 
 ICON_SRC := assets/what-the-smell.png
@@ -81,10 +81,10 @@ db-check: ## Verify DATABASE_URL and the restricted runtime role
 
 ##@ Rust CLI and daemon
 daemon-start: ## Build CLI and start the detached local lint gateway
-	NLLINT_ENV_FILE="$(abspath $(ENV_FILE))" NLLINT_HOST=$(API_HOST) NLLINT_PORT=$(API_PORT) cargo run --locked -q -p nllint -- serve -d
+	NLLINT_ENV_FILE="$(abspath $(ENV_FILE))" NLLINT_HOST=$(API_HOST) NLLINT_PORT=$(API_PORT) cargo run --locked -q -p nllint -- gateway start -d
 
 daemon-stop: ## Stop the detached local lint gateway
-	cargo run --locked -q -p nllint -- stop
+	cargo run --locked -q -p nllint -- gateway stop
 
 daemon-restart: ## Restart the detached local lint gateway
 	$(MAKE) --no-print-directory daemon-stop

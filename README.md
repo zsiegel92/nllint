@@ -1,20 +1,20 @@
 # NLLint
 
-NLLint applies Markdown lint rules to a project's source code. The Rust CLI and VS Code extension share project settings and a file–rule cache. The FastAPI gateway runs the lint pipeline and serves a web app for review.
+NLLint applies Markdown lint rules to a project's source code. The Rust CLI and VS Code extension share project settings and a file–rule cache. The gateway HTTP server runs the lint pipeline and serves a web app for review.
 
 ## Start the gateway
 
-Prepare Postgres and configure provider credentials and sign-in using the [self-hosting guide](docs/self-hosting.md). It includes setup for Modal and a standalone FastAPI deployment. For loopback development, copy `.env.example` to `.env` in the repo root and fill in the values. The guide shows how to use a local token.
+Prepare Postgres and configure provider credentials and sign-in using the [self-hosting guide](docs/self-hosting.md). It includes setup for Modal and a standalone gateway deployment. For loopback development, copy `.env.example` to `.env` in the repo root and fill in the values. The guide shows how to use a local token.
 
 ```sh
-cargo run --locked -p nllint -- serve
+cargo run --locked -p nllint -- gateway start
 # After installing the CLI
-nllint serve
-nllint serve -d
-nllint stop
+nllint gateway start
+nllint gateway start -d
+nllint gateway stop
 ```
 
-Open `http://localhost:8080`. The detached command waits for readiness and prints the launcher PID and log path. Run `nllint stop` to shut down a gateway started with `nllint serve -d`. The launcher passes the repo-root `.env` to `uv run --env-file`. Set `NLLINT_ENV_FILE` to use a different file. `NLLINT_HOST` and `NLLINT_PORT` configure the launcher. Set `NLLINT_GATEWAY_DIR` if the installed binary's source checkout has moved.
+Open `http://localhost:8080`. The detached command waits for readiness and prints the launcher PID and log path. Run `nllint gateway stop` to shut down a gateway started with `nllint gateway start -d`. The launcher passes the repo-root `.env` to `uv run --env-file`. Set `NLLINT_ENV_FILE` to use a different file. `NLLINT_HOST` and `NLLINT_PORT` configure the launcher. Set `NLLINT_GATEWAY_DIR` if the installed binary's source checkout has moved.
 
 ## Configure a client
 
@@ -28,7 +28,7 @@ Install the binary with `./install-to-path.sh`, or build locally with `cargo bui
 }
 ```
 
-Use `nllint init` inside a repo. It creates `.nllintrc.jsonc` and a starter Markdown rule. Edit the rule and its `rule_sets` globs and severity. Thresholds apply to adjudicated range confidence. An explicit human-positive range has confidence 1. Prefix a source-line comment with `nllint-ignore` to suppress diagnostics on that line.
+Use `nllint config init` inside a repo. It creates `.nllintrc.jsonc` and a starter Markdown rule. Edit the rule and its `rule_sets` globs and severity. Thresholds apply to adjudicated range confidence. An explicit human-positive range has confidence 1. Prefix a source-line comment with `nllint-ignore` to suppress diagnostics on that line.
 
 To keep settings outside a repo, place this in `~/.config/nllint/projects/my-app/settings.jsonc` and put `my-rule.md` under `rules/` beside it:
 
@@ -46,14 +46,18 @@ The CLI and IDE prefer in-repo settings. External settings are selected by an ex
 
 ```sh
 nllint --dry-run
-nllint
+nllint check
 nllint --json
 nllint --json --file src/parser.py --file src/validator.py
 nllint watch --stream
 nllint --include-git-ignored
 ```
 
+Bare `nllint` runs the same lint check as `nllint check`. Both accept the same options.
+
 Repeat `--file` to check selected project-relative files. Project selectors and ignore rules still apply.
+
+Run `nllint precondition` or `nllint precondition check` to print and run the project's configured precondition on its own. Use `nllint precondition print` to show the command and its arguments as a JSON array.
 
 `include_git_ignored` enables ignored files for a particular project. Configured glob exclusions still apply. `--force-fresh` bypasses the local cache for that invocation. The gateway can still return work from its own cache.
 
@@ -93,16 +97,16 @@ Run `make help` for the complete command list. The most common configurations ar
 
 | Configuration | Command |
 | --- | --- |
-| Vite and local FastAPI, both with reload | `make dev` |
-| Vite and local FastAPI in separate terminals | `make api-dev` and `make web-dev` |
-| Built frontend and local FastAPI | `make serve` |
+| Vite and local gateway, both with reload | `make dev` |
+| Vite and local gateway in separate terminals | `make api-dev` and `make web-dev` |
+| Built frontend and local gateway | `make serve` |
 | Built frontend and a temporary Modal server | `make modal-serve` |
 | Vite and a temporary Modal backend | `make modal-serve`, then `make web-dev BACKEND_URL=https://…` with its printed URL |
 | Vite and an already deployed backend | `make web-dev BACKEND_URL=https://…` |
 | Deploy to Modal | `make deploy` |
 | Local detached gateway | `make daemon-start`, `make daemon-stop`, and `make daemon-restart` |
 
-Vite defaults to [localhost:5175](http://localhost:5175) and FastAPI defaults to port 8080. Use `ENV_FILE`, `API_PORT`, and `WEB_PORT` to override those settings. If you change the local backend port, update `NLLINT_APP_URL` and the GitHub callback to match. For Vite against a hosted gateway, set `NLLINT_REMOTE_DEV_ORIGIN=http://localhost:5175` on the gateway to enable sign-in from that origin. Keep the GitHub callback registered at the gateway's HTTPS URL.
+Vite defaults to [localhost:5175](http://localhost:5175) and the gateway defaults to port 8080. Use `ENV_FILE`, `API_PORT`, and `WEB_PORT` to override those settings. If you change the local backend port, update `NLLINT_APP_URL` and the GitHub callback to match. For Vite against a hosted gateway, set `NLLINT_REMOTE_DEV_ORIGIN=http://localhost:5175` on the gateway to enable sign-in from that origin. Keep the GitHub callback registered at the gateway's HTTPS URL.
 
 - Postgres stores jobs and results in both environments. Local workers wake on database notifications. Set `NLLINT_AGENT_WORKER_SLOTS` for local hosted-review concurrency. On Modal, the gateway submits committed job IDs to a separate worker function with `spawn_map`.
 - Set `DATABASE_MIGRATION_URL` in your local env file to the database owner's connection string. The gateway applies the schema on startup when this is set, including with `make dev`. You can also apply it explicitly with `make db-migrate`. `make db-check` verifies the separate runtime connection from `DATABASE_URL`.
@@ -114,6 +118,6 @@ Vite defaults to [localhost:5175](http://localhost:5175) and FastAPI defaults to
 Regenerate config schemas after changing the Rust settings types:
 
 ```sh
-cargo run -q -p nllint -- schema --output schema/nllint.schema.json
-cargo run -q -p nllint -- schema --credentials --output schema/credentials.schema.json
+cargo run -q -p nllint -- config schema --output schema/nllint.schema.json
+cargo run -q -p nllint -- config schema --credentials --output schema/credentials.schema.json
 ```

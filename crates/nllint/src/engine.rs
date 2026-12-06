@@ -124,7 +124,7 @@ impl Engine {
         interval: u64,
         require_sync: bool,
         mut on_file: impl FnMut(&FileProgress) -> anyhow::Result<()>,
-        mut on_queue: Option<&mut dyn FnMut(QueueProgress)>,
+        mut on_queue: Option<&mut dyn FnMut(QueueProgress) -> anyhow::Result<()>>,
     ) -> anyhow::Result<RunReport> {
         let rules = Arc::new(rule::load(&self.root.join(&self.config.rules_dir)).await?);
         validate_rule_sets(&self.config, &rules)?;
@@ -208,7 +208,7 @@ impl Engine {
         context: Arc<FileContext>,
         jobs: &[FileJob],
         on_file: &mut impl FnMut(&FileProgress) -> anyhow::Result<()>,
-        on_queue: &mut Option<&mut dyn FnMut(QueueProgress)>,
+        on_queue: &mut Option<&mut dyn FnMut(QueueProgress) -> anyhow::Result<()>>,
     ) -> anyhow::Result<Vec<FileProgress>> {
         let mut files = jobs.iter().cloned();
         let mut submissions = JoinSet::new();
@@ -219,7 +219,8 @@ impl Engine {
         let mut poll_delay = initial_delay;
         let mut next_poll = Instant::now();
         let mut polling = 0;
-        let mut next_log = Instant::now() + Duration::from_secs(2);
+        let mut next_update = Instant::now();
+        let total_checks: usize = jobs.iter().map(|job| job.rules.len()).sum();
 
         while submissions.len() < self.config.concurrency.get() {
             let Some(job) = files.next() else { break };
@@ -227,20 +228,26 @@ impl Engine {
         }
 
         while !submissions.is_empty() || !pending.is_empty() {
+            if let Some(update) = on_queue
+                && Instant::now() >= next_update
+            {
+                let completed_checks: usize = reports
+                    .iter()
+                    .map(|file: &FileProgress| file.rules_checked)
+                    .sum();
+                update(QueueProgress {
+                    total: jobs.len(),
+                    completed: reports.len(),
+                    remaining_checks: total_checks - completed_checks,
+                    waiting: files.len(),
+                    submitting: submissions.len(),
+                    gateway_pending: pending.len(),
+                    polling,
+                })?;
+                next_update = Instant::now() + Duration::from_millis(250);
+            }
             tokio::select! {
-                _ = tokio::time::sleep_until(next_log), if on_queue.is_some() => {
-                    if let Some(log) = on_queue {
-                        log(QueueProgress {
-                            total: jobs.len(),
-                            completed: reports.len(),
-                            waiting: files.len(),
-                            submitting: submissions.len(),
-                            gateway_pending: pending.len(),
-                            polling,
-                        });
-                    }
-                    next_log = Instant::now() + Duration::from_secs(5);
-                }
+                _ = tokio::time::sleep_until(next_update), if on_queue.is_some() => {}
                 result = submissions.join_next(), if !submissions.is_empty() => {
                     let (file, result) = result.expect("submission task")??;
                     if let Some(job) = files.next() {
@@ -363,10 +370,11 @@ struct FileContext {
     provider: Arc<Gateway>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
 pub(crate) struct QueueProgress {
     pub total: usize,
     pub completed: usize,
+    pub remaining_checks: usize,
     pub waiting: usize,
     pub submitting: usize,
     pub gateway_pending: usize,
@@ -375,6 +383,7 @@ pub(crate) struct QueueProgress {
 
 pub struct FileProgress {
     pub path: PathBuf,
+    pub rules_checked: usize,
     pub api_requests: usize,
     pub cache_hits: usize,
     pub violations: Vec<Violation>,
@@ -561,6 +570,7 @@ impl PreparedFile {
         apply_nllint_ignores(&ignored_lines, &mut violations);
         let report = FileProgress {
             path,
+            rules_checked: keys.len(),
             api_requests: usize::from(!missing.is_empty()),
             cache_hits: keys.len() - missing.len(),
             violations,

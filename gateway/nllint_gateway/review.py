@@ -25,17 +25,17 @@ from .services import ReviewServices, principal_for, request_db, services_for
 from .settings import Settings
 from .trace_search import (
     ANNOTATION_FILTERS,
-    AcceleratedSearch,
-    accelerated_rows,
     FILTERS,
     RANGE_COUNTS,
     RULE_VERSION_ID,
     SPLIT_SQL,
     TRACE_SORTS,
+    AcceleratedSearch,
     EvalSplit,
     ReviewerOrigin,
     TraceSearch,
     TraceSort,
+    accelerated_rows,
     search_rows,
 )
 
@@ -624,9 +624,7 @@ async def revision(conn, pair: ReviewPair) -> None:
         pair.key_id,
         pair.project_id,
     )
-    await conn.execute(
-        "UPDATE file_rules SET revision=$2 WHERE id=$1", pair.id, value
-    )
+    await conn.execute("UPDATE file_rules SET revision=$2 WHERE id=$1", pair.id, value)
 
 
 _IDENTITY_JSON = TypeAdapter(dict[str, JsonValue] | None)

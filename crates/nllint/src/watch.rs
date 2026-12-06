@@ -1,8 +1,10 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
+    env,
     io::{self, BufRead, IsTerminal, Write},
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
 
 use anyhow::Context;
@@ -260,21 +262,38 @@ async fn run_once(
         );
     }
     let started = tokio::time::Instant::now();
-    let mut last_progress = None;
-    let mut log_progress = |progress: QueueProgress| {
-        if last_progress == Some(progress) {
-            return;
+    // Older extensions only understand the original stream messages.
+    let stream_progress = options.stream
+        && options.stdout
+        && env::var_os("NLLINT_WATCH_PROGRESS").is_some_and(|value| value == "1");
+    let mut last_sent = None;
+    let mut last_logged = None;
+    let mut next_log = started + Duration::from_secs(2);
+    let mut update_progress = |progress: QueueProgress| {
+        if stream_progress && last_sent != Some(progress) {
+            write_json_line(&RunProgress {
+                schema_version: PROTOCOL_VERSION,
+                kind: "run_progress",
+                sequence,
+                counts: progress,
+            })?;
+            last_sent = Some(progress);
         }
-        last_progress = Some(progress);
-        eprintln!(
-            "Check {sequence} · {}/{} files checked · client: {} waiting, {} preparing/sending · gateway: {} pending, {} in poll round",
-            progress.completed,
-            progress.total,
-            progress.waiting,
-            progress.submitting,
-            progress.gateway_pending,
-            progress.polling,
-        );
+        let now = tokio::time::Instant::now();
+        if now >= next_log && last_logged != Some(progress) {
+            last_logged = Some(progress);
+            next_log = now + Duration::from_secs(5);
+            eprintln!(
+                "Check {sequence} · {}/{} files checked · client: {} waiting, {} preparing/sending · gateway: {} pending, {} in poll round",
+                progress.completed,
+                progress.total,
+                progress.waiting,
+                progress.submitting,
+                progress.gateway_pending,
+                progress.polling,
+            );
+        }
+        Ok(())
     };
     let result = async {
         let provider = Arc::new(Gateway::from_config(config, root).await?);
@@ -294,14 +313,14 @@ async fn run_once(
                     }
                     Ok(())
                 },
-                Some(&mut log_progress),
+                Some(&mut update_progress),
             )
             .await
     }
     .await;
     match result {
         Ok(report) => {
-            if report.api_requests > 0 || last_progress.is_some() {
+            if report.api_requests > 0 || last_logged.is_some() {
                 eprintln!(
                     "Check {sequence} finished · {} files checked, {} submitted · {:.1}s",
                     report.files_checked,
@@ -496,6 +515,15 @@ async fn write_snapshot(path: PathBuf, snapshot: Snapshot) -> anyhow::Result<()>
         Ok::<_, anyhow::Error>(())
     })
     .await?
+}
+
+#[derive(Serialize)]
+struct RunProgress {
+    schema_version: u8,
+    kind: &'static str,
+    sequence: u64,
+    #[serde(flatten)]
+    counts: QueueProgress,
 }
 
 #[derive(Serialize)]
@@ -762,6 +790,7 @@ mod tests {
     #[test]
     fn file_result_contains_only_its_file() {
         let file = FileProgress {
+            rules_checked: 1,
             path: "src/a.ts".into(),
             api_requests: 1,
             cache_hits: 0,

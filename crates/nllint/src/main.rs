@@ -13,23 +13,39 @@ use std::{
 };
 
 use anyhow::{Context, ensure};
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use nllint::{
     Config, Engine,
     config::{self, PROJECT_SETTINGS},
     files,
     gateway::{Credentials, Gateway},
+    precondition::CommandPrecondition,
     report,
     watch::{self, WatchOptions},
 };
 
 #[derive(Parser)]
-#[command(version, about)]
+#[command(
+    version,
+    about = "Run NLLint checks for the current project. Bare nllint is an alias for nllint check."
+)]
 struct Cli {
     #[arg(long, global = true, value_name = "PATH")]
     config: Option<PathBuf>,
     #[arg(long, global = true)]
     include_git_ignored: bool,
+    /// Stream file findings before the final report or watch snapshot.
+    #[arg(long, global = true)]
+    stream: bool,
+    #[command(flatten)]
+    check: CheckOptions,
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Args)]
+struct CheckOptions {
+    /// List selected files without running checks.
     #[arg(long)]
     dry_run: bool,
     /// Check only this project-relative file. Repeat to check an evaluation set.
@@ -38,43 +54,24 @@ struct Cli {
     /// Print a one-shot check as structured JSON instead of human-readable text.
     #[arg(long)]
     json: bool,
-    /// Stream file findings before the final report or watch snapshot.
-    #[arg(long, global = true)]
-    stream: bool,
     /// Ignore cached results for this check without changing the project's cache.
     #[arg(long)]
     force_fresh: bool,
-    #[command(subcommand)]
-    command: Option<Command>,
+}
+
+impl CheckOptions {
+    fn merge(&mut self, other: Self) {
+        self.dry_run |= other.dry_run;
+        self.paths.extend(other.paths);
+        self.json |= other.json;
+        self.force_fresh |= other.force_fresh;
+    }
 }
 
 #[derive(Subcommand)]
 enum Command {
-    /// Run the local FastAPI gateway and built control plane.
-    Serve {
-        #[arg(short = 'd', long)]
-        detach: bool,
-    },
-    /// Stop the local gateway started by serve --detach.
-    Stop,
-    /// Print the discovered project settings path, if configured.
-    ConfigPath,
-
-    /// Create a starter JSONC config, prompt, and rule in the current project.
-    Init,
-    /// Print the JSON Schema derived from the Rust config types.
-    Schema {
-        /// Write the schema to this path instead of stdout.
-        #[arg(long)]
-        output: Option<PathBuf>,
-        #[arg(long)]
-        credentials: bool,
-    },
-    /// Search, annotate, and evaluate gateway traces using JSON.
-    Review {
-        #[command(subcommand)]
-        action: ReviewCommand,
-    },
+    /// Run the linter once (same as bare nllint).
+    Check(CheckOptions),
     /// Watch the project and emit complete diagnostic snapshots as JSON Lines.
     Watch {
         /// Atomically replace this file with the latest JSON snapshot.
@@ -84,6 +81,62 @@ enum Command {
         #[arg(long)]
         no_stdout: bool,
     },
+    /// Search, annotate, and evaluate gateway traces using JSON.
+    Review {
+        #[command(subcommand)]
+        action: ReviewCommand,
+    },
+    /// Manage the local gateway HTTP server.
+    Gateway {
+        #[command(subcommand)]
+        action: GatewayAction,
+    },
+    /// Find, create, or generate schemas for NLLint settings.
+    Config {
+        #[command(subcommand)]
+        action: ConfigAction,
+    },
+    /// Print and run the project's precondition without linting files.
+    Precondition {
+        #[command(subcommand)]
+        action: Option<PreconditionAction>,
+    },
+}
+
+#[derive(Subcommand)]
+enum GatewayAction {
+    /// Start the local gateway HTTP server and its web interface.
+    Start {
+        #[arg(short = 'd', long)]
+        detach: bool,
+    },
+    /// Stop the local gateway started with gateway start --detach.
+    Stop,
+}
+
+#[derive(Subcommand)]
+enum ConfigAction {
+    /// Print the discovered project settings path, if configured.
+    Path,
+    /// Create a starter JSONC config, prompt, and rule in the current project.
+    Init,
+    /// Print the JSON Schema derived from the Rust config types.
+    Schema {
+        /// Write the schema to this path instead of stdout.
+        #[arg(long)]
+        output: Option<PathBuf>,
+        /// Generate the credentials schema instead of the project schema.
+        #[arg(long)]
+        credentials: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum PreconditionAction {
+    /// Print and run the configured precondition, the default action.
+    Check,
+    /// Print the configured command as a JSON array without running it.
+    Print,
 }
 
 #[tokio::main]
@@ -99,61 +152,85 @@ async fn main() {
 }
 
 async fn run() -> anyhow::Result<i32> {
-    let cli = Cli::parse();
+    let mut cli = Cli::parse();
     let explicit = cli.config.as_deref().map(absolute).transpose()?;
     let config_path = match &cli.command {
-        Some(Command::Serve { .. } | Command::Stop | Command::Schema { .. }) => None,
-        Some(Command::Init) => Some(explicit.unwrap_or(absolute(Path::new(PROJECT_SETTINGS))?)),
+        Some(
+            Command::Gateway { .. }
+            | Command::Config {
+                action: ConfigAction::Schema { .. },
+            },
+        ) => None,
+        Some(Command::Config {
+            action: ConfigAction::Init,
+        }) => Some(explicit.unwrap_or(absolute(Path::new(PROJECT_SETTINGS))?)),
         _ => match explicit {
             Some(path) => Some(path),
             None => config::discover(&std::env::current_dir()?).await?,
         },
     };
     ensure!(
-        cli.paths.is_empty() || cli.command.is_none(),
+        cli.check.paths.is_empty() || matches!(cli.command, None | Some(Command::Check(_))),
         "--file is only valid for one-shot checks"
     );
     match cli.command {
-        Some(Command::Serve { detach }) => gateway_process::serve(detach).await,
-        Some(Command::Stop) => gateway_process::stop().await,
+        Some(Command::Gateway { action }) => match action {
+            GatewayAction::Start { detach } => gateway_process::start(detach).await,
+            GatewayAction::Stop => gateway_process::stop().await,
+        },
         Some(Command::Review { action }) => review_command::run(action, config_path).await,
-        Some(Command::ConfigPath) => {
-            if let Some(path) = config_path {
-                println!("{}", path.display());
+        Some(Command::Config { action }) => match action {
+            ConfigAction::Path => {
+                if let Some(path) = config_path {
+                    println!("{}", path.display());
+                }
+                Ok(0)
             }
-            Ok(0)
+            ConfigAction::Init => {
+                ensure!(!cli.check.json, "--json is only valid for one-shot checks");
+                ensure!(!cli.stream, "--stream is only valid for checks and watch");
+                ensure!(
+                    !cli.check.force_fresh,
+                    "--force-fresh is only valid for one-shot checks"
+                );
+                init(&config_path.context("missing project settings path")?)?;
+                Ok(0)
+            }
+            ConfigAction::Schema {
+                output,
+                credentials,
+            } => {
+                ensure!(!cli.check.json, "--json is only valid for one-shot checks");
+                ensure!(!cli.stream, "--stream is only valid for checks and watch");
+                ensure!(
+                    !cli.check.force_fresh,
+                    "--force-fresh is only valid for one-shot checks"
+                );
+                schema(output.as_deref(), credentials)?;
+                Ok(0)
+            }
+        },
+        Some(Command::Precondition { action }) => {
+            ensure!(!cli.check.json, "--json is only valid for one-shot checks");
+            ensure!(!cli.stream, "--stream is only valid for checks and watch");
+            ensure!(
+                !cli.check.dry_run,
+                "use nllint precondition print to inspect the command"
+            );
+            ensure!(
+                !cli.check.force_fresh,
+                "--force-fresh is only valid for one-shot checks"
+            );
+            precondition(config_path, action.unwrap_or(PreconditionAction::Check)).await
         }
 
-        Some(Command::Init) => {
-            ensure!(!cli.json, "--json is only valid for one-shot checks");
-            ensure!(!cli.stream, "--stream is only valid for checks and watch");
-            ensure!(
-                !cli.force_fresh,
-                "--force-fresh is only valid for one-shot checks"
-            );
-            init(&config_path.context("missing project settings path")?)?;
-            Ok(0)
-        }
-        Some(Command::Schema {
-            output,
-            credentials,
-        }) => {
-            ensure!(!cli.json, "--json is only valid for one-shot checks");
-            ensure!(!cli.stream, "--stream is only valid for checks and watch");
-            ensure!(
-                !cli.force_fresh,
-                "--force-fresh is only valid for one-shot checks"
-            );
-            schema(output.as_deref(), credentials)?;
-            Ok(0)
-        }
         Some(Command::Watch { output, no_stdout }) => {
-            ensure!(!cli.json, "watch already emits JSON Lines");
+            ensure!(!cli.check.json, "watch already emits JSON Lines");
             ensure!(
-                !cli.force_fresh,
+                !cli.check.force_fresh,
                 "--force-fresh is only valid for one-shot checks"
             );
-            ensure!(!cli.dry_run, "--dry-run cannot be used with watch");
+            ensure!(!cli.check.dry_run, "--dry-run cannot be used with watch");
             ensure!(!cli.stream || !no_stdout, "--stream requires stdout");
             ensure!(
                 output.is_some() || !no_stdout,
@@ -174,10 +251,16 @@ async fn run() -> anyhow::Result<i32> {
             .await?;
             Ok(0)
         }
-        None => {
+        action @ (None | Some(Command::Check(_))) => {
+            if let Some(Command::Check(options)) = action {
+                cli.check.merge(options);
+            }
             let Some(config_path) = config_path else {
-                ensure!(cli.paths.is_empty(), "--file requires project settings");
-                if cli.json {
+                ensure!(
+                    cli.check.paths.is_empty(),
+                    "--file requires project settings"
+                );
+                if cli.check.json {
                     println!(
                         "{}",
                         serde_json::json!({"files_checked":0,"rules":0,"api_requests":0,"cache_hits":0,"violations":[],"precondition_failure":null})
@@ -190,14 +273,42 @@ async fn run() -> anyhow::Result<i32> {
             check(
                 config_path,
                 cli.include_git_ignored,
-                cli.dry_run,
-                cli.json,
+                cli.check.dry_run,
+                cli.check.json,
                 cli.stream,
-                cli.force_fresh,
-                cli.paths,
+                cli.check.force_fresh,
+                cli.check.paths,
             )
             .await
         }
+    }
+}
+
+async fn precondition(
+    config_path: Option<PathBuf>,
+    action: PreconditionAction,
+) -> anyhow::Result<i32> {
+    let Some(path) = config_path else {
+        println!("No project settings found.");
+        return Ok(0);
+    };
+    let (root, config) = config::load_project(&path).await?;
+    let Some(condition) = config.precondition else {
+        println!("No precondition configured.");
+        return Ok(0);
+    };
+    println!("{}", serde_json::to_string(&condition.command)?);
+    if matches!(action, PreconditionAction::Print) {
+        return Ok(0);
+    }
+    std::io::stdout().flush()?;
+    let status = CommandPrecondition::new(condition).run(&root).await?;
+    if status.success() {
+        println!("Precondition passed.");
+        Ok(0)
+    } else {
+        eprintln!("nllint: precondition failed ({status})");
+        Ok(1)
     }
 }
 

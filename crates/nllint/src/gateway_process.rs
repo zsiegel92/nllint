@@ -6,7 +6,7 @@ use std::{
 
 use anyhow::Context;
 
-pub async fn serve(detach: bool) -> anyhow::Result<i32> {
+pub async fn start(detach: bool) -> anyhow::Result<i32> {
     let gateway = std::env::var_os("NLLINT_GATEWAY_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../gateway"));
@@ -167,7 +167,7 @@ mod detached {
         let run = RunDirectory::lock()?;
         if let Some(gateway) = run.current()? {
             anyhow::bail!(
-                "gateway is already running (PID {}); use nllint stop first",
+                "gateway is already running (PID {}); use nllint gateway stop first",
                 gateway.pid
             );
         }
