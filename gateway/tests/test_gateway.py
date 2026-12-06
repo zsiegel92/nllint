@@ -358,6 +358,18 @@ class GatewayTest(unittest.TestCase):
             self.assertEqual(
                 client.get(f"/v1/lint/{trace_id}", headers=key).status_code, 202
             )
+            batch = self.json(
+                client.post(
+                    "/v1/lint/results",
+                    headers=key,
+                    json={"ids": [trace_id, renamed, trace_id]},
+                )
+            )
+            self.assertEqual([item["id"] for item in batch], [trace_id, renamed])
+            self.assertEqual([item["status"] for item in batch], ["pending", "ready"])
+            self.assertEqual(
+                batch[1], self.json(client.get(f"/v1/lint/{renamed}", headers=key))
+            )
             self.assertEqual(
                 self.wait(client, key, trace_id)[1]["ranges"][0]["start"], 2
             )
@@ -1387,6 +1399,12 @@ class GatewayTest(unittest.TestCase):
             self.assertEqual(client.get(path).status_code, 404)
             self.assertEqual(
                 client.get(f"/v1/lint/{trace_id}", headers=other_key).status_code, 404
+            )
+            self.assertEqual(
+                client.post(
+                    "/v1/lint/results", headers=other_key, json={"ids": [trace_id]}
+                ).status_code,
+                404,
             )
             self.assertEqual(
                 client.put(

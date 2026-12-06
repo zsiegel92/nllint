@@ -1,5 +1,6 @@
 import json
-from typing import Literal
+from collections import defaultdict
+from typing import Annotated, Literal
 
 from blake3 import blake3
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -35,6 +36,14 @@ class ReadyLintResult(Strict):
     version: str
     status: Literal["ready"] = "ready"
     results: list[RuleResult]
+
+
+LintResult = PendingLintResult | ReadyLintResult
+TraceId = Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")]
+
+
+class LintStatusRequest(Strict):
+    ids: list[TraceId] = Field(min_length=1, max_length=256)
 
 
 def digest(text: str) -> str:
@@ -187,6 +196,14 @@ async def lint(body: LintRequest, request: Request, key_id: int = Depends(client
     )
 
 
+@router.post("/lint/results", summary="Read lint results for up to 256 traces")
+async def results(
+    body: LintStatusRequest, request: Request, key_id: int = Depends(client_key)
+) -> list[LintResult]:
+    async with request_db(request, readonly=True) as conn:
+        return await read_results(conn, body.ids, key_id)
+
+
 @router.get(
     "/lint/{trace_id}",
     summary="Read lint results",
@@ -202,40 +219,67 @@ async def result(trace_id: str, request: Request, key_id: int = Depends(client_k
     )
 
 
-async def read_result(
-    conn, trace_id: str, key_id: int
-) -> PendingLintResult | ReadyLintResult:
+async def read_result(conn, trace_id: str, key_id: int) -> LintResult:
+    return (await read_results(conn, [trace_id], key_id))[0]
+
+
+async def read_results(conn, trace_ids: list[str], key_id: int) -> list[LintResult]:
+    trace_ids = list(dict.fromkeys(trace_ids))
     rows = await conn.fetch(
         """
-        SELECT tr.rule_id,r.id,r.stage,r.pair_id,t.version,f.file_label FROM traces t
+        SELECT t.id AS trace_id,tr.rule_id,r.id,r.stage,r.pair_id,t.version,f.file_label
+        FROM traces t
         JOIN trace_runs tr ON tr.trace_id=t.id JOIN runs r ON r.id=tr.run_id
         JOIN file_rules f ON f.id=r.pair_id
-        WHERE t.id=$1 AND t.key_id=$2 ORDER BY tr.rule_id
-    """,
-        trace_id,
+        WHERE t.id=ANY($1::text[]) AND t.key_id=$2 ORDER BY tr.rule_id
+        """,
+        trace_ids,
         key_id,
     )
-    if not rows:
+    by_trace = defaultdict(list)
+    for row in rows:
+        by_trace[row["trace_id"]].append(row)
+    if len(by_trace) != len(trace_ids):
         raise HTTPException(404, "Lint job not found")
-    version = rows[0]["version"]
-    unconfirmed = [row for row in rows if row["file_label"] is not False]
-    if any(row["stage"] == "failed" for row in unconfirmed):
-        return PendingLintResult(id=trace_id, version=version, status="failed")
-    if any(row["stage"] != "ready" for row in unconfirmed):
-        return PendingLintResult(id=trace_id, version=version, status="pending")
-    by_run = await result_ranges(conn, [row["id"] for row in rows])
-    return ReadyLintResult(
-        id=trace_id,
-        version=version,
-        results=[
-            RuleResult(
-                rule_id=row["rule_id"],
-                pair_id=row["pair_id"],
-                ranges=by_run.get(row["id"], []),
+
+    statuses: dict[str, Literal["pending", "failed", "ready"]] = {}
+    ready_ids: set[int] = set()
+    for trace_id, trace_rows in by_trace.items():
+        stages = {row["stage"] for row in trace_rows if row["file_label"] is not False}
+        if "failed" in stages:
+            statuses[trace_id] = "failed"
+        elif stages - {"ready"}:
+            statuses[trace_id] = "pending"
+        else:
+            statuses[trace_id] = "ready"
+            ready_ids.update(row["id"] for row in trace_rows)
+    by_run = await result_ranges(conn, list(ready_ids)) if ready_ids else {}
+
+    results: list[LintResult] = []
+    for trace_id in trace_ids:
+        trace_rows = by_trace[trace_id]
+        version = trace_rows[0]["version"]
+        status = statuses[trace_id]
+        if status == "ready":
+            results.append(
+                ReadyLintResult(
+                    id=trace_id,
+                    version=version,
+                    results=[
+                        RuleResult(
+                            rule_id=row["rule_id"],
+                            pair_id=row["pair_id"],
+                            ranges=by_run.get(row["id"], []),
+                        )
+                        for row in trace_rows
+                    ],
+                )
             )
-            for row in rows
-        ],
-    )
+        else:
+            results.append(
+                PendingLintResult(id=trace_id, version=version, status=status)
+            )
+    return results
 
 
 async def result_ranges(conn, run_ids: list[int]) -> dict[int, list[LintFinding]]:

@@ -19,7 +19,7 @@ The extension discovers `.nllintrc.jsonc` files in the workspace. When it finds 
 
 Set `NLLINT_GATEWAY_BASE_URL` and `NLLINT_GATEWAY_API_KEY` on the extension host or store them in `~/.config/nllint/config.json`. Use the keys `gateway_base_url` and `gateway_api_key` in that JSON file. The binary defaults to `nllint` on `PATH` and can fall back to `~/.local/bin/nllint`. Set `nllint.executablePath` to override it.
 
-Run **NLLint: Restart Watchers** after adding external settings or changing credentials. Use **NLLint: Show Output** for errors and precondition output. Set `nllint.trace.server` to `messages` or `verbose` to inspect the watch protocol.
+Run **NLLint: Restart Watchers** after adding external settings or changing credentials. Use **NLLint: Show Output** for check progress, errors, and precondition output. Longer checks show how many files are waiting locally, being prepared or sent, pending on the gateway, and included in the current bulk poll. Checks that submit files also show a completion summary. Set `nllint.trace.server` to `messages` or `verbose` to inspect the watch protocol.
 
 For development, run `pnpm install --frozen-lockfile`, `pnpm check`, and `pnpm build` in this directory.
 

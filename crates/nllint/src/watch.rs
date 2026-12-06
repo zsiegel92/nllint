@@ -12,7 +12,7 @@ use tokio::sync::mpsc;
 
 use crate::{
     Config, Engine, config,
-    engine::{FileProgress, RunReport, Violation},
+    engine::{FileProgress, QueueProgress, RunReport, Violation},
     files::{self, FileMatcher},
     gateway::Gateway,
     precondition::PreconditionFailure,
@@ -259,6 +259,23 @@ async fn run_once(
             state,
         );
     }
+    let started = tokio::time::Instant::now();
+    let mut last_progress = None;
+    let mut log_progress = |progress: QueueProgress| {
+        if last_progress == Some(progress) {
+            return;
+        }
+        last_progress = Some(progress);
+        eprintln!(
+            "Check {sequence} · {}/{} files checked · client: {} waiting, {} preparing/sending · gateway: {} pending, {} in poll round",
+            progress.completed,
+            progress.total,
+            progress.waiting,
+            progress.submitting,
+            progress.gateway_pending,
+            progress.polling,
+        );
+    };
     let result = async {
         let provider = Arc::new(Gateway::from_config(config, root).await?);
         let engine = Engine::new(root.to_owned(), config.clone(), provider);
@@ -277,12 +294,21 @@ async fn run_once(
                     }
                     Ok(())
                 },
+                Some(&mut log_progress),
             )
             .await
     }
     .await;
     match result {
         Ok(report) => {
+            if report.api_requests > 0 || last_progress.is_some() {
+                eprintln!(
+                    "Check {sequence} finished · {} files checked, {} submitted · {:.1}s",
+                    report.files_checked,
+                    report.api_requests,
+                    started.elapsed().as_secs_f64(),
+                );
+            }
             Snapshot::from_report(root, sequence, report, updated_paths, full_update, state)
         }
         Err(error) => Snapshot::error(root, sequence, format!("{error:#}"), state),

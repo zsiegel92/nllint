@@ -1,6 +1,6 @@
 use std::{
     path::Path,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, ensure};
@@ -27,6 +27,37 @@ pub struct Finding {
     #[serde(flatten)]
     pub region: LineRegion,
     pub confidence: f64,
+}
+
+pub const LINT_STATUS_BATCH_SIZE: usize = 256;
+
+#[derive(Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum LintStatus {
+    Ready { results: Vec<RuleAnswer> },
+    Pending,
+    Failed,
+}
+
+#[derive(Deserialize)]
+pub struct LintResult {
+    pub id: String,
+    version: String,
+    #[serde(flatten)]
+    pub status: LintStatus,
+}
+
+impl LintResult {
+    fn validate(&self, expected_version: &str) -> anyhow::Result<()> {
+        if self.version != expected_version {
+            return Err(VersionChanged.into());
+        }
+        ensure!(
+            self.id.len() == 32 && self.id.bytes().all(|c| c.is_ascii_hexdigit()),
+            "invalid gateway job ID"
+        );
+        Ok(())
+    }
 }
 
 type PairIdentity = [String; 5];
@@ -135,6 +166,13 @@ impl Gateway {
         request: reqwest::RequestBuilder,
     ) -> anyhow::Result<T> {
         let _permit = request_limit::acquire().await?;
+        self.send(request).await
+    }
+
+    async fn send<T: serde::de::DeserializeOwned>(
+        &self,
+        request: reqwest::RequestBuilder,
+    ) -> anyhow::Result<T> {
         let response = request
             .bearer_auth(&self.api_key)
             .send()
@@ -234,64 +272,56 @@ impl Gateway {
         }
     }
 
-    pub async fn lint(
+    pub async fn submit_lint(
         &self,
         prompt: &str,
         path: &str,
         source: &str,
         rules: &[(&Rule, String)],
         expected_version: &str,
-    ) -> anyhow::Result<Vec<RuleAnswer>> {
-        #[derive(Deserialize)]
-        struct Status {
-            id: String,
-            status: String,
-            version: String,
-            results: Option<Vec<RuleAnswer>>,
-        }
-        let url = format!("{}/v1/lint", self.base_url);
-        let mut state: Status = self
-            .request(self.http.post(&url).json(&json!({
-                "project": self.project, "path": path, "source": source, "prompt": prompt,
-                "rules": rules.iter().map(|(rule, path)| json!({
-                    "id": rule.id, "path": path, "text": rule.markdown
-                })).collect::<Vec<_>>(),
-            })))
+    ) -> anyhow::Result<LintResult> {
+        // The engine bounds concurrent submissions independently of other HTTP calls.
+        let result: LintResult = self
+            .send(
+                self.http
+                    .post(format!("{}/v1/lint", self.base_url))
+                    .json(&json!({
+                        "project": self.project, "path": path, "source": source, "prompt": prompt,
+                        "rules": rules.iter().map(|(rule, path)| json!({
+                            "id": rule.id, "path": path, "text": rule.markdown
+                        })).collect::<Vec<_>>(),
+                    })),
+            )
             .await?;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(600);
-        let mut delay = Duration::from_millis(500);
-        loop {
-            if state.version != expected_version {
-                return Err(VersionChanged.into());
-            }
-            match state.status.as_str() {
-                "ready" => return state.results.context("gateway omitted results"),
-                "pending" => (),
-                _ => anyhow::bail!(
-                    "gateway job {} failed; open its trace for details",
-                    state.id
-                ),
-            }
-            ensure!(
-                tokio::time::Instant::now() < deadline,
-                "gateway job {} timed out",
-                state.id
-            );
-            ensure!(
-                state.id.len() == 32 && state.id.bytes().all(|c| c.is_ascii_hexdigit()),
-                "invalid gateway job ID"
-            );
-            tokio::time::sleep(delay).await;
-            match self
-                .request(self.http.get(format!("{url}/{}", state.id)))
-                .await
-            {
-                Ok(result) => state = result,
-                Err(error) if is_transient(&error) => (),
-                Err(error) => return Err(error),
-            }
-            delay = (delay * 2).min(Duration::from_secs(5));
+        result.validate(expected_version)?;
+        Ok(result)
+    }
+
+    pub async fn lint_results(
+        &self,
+        ids: &[String],
+        expected_version: &str,
+    ) -> anyhow::Result<Vec<LintResult>> {
+        let results: Vec<LintResult> = match self
+            .request(
+                self.http
+                    .post(format!("{}/v1/lint/results", self.base_url))
+                    .json(&json!({ "ids": ids })),
+            )
+            .await
+        {
+            Ok(results) => results,
+            Err(error) if is_transient(&error) => return Ok(Vec::new()),
+            Err(error) => return Err(error),
+        };
+        ensure!(
+            results.iter().map(|result| &result.id).eq(ids),
+            "gateway returned the wrong lint job IDs"
+        );
+        for result in &results {
+            result.validate(expected_version)?;
         }
+        Ok(results)
     }
 }
 

@@ -2,17 +2,21 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
     sync::Arc,
+    time::Duration,
 };
 
 use anyhow::{Context, ensure};
 use serde::{Deserialize, Serialize};
-use tokio::task::JoinSet;
+use tokio::{task::JoinSet, time::Instant};
 
 use crate::{
     cache::{CACHE_FILE, Cache},
     config::Config,
     files,
-    gateway::{Gateway, RuleAnswer, SyncState, VersionChanged},
+    gateway::{
+        Gateway, LINT_STATUS_BATCH_SIZE, LintResult, LintStatus, RuleAnswer, SyncState,
+        VersionChanged,
+    },
     hash,
     precondition::{CommandPrecondition, Precondition, PreconditionFailure},
     rule::{self, Rule, Severity},
@@ -110,7 +114,8 @@ impl Engine {
         files: Vec<PathBuf>,
         on_file: impl FnMut(&FileProgress) -> anyhow::Result<()>,
     ) -> anyhow::Result<RunReport> {
-        self.run_files_with_sync(files, 0, false, on_file).await
+        self.run_files_with_sync(files, 0, false, on_file, None)
+            .await
     }
 
     pub(crate) async fn run_files_with_sync(
@@ -119,6 +124,7 @@ impl Engine {
         interval: u64,
         require_sync: bool,
         mut on_file: impl FnMut(&FileProgress) -> anyhow::Result<()>,
+        mut on_queue: Option<&mut dyn FnMut(QueueProgress)>,
     ) -> anyhow::Result<RunReport> {
         let rules = Arc::new(rule::load(&self.root.join(&self.config.rules_dir)).await?);
         validate_rule_sets(&self.config, &rules)?;
@@ -174,13 +180,13 @@ impl Engine {
             provider: Arc::clone(&self.provider),
         });
         let mut reports = match self
-            .dispatch(Arc::clone(&context), &jobs, &mut on_file)
+            .dispatch(Arc::clone(&context), &jobs, &mut on_file, &mut on_queue)
             .await
         {
             Err(error) if error.is::<VersionChanged>() => {
                 let mut updated = (*context).clone();
                 updated.sync = self.provider.sync(&updated.cache, 0, require_sync).await?;
-                self.dispatch(Arc::new(updated), &jobs, &mut on_file)
+                self.dispatch(Arc::new(updated), &jobs, &mut on_file, &mut on_queue)
                     .await?
             }
             result => result?,
@@ -202,21 +208,102 @@ impl Engine {
         context: Arc<FileContext>,
         jobs: &[FileJob],
         on_file: &mut impl FnMut(&FileProgress) -> anyhow::Result<()>,
+        on_queue: &mut Option<&mut dyn FnMut(QueueProgress)>,
     ) -> anyhow::Result<Vec<FileProgress>> {
-        let mut pending = jobs.iter().cloned();
-        let mut tasks = JoinSet::new();
+        let mut files = jobs.iter().cloned();
+        let mut submissions = JoinSet::new();
+        let mut polls = JoinSet::new();
+        let mut pending = BTreeMap::new();
         let mut reports = Vec::new();
-        for _ in 0..self.config.concurrency.get() {
-            if let Some(job) = pending.next() {
-                spawn_file(&mut tasks, Arc::clone(&context), job);
-            }
+        let initial_delay = Duration::from_millis(500);
+        let mut poll_delay = initial_delay;
+        let mut next_poll = Instant::now();
+        let mut polling = 0;
+        let mut next_log = Instant::now() + Duration::from_secs(2);
+
+        while submissions.len() < self.config.concurrency.get() {
+            let Some(job) = files.next() else { break };
+            spawn_file(&mut submissions, Arc::clone(&context), job);
         }
-        while let Some(result) = tasks.join_next().await {
-            let report = result??;
-            on_file(&report)?;
-            reports.push(report);
-            if let Some(job) = pending.next() {
-                spawn_file(&mut tasks, Arc::clone(&context), job);
+
+        while !submissions.is_empty() || !pending.is_empty() {
+            tokio::select! {
+                _ = tokio::time::sleep_until(next_log), if on_queue.is_some() => {
+                    if let Some(log) = on_queue {
+                        log(QueueProgress {
+                            total: jobs.len(),
+                            completed: reports.len(),
+                            waiting: files.len(),
+                            submitting: submissions.len(),
+                            gateway_pending: pending.len(),
+                            polling,
+                        });
+                    }
+                    next_log = Instant::now() + Duration::from_secs(5);
+                }
+                result = submissions.join_next(), if !submissions.is_empty() => {
+                    let (file, result) = result.expect("submission task")??;
+                    if let Some(job) = files.next() {
+                        spawn_file(&mut submissions, Arc::clone(&context), job);
+                    }
+                    match result {
+                        Some(LintResult { id, status: LintStatus::Pending, .. }) => {
+                            if pending.is_empty() {
+                                poll_delay = initial_delay;
+                                next_poll = Instant::now() + poll_delay;
+                            }
+                            ensure!(pending.insert(id, file).is_none(), "duplicate lint job ID");
+                            continue;
+                        }
+                        Some(LintResult { status: LintStatus::Failed, id, .. }) => {
+                            anyhow::bail!("gateway job {id} failed; open its trace for details");
+                        }
+                        Some(LintResult { status: LintStatus::Ready { results }, .. }) => {
+                            reports.push(file.finish(&context, results, on_file).await?);
+                        }
+                        None => reports.push(file.finish(&context, Vec::new(), on_file).await?),
+                    }
+                }
+                _ = tokio::time::sleep_until(next_poll), if !pending.is_empty() && polls.is_empty() => {
+                    let ids = pending.keys().cloned().collect::<Vec<_>>();
+                    polling = ids.len();
+                    let context = Arc::clone(&context);
+                    polls.spawn(async move {
+                        let mut completed = Vec::new();
+                        for batch in ids.chunks(LINT_STATUS_BATCH_SIZE) {
+                            completed.extend(
+                                context.provider.lint_results(batch, &context.sync.version)
+                                    .await?
+                                    .into_iter()
+                                    .filter(|result| !matches!(result.status, LintStatus::Pending)),
+                            );
+                        }
+                        Ok::<_, anyhow::Error>(completed)
+                    });
+                }
+                result = polls.join_next(), if !polls.is_empty() => {
+                    polling = 0;
+                    let completed = result.expect("bulk poll task")??;
+                    let progressed = !completed.is_empty();
+                    for result in completed {
+                        match result.status {
+                            LintStatus::Pending => {}
+                            LintStatus::Failed => anyhow::bail!(
+                                "gateway job {} failed; open its trace for details", result.id
+                            ),
+                            LintStatus::Ready { results } => {
+                                let file = pending.remove(&result.id).context("unknown lint job ID")?;
+                                reports.push(file.finish(&context, results, on_file).await?);
+                            }
+                        }
+                    }
+                    poll_delay = if progressed {
+                        initial_delay
+                    } else {
+                        (poll_delay * 2).min(Duration::from_secs(5))
+                    };
+                    next_poll = Instant::now() + poll_delay;
+                }
             }
         }
         Ok(reports)
@@ -245,11 +332,11 @@ fn validate_rule_sets(config: &Config, rules: &[Rule]) -> anyhow::Result<()> {
 }
 
 fn spawn_file(
-    tasks: &mut JoinSet<anyhow::Result<FileProgress>>,
+    tasks: &mut JoinSet<anyhow::Result<(PreparedFile, Option<LintResult>)>>,
     context: Arc<FileContext>,
     job: FileJob,
 ) {
-    tasks.spawn(async move { lint_file(context, job).await });
+    tasks.spawn(async move { submit_file(context, job).await });
 }
 
 #[derive(Clone)]
@@ -276,6 +363,16 @@ struct FileContext {
     provider: Arc<Gateway>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct QueueProgress {
+    pub total: usize,
+    pub completed: usize,
+    pub waiting: usize,
+    pub submitting: usize,
+    pub gateway_pending: usize,
+    pub polling: usize,
+}
+
 pub struct FileProgress {
     pub path: PathBuf,
     pub api_requests: usize,
@@ -283,7 +380,20 @@ pub struct FileProgress {
     pub violations: Vec<Violation>,
 }
 
-async fn lint_file(context: Arc<FileContext>, job: FileJob) -> anyhow::Result<FileProgress> {
+struct PreparedFile {
+    path: PathBuf,
+    selections: Vec<SelectedRule>,
+    keys: Vec<String>,
+    answers: Vec<Option<RuleAnswer>>,
+    missing: Vec<usize>,
+    lines: usize,
+    ignored_lines: BTreeSet<usize>,
+}
+
+async fn submit_file(
+    context: Arc<FileContext>,
+    job: FileJob,
+) -> anyhow::Result<(PreparedFile, Option<LintResult>)> {
     let FileJob {
         path,
         rules: selections,
@@ -326,27 +436,68 @@ async fn lint_file(context: Arc<FileContext>, job: FileJob) -> anyhow::Result<Fi
             )
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
-    let mut answers: Vec<Option<RuleAnswer>> = context.cache.get_many(keys.clone()).await?;
+    let answers: Vec<Option<RuleAnswer>> = context.cache.get_many(keys.clone()).await?;
     let missing = answers
         .iter()
         .enumerate()
         .filter_map(|(index, answer)| answer.is_none().then_some(index))
         .collect::<Vec<_>>();
-    if !missing.is_empty() {
+    let result = if missing.is_empty() {
+        None
+    } else {
         let requested = missing
             .iter()
             .map(|&index| rules[index].clone())
             .collect::<Vec<_>>();
-        let mut fresh = context
-            .provider
-            .lint(
-                &context.prompt,
-                &display_path,
-                &source,
-                &requested,
-                &context.sync.version,
-            )
-            .await?
+        Some(
+            context
+                .provider
+                .submit_lint(
+                    &context.prompt,
+                    &display_path,
+                    &source,
+                    &requested,
+                    &context.sync.version,
+                )
+                .await?,
+        )
+    };
+    let ignored_lines = source
+        .lines()
+        .enumerate()
+        .filter_map(|(index, line)| line.contains("nllint-ignore").then_some(index + 1))
+        .collect();
+    Ok((
+        PreparedFile {
+            path,
+            selections,
+            keys,
+            answers,
+            missing,
+            lines: source.lines().count(),
+            ignored_lines,
+        },
+        result,
+    ))
+}
+
+impl PreparedFile {
+    async fn finish(
+        self,
+        context: &FileContext,
+        fresh: Vec<RuleAnswer>,
+        on_file: &mut impl FnMut(&FileProgress) -> anyhow::Result<()>,
+    ) -> anyhow::Result<FileProgress> {
+        let Self {
+            path,
+            selections,
+            keys,
+            mut answers,
+            missing,
+            lines,
+            ignored_lines,
+        } = self;
+        let mut fresh = fresh
             .into_iter()
             .map(|answer| (answer.rule_id.clone(), answer))
             .collect::<BTreeMap<_, _>>();
@@ -355,10 +506,9 @@ async fn lint_file(context: Arc<FileContext>, job: FileJob) -> anyhow::Result<Fi
             "gateway returned the wrong rule answers"
         );
         let mut entries = Vec::new();
-        let lines = source.lines().count();
         for index in &missing {
             let answer = fresh
-                .remove(&rules[*index].0.id)
+                .remove(&context.rules[selections[*index].index].id)
                 .context("gateway omitted a rule")?;
             for finding in &answer.ranges {
                 ensure!(
@@ -372,55 +522,55 @@ async fn lint_file(context: Arc<FileContext>, job: FileJob) -> anyhow::Result<Fi
             entries.push((keys[*index].clone(), answer.clone()));
             answers[*index] = Some(answer);
         }
-        context.cache.put_many(entries).await?;
-    }
-    let mut violations = Vec::new();
-    for ((answer, selection), (rule, _)) in answers.into_iter().zip(selections).zip(rules) {
-        let answer = answer.context("missing result")?;
-        let ranges = answer.ranges;
-        let selected = ranges
-            .into_iter()
-            .filter(|finding| finding.confidence >= selection.setting.threshold)
-            .collect::<Vec<_>>();
-        if !selected.is_empty() {
-            violations.push(Violation {
-                path: path.clone(),
-                rule_id: rule.id.clone(),
-                pair_id: answer.pair_id,
-                rule_path: rule
-                    .source_path
-                    .strip_prefix(&context.root)
-                    .unwrap_or(&rule.source_path)
-                    .to_owned(),
-                message: format!(
-                    "{}\nApply a fix only when it improves the code.",
-                    rule.message
-                ),
-                confidence: selected
-                    .iter()
-                    .map(|finding| finding.confidence)
-                    .fold(0.0, f64::max),
-                severity: selection.setting.severity,
-                annotation_regions: Vec::new(),
-                regions: selected.into_iter().map(|finding| finding.region).collect(),
-            });
+        if !entries.is_empty() {
+            context.cache.put_many(entries).await?;
         }
+        let mut violations = Vec::new();
+        for (answer, selection) in answers.into_iter().zip(selections) {
+            let rule = &context.rules[selection.index];
+            let answer = answer.context("missing result")?;
+            let ranges = answer.ranges;
+            let selected = ranges
+                .into_iter()
+                .filter(|finding| finding.confidence >= selection.setting.threshold)
+                .collect::<Vec<_>>();
+            if !selected.is_empty() {
+                violations.push(Violation {
+                    path: path.clone(),
+                    rule_id: rule.id.clone(),
+                    pair_id: answer.pair_id,
+                    rule_path: rule
+                        .source_path
+                        .strip_prefix(&context.root)
+                        .unwrap_or(&rule.source_path)
+                        .to_owned(),
+                    message: format!(
+                        "{}\nApply a fix only when it improves the code.",
+                        rule.message
+                    ),
+                    confidence: selected
+                        .iter()
+                        .map(|finding| finding.confidence)
+                        .fold(0.0, f64::max),
+                    severity: selection.setting.severity,
+                    annotation_regions: Vec::new(),
+                    regions: selected.into_iter().map(|finding| finding.region).collect(),
+                });
+            }
+        }
+        apply_nllint_ignores(&ignored_lines, &mut violations);
+        let report = FileProgress {
+            path,
+            api_requests: usize::from(!missing.is_empty()),
+            cache_hits: keys.len() - missing.len(),
+            violations,
+        };
+        on_file(&report)?;
+        Ok(report)
     }
-    apply_nllint_ignores(&source, &mut violations);
-    Ok(FileProgress {
-        path,
-        api_requests: usize::from(!missing.is_empty()),
-        cache_hits: keys.len() - missing.len(),
-        violations,
-    })
 }
 
-fn apply_nllint_ignores(source: &str, violations: &mut Vec<Violation>) {
-    let ignored_lines = source
-        .lines()
-        .enumerate()
-        .filter_map(|(index, line)| line.contains("nllint-ignore").then_some(index + 1))
-        .collect::<BTreeSet<_>>();
+fn apply_nllint_ignores(ignored_lines: &BTreeSet<usize>, violations: &mut Vec<Violation>) {
     if ignored_lines.is_empty() {
         return;
     }

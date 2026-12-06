@@ -13,6 +13,12 @@ The gateway serves an interactive REST reference at `/docs` and its OpenAPI docu
 | `pair_id` | The annotation target for an exact file, rule, and prompt in its project and API-key context. Read it from the run. |
 | `rule_version` | The submitted revision of a rule, identified by the project, rule ID, path, and Markdown content. |
 
+## Submit and poll lint work
+
+Submit each file and its rules to `POST /v1/lint`. The response includes the trace ID and returns HTTP 202 for pending work. Send pending IDs to `POST /v1/lint/results` in a JSON body such as `{"ids":["0123456789abcdef0123456789abcdef"]}`. Each request takes up to 256 IDs and returns one entry per distinct ID in input order. Entries report `pending`, `failed`, or `ready`. Ready entries include the full rule results. A batch containing an unknown ID or an ID from another key returns HTTP 404. Single-trace reads use `GET /v1/lint/{trace_id}`.
+
+The CLI and watcher default to 16 concurrent submissions per lint pass. In project settings, `concurrency` controls how many file submissions can be in flight. Once the gateway accepts a file, the client can submit another while polling queued trace IDs in bulk.
+
 ## Find and review runs
 
 | Action | REST | MCP |

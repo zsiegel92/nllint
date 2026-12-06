@@ -34,6 +34,7 @@ pub struct Config {
     pub include_git_ignored: bool,
     #[serde(default = "default_sync_seconds")]
     pub annotation_poll_seconds: u64,
+    /// Maximum concurrent file submissions. Queued gateway jobs do not count.
     #[serde(default = "default_concurrency")]
     pub concurrency: NonZeroUsize,
     #[serde(default = "default_timeout")]
@@ -205,7 +206,7 @@ fn default_cache_dir() -> PathBuf {
     ".nllint".into()
 }
 fn default_concurrency() -> NonZeroUsize {
-    NonZeroUsize::new(5).expect("nonzero")
+    NonZeroUsize::new(16).expect("nonzero")
 }
 fn default_timeout() -> u64 {
     30

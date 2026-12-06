@@ -20,9 +20,10 @@
       "default": ".nllint"
     },
     "concurrency": {
+      "description": "Maximum concurrent file submissions. Queued gateway jobs do not count.",
       "type": "integer",
       "format": "uint",
-      "default": 5,
+      "default": 16,
       "minimum": 1
     },
     "exclude": {
