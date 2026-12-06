@@ -119,11 +119,13 @@ ide-install: ## Build and reinstall the VS Code extension
 skill-install: ## Install the NLLint agent skill
 	./install-skill.sh
 
-format: ## Format Python files with Ruff
+format: web-install ## Format Python and web files
 	uvx ruff format gateway tools
+	pnpm --dir gateway/web run format
 
-format-check: ## Check Python formatting with Ruff
+format-check: web-install ## Check Python and web formatting
 	uvx ruff format --check gateway tools
+	pnpm --dir gateway/web run format:check
 
 lint: lint-python lint-typescript ## Run Python and TypeScript static checks
 
@@ -131,8 +133,9 @@ lint-python: ## Run Ruff and Pyright on the gateway, tests, and tools
 	uvx ruff check gateway tools
 	$(GATEWAY_PYTHON) pyright --project pyproject.toml
 
-lint-typescript: web-install $(IDE_DEPS) ## Type-check the web app and type-check and lint the extension
+lint-typescript: web-install $(IDE_DEPS) ## Type-check and lint the web app and extension
 	pnpm --dir gateway/web run typecheck
+	pnpm --dir gateway/web run lint
 	pnpm --dir ide-extension run typecheck
 	pnpm --dir ide-extension run lint
 
