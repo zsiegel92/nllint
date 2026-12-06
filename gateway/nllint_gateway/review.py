@@ -194,7 +194,9 @@ async def update_routing(project_id: int, body: RoutingEdit, request: Request):
             raise HTTPException(404, "Project not found")
         updated = routing.update(project["routing"], body)
         effective = routing.effective(updated)
-        _ = await routing.snapshot(conn, project_id, routing.version(effective), effective)
+        _ = await routing.snapshot(
+            conn, project_id, routing.version(effective), effective
+        )
         _ = await conn.execute(
             "UPDATE projects SET routing=$2 WHERE id=$1", project_id, updated
         )
@@ -648,7 +650,9 @@ async def revision(conn: Connection, pair: ReviewPair) -> None:
         pair.key_id,
         pair.project_id,
     )
-    _ = await conn.execute("UPDATE file_rules SET revision=$2 WHERE id=$1", pair.id, value)
+    _ = await conn.execute(
+        "UPDATE file_rules SET revision=$2 WHERE id=$1", pair.id, value
+    )
 
 
 _IDENTITY_JSON = TypeAdapter(dict[str, JsonValue] | None)

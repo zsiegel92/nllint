@@ -39,7 +39,9 @@ from .scheduler import QueueScheduler, stop_workers
 from .services import ReviewServices, services_for
 from .settings import Settings
 
-WEB_CONTENT_SECURITY_POLICY = "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+WEB_CONTENT_SECURITY_POLICY = (
+    "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+)
 WEB_DIR = Path(
     os.environ.get(
         "NLLINT_WEB_DIR", Path(__file__).resolve().parents[1] / "web" / "dist"

@@ -17,7 +17,7 @@ VITE = pnpm --dir gateway/web run dev -- --host 127.0.0.1 --port $(WEB_PORT) --s
 
 .PHONY: web-icons help dev api-dev web-dev serve web-install web-build modal-serve deploy worker
 .PHONY: db-migrate db-check daemon-start daemon-stop daemon-restart cli-build cli-release cli-install cli-run cli-watch ide-package ide-install skill-install check test
-.PHONY: lint lint-python lint-typescript nllint
+.PHONY: format format-check lint lint-python lint-typescript nllint
 
 help: ## List commands and their configurable arguments
 	@awk 'BEGIN { FS = ":.*## " } /^##@ / { print "\n" substr($$0, 5) } /^[a-z][a-z-]*:.*## / { printf "  %-16s %s\n", $$1, $$2 }' $(MAKEFILE_LIST)
@@ -118,6 +118,12 @@ ide-install: ## Build and reinstall the VS Code extension
 
 skill-install: ## Install the NLLint agent skill
 	./install-skill.sh
+
+format: ## Format Python files with Ruff
+	uvx ruff format gateway tools
+
+format-check: ## Check Python formatting with Ruff
+	uvx ruff format --check gateway tools
 
 lint: lint-python lint-typescript ## Run Python and TypeScript static checks
 

@@ -38,7 +38,9 @@ async def migrate(url: str) -> None:
     try:
         async with connection.transaction():
             _ = await connection.execute("SELECT pg_advisory_xact_lock(160304, 0)")
-            _ = await connection.execute(Path(__file__).with_name("schema.sql").read_text())
+            _ = await connection.execute(
+                Path(__file__).with_name("schema.sql").read_text()
+            )
     finally:
         await connection.close()
 
