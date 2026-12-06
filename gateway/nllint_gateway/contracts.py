@@ -108,9 +108,9 @@ class BotIdentity(Strict):
 
 
 class Attribution(Strict):
-    expected_mcp_decision: bool | None = Field(
+    expected_agent_decision: bool | None = Field(
         default=None,
-        description="Require the current MCP bot annotation to have this decision before writing.",
+        description="Require the current explicit bot annotation to have this decision before writing.",
     )
     labeler_type: Literal["HUMAN", "BOT"] | None = Field(
         default=None,

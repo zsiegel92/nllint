@@ -39,7 +39,7 @@ wait for the final snapshot before treating the run as complete.
 }
 ```
 
-The default watch mode emits no `file_result` messages.
+Streaming mode also emits `run_progress` events with total and completed files, remaining checks, and client and gateway queue counts. The default watch mode emits neither `file_result` nor `run_progress` messages.
 
 ### Refresh a file
 
@@ -65,6 +65,8 @@ inclusive `start` and `end` to use when annotating.
     {
       "path": "src/auth.ts",
       "rule_id": "no-unvalidated-boundary-cast",
+      "pair_id": 42,
+      "run_id": 123,
       "rule_path": ".nllint-rules/no-unvalidated-boundary-cast.md",
       "message": "# Validate boundary data\n\nExternal values must be validated before use.",
       "severity": "error",
@@ -100,6 +102,9 @@ their full stored snapshot.
 Every run still ends with one snapshot in streaming mode. If a run fails after
 some file results, its error snapshot restores the last completed diagnostic
 set with `full_update: true`.
+
+One-shot JSON reports use the same diagnostic fields under `violations`.
+The optional `run_id` identifies the saved pipeline run. `pair_id` identifies the annotation target.
 
 Paths, including `rule_path`, are relative to `root`. `message` comes from the
 rule Markdown before its first horizontal rule (`---` or longer), or from the

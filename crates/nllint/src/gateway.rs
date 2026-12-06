@@ -20,6 +20,8 @@ use crate::{
 pub struct RuleAnswer {
     pub rule_id: String,
     pub pair_id: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<u64>,
     pub ranges: Vec<Finding>,
 }
 

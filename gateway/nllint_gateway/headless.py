@@ -59,6 +59,13 @@ router.add_api_route(
     "Use pair_id from this response when writing annotations.",
 )
 router.add_api_route(
+    "/pairs/{pair_id}/issue",
+    review.issue,
+    methods=["POST"],
+    tags=["Trace review"],
+    summary="Inspect a diagnostic's saved range and rule",
+)
+router.add_api_route(
     "/pairs/{pair_id}/file",
     review.annotate_file,
     methods=["PUT"],

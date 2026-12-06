@@ -107,9 +107,6 @@ async def batch_status(
         "done": batch["done"],
         "counts": batch["counts"],
         **candidates,
-        "human_review_url": review.human_review_url(
-            services.settings, request_id=request_id
-        ),
     }
 
 

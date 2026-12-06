@@ -21,7 +21,7 @@ import { SelectColumn, SelectTable } from "./select-table";
 
 const disagreementOptions = [
 	{ value: "both", label: "Both agents disagree with pipeline" },
-	{ value: "mcp-only", label: "MCP disagrees with pipeline" },
+	{ value: "agent-only", label: "Explicit agent disagrees with pipeline" },
 	{ value: "hosted-only", label: "Hosted agent disagrees with pipeline" },
 ] as const;
 const sortOptions = [
@@ -268,7 +268,7 @@ function AnnotationQueue({
 				candidate.start_line,
 				candidate.end_line,
 				decision,
-				candidate.mcp_decision,
+				candidate.agent_decision,
 			);
 			setReviewed((value) => value + 1);
 			refresh();
@@ -446,10 +446,10 @@ function AnnotationCard({
 										: undefined,
 							},
 							{
-								name: "MCP",
-								decision: candidate.mcp_decision,
+								name: "Explicit agent",
+								decision: candidate.agent_decision,
 								reason:
-									candidate.mcp_decision === null
+									candidate.agent_decision === null
 										? undefined
 										: checked?.labeler_identity?.reason,
 							},

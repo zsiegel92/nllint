@@ -31,6 +31,13 @@ export class NLLintManager implements vscode.Disposable {
 		registerAnnotations(
 			context,
 			(uri, diagnostic) => this.diagnostics.annotationTarget(uri, diagnostic),
+			async (uri, target, decision) => {
+				const id = this.diagnostics.watcherForAnnotation(uri, target);
+				const session = id === undefined ? undefined : this.sessions.get(id);
+				if (session === undefined)
+					throw new Error("Wait for NLLint to refresh the diagnostic.");
+				await session.annotate(uri.fsPath, target, decision);
+			},
 			(uri, target) => this.diagnostics.suppress(uri, target),
 			async (uri) => {
 				const results = await Promise.allSettled(

@@ -1,6 +1,5 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
-    env,
     io::{self, BufRead, IsTerminal, Write},
     path::{Path, PathBuf},
     sync::Arc,
@@ -255,10 +254,7 @@ async fn run_once(
         );
     }
     let started = tokio::time::Instant::now();
-    // Older extensions only understand the original stream messages.
-    let stream_progress = options.stream
-        && options.stdout
-        && env::var_os("NLLINT_WATCH_PROGRESS").is_some_and(|value| value == "1");
+    let stream_progress = options.stream && options.stdout;
     let mut last_sent = None;
     let mut last_logged = None;
     let mut next_log = started + Duration::from_secs(2);
@@ -330,7 +326,7 @@ async fn run_once(
 
 #[derive(Default)]
 struct WatchState {
-    diagnostics: BTreeMap<PathBuf, Vec<Diagnostic>>,
+    diagnostics: BTreeMap<PathBuf, Vec<Violation>>,
 }
 
 impl WatchState {
@@ -342,7 +338,7 @@ impl WatchState {
         self.diagnostics.contains_key(path)
     }
 
-    fn all_diagnostics(&self) -> Vec<Diagnostic> {
+    fn all_diagnostics(&self) -> Vec<Violation> {
         self.diagnostics.values().flatten().cloned().collect()
     }
 }
@@ -536,7 +532,7 @@ struct FileResult {
     sequence: u64,
     root: PathBuf,
     path: PathBuf,
-    diagnostics: Vec<Diagnostic>,
+    diagnostics: Vec<Violation>,
 }
 
 impl FileResult {
@@ -547,12 +543,7 @@ impl FileResult {
             sequence,
             root: root.to_owned(),
             path: file.path.clone(),
-            diagnostics: file
-                .violations
-                .iter()
-                .cloned()
-                .map(Diagnostic::from)
-                .collect(),
+            diagnostics: file.violations.clone(),
         }
     }
 }
@@ -569,7 +560,7 @@ struct Snapshot {
     status: Status,
     full_update: bool,
     updated_paths: Vec<PathBuf>,
-    diagnostics: Vec<Diagnostic>,
+    diagnostics: Vec<Violation>,
     stats: Option<Stats>,
     precondition: Option<PreconditionStatus>,
     error: Option<String>,
@@ -582,26 +573,6 @@ enum Status {
     Violations,
     PreconditionFailed,
     Error,
-}
-
-#[derive(Clone, Serialize)]
-struct Diagnostic {
-    path: PathBuf,
-    rule_id: String,
-    pair_id: i64,
-    rule_path: PathBuf,
-    message: String,
-    severity: Severity,
-    confidence: f64,
-    regions: Vec<Region>,
-}
-
-#[derive(Clone, Serialize)]
-struct Region {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    annotation_range: Option<crate::engine::LineRegion>,
-    start_line: usize,
-    end_line: usize,
 }
 
 #[derive(Serialize)]
@@ -650,7 +621,7 @@ impl Snapshot {
                     .diagnostics
                     .entry(violation.path.clone())
                     .or_default()
-                    .push(Diagnostic::from(violation));
+                    .push(violation);
             }
             (updated_paths, full_update)
         };
@@ -712,34 +683,6 @@ impl Snapshot {
     }
 }
 
-impl From<Violation> for Diagnostic {
-    fn from(value: Violation) -> Self {
-        Self {
-            path: value.path,
-            rule_id: value.rule_id,
-            pair_id: value.pair_id,
-            rule_path: value.rule_path,
-            message: value.message,
-            severity: value.severity,
-            confidence: value.confidence,
-            regions: value
-                .regions
-                .into_iter()
-                .enumerate()
-                .map(|(index, region)| Region {
-                    annotation_range: value
-                        .annotation_regions
-                        .get(index)
-                        .filter(|original| **original != region)
-                        .cloned(),
-                    start_line: region.start,
-                    end_line: region.end,
-                })
-                .collect(),
-        }
-    }
-}
-
 impl From<PreconditionFailure> for PreconditionStatus {
     fn from(value: PreconditionFailure) -> Self {
         Self {
@@ -796,10 +739,10 @@ mod tests {
                 rule_id: "rule".into(),
                 rule_path: ".nllint-rules/rule.md".into(),
                 pair_id: 1,
+                run_id: None,
                 message: "Rule".into(),
                 confidence: 0.9,
                 severity: Severity::Error,
-                annotation_regions: Vec::new(),
                 regions: Vec::new(),
             }],
         };
@@ -869,10 +812,10 @@ mod tests {
             rule_id: "rule".into(),
             rule_path: ".nllint-rules/rule.md".into(),
             pair_id: 1,
+            run_id: None,
             message: "Rule message".into(),
             confidence: 0.9,
             severity: Severity::Error,
-            annotation_regions: Vec::new(),
             regions: Vec::new(),
         };
         let report = |violations| RunReport {

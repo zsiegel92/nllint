@@ -1,4 +1,10 @@
-use std::io::{self, Write};
+use std::{
+    fmt,
+    io::{self, Write},
+    str::FromStr,
+};
+
+use anyhow::{Context, ensure};
 
 use crate::engine::{LineRegion, RunReport, Violation};
 use crate::rule::Severity;
@@ -42,14 +48,18 @@ pub fn print_violations(violations: &[Violation], mut output: impl Write) -> io:
             for region in &violation.regions {
                 writeln!(
                     output,
-                    "{}:{}: {} [{}] {} (rule: {}, confidence: {:.2})",
+                    "{}:{}: {} [{}] {} (rule: {}, confidence: {:.2}; issue {})",
                     violation.path.display(),
-                    display_region(region),
+                    display_region(region.start_line, region.end_line),
                     violation.severity,
                     violation.rule_id,
                     compact_message(&violation.message),
                     violation.rule_path.display(),
-                    violation.confidence
+                    violation.confidence,
+                    IssueRef {
+                        pair_id: violation.pair_id as u64,
+                        span: region.annotation_target()
+                    }
                 )?;
             }
         }
@@ -80,10 +90,49 @@ fn compact_message(message: &str) -> String {
         .join(" ")
 }
 
-fn display_region(region: &LineRegion) -> String {
-    if region.start == region.end {
-        region.start.to_string()
+fn display_region(start: usize, end: usize) -> String {
+    if start == end {
+        start.to_string()
     } else {
-        format!("{}-{}", region.start, region.end)
+        format!("{start}-{end}")
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct IssueRef {
+    pub pair_id: u64,
+    pub span: LineRegion,
+}
+
+impl fmt::Display for IssueRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{}:{}",
+            self.pair_id,
+            display_region(self.span.start, self.span.end)
+        )
+    }
+}
+
+impl FromStr for IssueRef {
+    type Err = anyhow::Error;
+
+    fn from_str(value: &str) -> anyhow::Result<Self> {
+        let (pair, span) = value
+            .split_once(':')
+            .context("expected PAIR:LINE or PAIR:START-END")?;
+        let (start, end) = span.split_once('-').unwrap_or((span, span));
+        let pair_id = pair.parse()?;
+        let start = start.parse()?;
+        let end = end.parse()?;
+        ensure!(
+            pair_id > 0 && start > 0 && end >= start,
+            "expected a positive pair ID and an ordered, one-based range"
+        );
+        Ok(Self {
+            pair_id,
+            span: LineRegion { start, end },
+        })
     }
 }

@@ -16,6 +16,7 @@ from .contracts import (
     HumanIdentity,
     Inheritance,
     KeyName,
+    LineRange,
     NewProject,
     RangeAnnotation,
     Strict,
@@ -423,6 +424,15 @@ async def find_accelerated(
             for row in rows[: body.limit]
         ],
         "more": len(rows) > body.limit,
+        **(
+            {
+                "human_review_url": human_review_url(
+                    services.settings, project=body.project, request_id=body.request_id
+                )
+            }
+            if body.reviewer == "human"
+            else {}
+        ),
     }
 
 
@@ -520,15 +530,56 @@ async def detail(run_id: int, request: Request):
 
 
 async def read_run(run_id: int, principal: Principal, services: ReviewServices):
+    return await run_evidence(principal, services, run_id=run_id)
+
+
+@router.post("/pairs/{pair_id}/issue")
+async def issue(
+    pair_id: int, span: LineRange, request: Request, run_id: int | None = None
+):
+    return await read_issue(
+        pair_id, span, principal_for(request), services_for(request.app), run_id=run_id
+    )
+
+
+async def read_issue(
+    pair_id: int,
+    span: LineRange,
+    principal: Principal,
+    services: ReviewServices,
+    *,
+    run_id: int | None = None,
+):
+    return await run_evidence(
+        principal, services, pair_id=pair_id, span=span, run_id=run_id
+    )
+
+
+async def run_evidence(
+    principal: Principal,
+    services: ReviewServices,
+    *,
+    run_id: int | None = None,
+    pair_id: int | None = None,
+    span: LineRange | None = None,
+):
     async with services.db.tenant(principal.user_id, readonly=True) as conn:
         row = await conn.fetchrow(
             f"""
-            {CELL} WHERE r.id=$1 AND tr.trace_id=r.batch_id
+            {CELL}
+            WHERE tr.trace_id=r.batch_id
+            AND r.id=coalesce($1, (
+                SELECT id FROM runs WHERE pair_id=$2
+                ORDER BY (stage='ready') DESC, id DESC LIMIT 1
+            ))
+            AND ($2::bigint IS NULL OR f.id=$2)
         """,
             run_id,
+            pair_id,
         )
         if not row:
-            raise HTTPException(404, "Run not found")
+            raise HTTPException(404, "Run not found for the requested review target")
+        selected_run: int = row["run_id"]
         source = await conn.fetchrow(
             """
             SELECT x.body AS source,y.body AS rule,f.file_path
@@ -539,9 +590,32 @@ async def read_run(run_id: int, principal: Principal, services: ReviewServices):
         )
         if source is None:
             raise HTTPException(404, "Stored source not found")
-        ranges = (await review_ranges(conn, [run_id]))[run_id]
-        labels = await agent_labels(conn, [run_id])
-        effective = await result_ranges(conn, [run_id])
+        ranges = (await review_ranges(conn, [selected_run]))[selected_run]
+        labels = await agent_labels(conn, [selected_run], summary_only=span is not None)
+        effective = (await result_ranges(conn, [selected_run])).get(selected_run, [])
+    evidence = dict(source)
+    if span is not None:
+        lines = source_lines(evidence.pop("source"))
+        if span.end > len(lines):
+            raise HTTPException(422, "Range is outside the file")
+        start = max(1, span.start - 4)
+        end = min(len(lines), span.end + 4, start + 79)
+        evidence["source_excerpt"] = {
+            "start": start,
+            "end": end,
+            "lines": [
+                line if len(line) <= 500 else f"{line[:500]}…"
+                for line in lines[start - 1 : end]
+            ],
+            "line_count": len(lines),
+        }
+        evidence["annotation_range"] = span.model_dump()
+        ranges = [
+            r for r in ranges if r["end"] >= span.start and r["start"] <= span.end
+        ]
+        effective = [
+            r for r in effective if r.end >= span.start and r.start <= span.end
+        ]
     settings = services.settings
     trace = services.providers.trace_id(row["batch_id"])
     langfuse_url = None
@@ -549,11 +623,9 @@ async def read_run(run_id: int, principal: Principal, services: ReviewServices):
         langfuse_url = f"{settings.langfuse_base_url.rstrip('/')}/project/{settings.langfuse_project_id}/traces/{trace}"
     return {
         **review_cell(row, labels),
-        **dict(source),
+        **evidence,
         "ranges": ranges,
-        "effective_ranges": [
-            region.model_dump() for region in effective.get(run_id, [])
-        ],
+        "effective_ranges": [region.model_dump() for region in effective],
         "langfuse_url": langfuse_url,
     }
 
@@ -724,19 +796,15 @@ def protect_annotation(raw: str | None) -> None:
         )
 
 
-def check_mcp_decision(
+def check_agent_decision(
     expected: bool | None, current: bool | None, raw: str | None
 ) -> None:
     if expected is None:
         return
     identity = decode_identity(raw) or {}
-    if (
-        current != expected
-        or identity.get("origin") != "mcp"
-        or identity.get("type") != "BOT"
-    ):
+    if current != expected or identity.get("type") != "BOT":
         raise HTTPException(
-            409, "The MCP annotation changed. Refresh the review queue."
+            409, "The agent annotation changed. Refresh the review queue."
         )
 
 
@@ -866,8 +934,8 @@ async def write_file_annotation(
     labeler = annotation_identity(principal, settings, body, ["file", pair_id], kind)
     async with services.db.tenant(principal.user_id) as conn:
         pair = await lock_pair(conn, pair_id)
-        check_mcp_decision(
-            body.expected_mcp_decision, pair.file_label, pair.labeler_identity
+        check_agent_decision(
+            body.expected_agent_decision, pair.file_label, pair.labeler_identity
         )
         if kind == "BOT":
             if pair.file_label is not None:
@@ -1077,7 +1145,7 @@ async def write_range_annotation(
         if (
             kind == "BOT"
             or body.require_unannotated
-            or body.expected_mcp_decision is not None
+            or body.expected_agent_decision is not None
         ):
             existing = await conn.fetchrow(
                 """
@@ -1088,8 +1156,8 @@ async def write_range_annotation(
                 body.start,
                 body.end,
             )
-            check_mcp_decision(
-                body.expected_mcp_decision,
+            check_agent_decision(
+                body.expected_agent_decision,
                 existing["decision"] if existing else None,
                 existing["labeler_identity"] if existing else None,
             )

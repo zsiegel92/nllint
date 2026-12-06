@@ -80,19 +80,44 @@ pub struct Violation {
     pub path: PathBuf,
     pub rule_id: String,
     pub pair_id: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<u64>,
     pub rule_path: PathBuf,
     pub message: String,
     pub confidence: f64,
     pub severity: Severity,
-    pub regions: Vec<LineRegion>,
-    #[serde(skip)]
-    pub annotation_regions: Vec<LineRegion>,
+    pub regions: Vec<DiagnosticRegion>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct LineRegion {
     pub start: usize,
     pub end: usize,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct DiagnosticRegion {
+    pub start_line: usize,
+    pub end_line: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub annotation_range: Option<LineRegion>,
+}
+
+impl DiagnosticRegion {
+    pub fn new(visible: LineRegion, original: LineRegion) -> Self {
+        Self {
+            start_line: visible.start,
+            end_line: visible.end,
+            annotation_range: (visible != original).then_some(original),
+        }
+    }
+
+    pub fn annotation_target(&self) -> LineRegion {
+        self.annotation_range.clone().unwrap_or(LineRegion {
+            start: self.start_line,
+            end: self.end_line,
+        })
+    }
 }
 
 pub struct Engine {
@@ -584,6 +609,7 @@ impl PreparedFile {
                     path: path.clone(),
                     rule_id: rule.id.clone(),
                     pair_id: answer.pair_id,
+                    run_id: answer.run_id,
                     rule_path: rule
                         .source_path
                         .strip_prefix(&context.root)
@@ -598,12 +624,14 @@ impl PreparedFile {
                         .map(|finding| finding.confidence)
                         .fold(0.0, f64::max),
                     severity: selection.setting.severity,
-                    annotation_regions: Vec::new(),
-                    regions: selected.into_iter().map(|finding| finding.region).collect(),
+                    regions: selected
+                        .into_iter()
+                        .flat_map(|finding| visible_regions(finding.region, &ignored_lines))
+                        .collect(),
                 });
             }
         }
-        apply_nllint_ignores(&ignored_lines, &mut violations);
+        violations.retain(|violation| !violation.regions.is_empty());
         let report = FileProgress {
             path,
             api_requests: usize::from(!missing.is_empty()),
@@ -619,26 +647,21 @@ impl PreparedFile {
     }
 }
 
-fn apply_nllint_ignores(ignored_lines: &BTreeSet<usize>, violations: &mut Vec<Violation>) {
-    if ignored_lines.is_empty() {
-        return;
+fn visible_regions(original: LineRegion, ignored_lines: &BTreeSet<usize>) -> Vec<DiagnosticRegion> {
+    if ignored_lines
+        .range(original.start..=original.end)
+        .next()
+        .is_none()
+    {
+        return vec![DiagnosticRegion::new(original.clone(), original)];
     }
-
-    violations.retain_mut(|violation| {
-        if violation.regions.is_empty() {
-            return true;
-        }
-        for original in std::mem::take(&mut violation.regions) {
-            let visible_lines = (original.start..=original.end)
-                .filter(|line| !ignored_lines.contains(line))
-                .collect::<Vec<_>>();
-            for visible in regions(&visible_lines) {
-                violation.regions.push(visible);
-                violation.annotation_regions.push(original.clone());
-            }
-        }
-        !violation.regions.is_empty()
-    });
+    let visible_lines = (original.start..=original.end)
+        .filter(|line| !ignored_lines.contains(line))
+        .collect::<Vec<_>>();
+    regions(&visible_lines)
+        .into_iter()
+        .map(|visible| DiagnosticRegion::new(visible, original.clone()))
+        .collect()
 }
 
 fn regions(lines: &[usize]) -> Vec<LineRegion> {
@@ -653,4 +676,28 @@ fn regions(lines: &[usize]) -> Vec<LineRegion> {
         }
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diagnostic_regions_preserve_annotation_bounds_after_inline_ignores() {
+        let original = LineRegion { start: 4, end: 8 };
+        let visible = visible_regions(original.clone(), &BTreeSet::from([6]));
+        assert_eq!(
+            serde_json::to_value(&visible).unwrap(),
+            serde_json::json!([
+                {"start_line": 4, "end_line": 5, "annotation_range": {"start": 4, "end": 8}},
+                {"start_line": 7, "end_line": 8, "annotation_range": {"start": 4, "end": 8}},
+            ])
+        );
+        assert!(
+            visible
+                .iter()
+                .all(|region| region.annotation_target() == original)
+        );
+        assert!(visible_regions(original, &BTreeSet::from([4, 5, 6, 7, 8])).is_empty());
+    }
 }

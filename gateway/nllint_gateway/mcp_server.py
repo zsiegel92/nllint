@@ -20,7 +20,7 @@ from . import (
     reviewer_prompt_optimization,
 )
 from .auth import Principal
-from .contracts import BotIdentity, FileAnnotation, RangeAnnotation
+from .contracts import BotIdentity, FileAnnotation, LineRange, RangeAnnotation
 from .trace_search import AcceleratedSearch, EvalSplit, TraceSearch
 
 McpContext = Context[ServerSession, object, Request]
@@ -35,18 +35,12 @@ def make_mcp(services: review.ReviewServices):
             enable_dns_rebinding_protection=False
         ),
         instructions=(
-            "A trace is a recorded lint request for one file. A run is one rule's result "
-            "within a trace. Search by project and use matching_run_ids to find runs to inspect. "
-            "Use the pair_id from read_run to annotate a file or range. Saved labeler results "
-            "are second opinions. Explicit annotations can change CLI and editor diagnostics. "
-            "Annotate the saved source against the saved rule. When a checkout is available, use "
-            "your workspace tools to inspect definitions, callers, tests, and Git history as needed "
-            "before judging. Verify that the context applies to the saved revision, and cite the "
-            "evidence that determined your verdict in identity.reason. Use related traces if you "
-            "lack a checkout. Leave unresolved cases for human review. "
-            "For accelerated annotation, use sample_annotation_candidates, then annotation_batch "
-            "to check progress and get a batch-specific human review link. "
-            "Save an evaluation set to score later rule revisions against fixed answers."
+            "For current workspace findings, run the local nllint CLI first and use its "
+            "pair_id, annotation range, and run_id with read_issue and annotate_range. "
+            "Inspect local callers or tests when they determine the verdict. For historical or "
+            "missed findings, search_traces then read_run using a matching run ID. For active "
+            "sampling, use sample_annotation_candidates, then annotation_batch and "
+            "accelerated_annotation_candidates. See the NLLint skill for the full workflow."
         ),
     )
 
@@ -84,17 +78,7 @@ def make_mcp(services: review.ReviewServices):
         checkout, including callers and history when they clarify the rule. Use reviewer="human" to preview
         the human disagreement queue. Share human_review_url to open the batch or project queue.
         """
-        result = await review.find_accelerated(query, principal(ctx), services)
-        if query.reviewer == "human":
-            return {
-                **result,
-                "human_review_url": review.human_review_url(
-                    services.settings,
-                    project=query.project,
-                    request_id=query.request_id,
-                ),
-            }
-        return result
+        return await review.find_accelerated(query, principal(ctx), services)
 
     @mcp.tool()
     async def sample_annotation_candidates(
@@ -140,6 +124,19 @@ def make_mcp(services: review.ReviewServices):
         tests, and history in your checkout when they bear on the verdict.
         """
         return await review.read_run(run_id, principal(ctx), services)
+
+    @mcp.tool()
+    async def read_issue(
+        pair_id: int, span: LineRange, ctx: McpContext, run_id: int | None = None
+    ) -> dict[str, Any]:
+        """Inspect a current diagnostic using its CLI pair, annotation range, and optional run ID.
+
+        Returns a numbered source excerpt with the exact rule, decisions and current annotations.
+        Use read_run with the returned ID if you need the entire saved file.
+        """
+        return await review.read_issue(
+            pair_id, span, principal(ctx), services, run_id=run_id
+        )
 
     @mcp.tool()
     async def annotate_file(

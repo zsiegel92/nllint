@@ -28,7 +28,7 @@ Install the binary with `./install-to-path.sh`, or build locally with `cargo bui
 }
 ```
 
-Use `nllint config init` inside a repo. It creates `.nllintrc.jsonc` and a starter Markdown rule. Edit the rule and its `rule_sets` globs and severity. Thresholds apply to adjudicated range confidence. An explicit human-positive range has confidence 1. Prefix a source-line comment with `nllint-ignore` to suppress diagnostics on that line.
+Use `nllint config init` inside a repo. It creates `.nllintrc.jsonc` and a starter Markdown rule. Edit the rule and its `rule_sets` globs and severity. Thresholds apply to adjudicated range confidence. An explicitly confirmed range has confidence 1. Prefix a source-line comment with `nllint-ignore` to suppress diagnostics on that line.
 
 To keep settings outside a repo, place this in `~/.config/nllint/projects/my-app/settings.jsonc` and put `my-rule.md` under `rules/` beside it:
 
@@ -49,7 +49,7 @@ nllint --dry-run
 nllint check
 nllint --json
 nllint --json --file src/parser.py --file src/validator.py
-nllint watch --stream
+nllint watch --stream --output .nllint/diagnostics.json
 nllint --include-git-ignored
 ```
 
@@ -80,18 +80,22 @@ Open **Traces** to review recorded lint requests. Each row is a file snapshot, a
 - In **Agentic Labeling**, **Queue sample** starts with the current page. Use **Max runs** to fill remaining slots from off-page filter matches or **Any on page** to stay on the current page. Individual run cells also have a queue action. Turn on **Agent results only** to see the request’s verdicts, ranges, and pipeline disagreements as they arrive. **Review priority** puts human disagreements first, followed by explicit bot disagreements, hosted agent disagreements, and uncertain pipeline checks.
 - Open **Build dataset** in Traces to save selected trace and rule runs. On **Datasets**, choose annotations to include and click **Download JSONL**. To compare rule revisions, rerun lint on the same files and score a dataset from one baseline rule revision against current annotations or frozen answers.
 
-Open **Accelerated annotation** (`/accelerated-annotation`) to review ranges that MCP or a hosted agent found and the pipeline missed, or pipeline violations either agent rejected. The default order prioritizes ranges disputed by both agents, then MCP alone, then the hosted agent alone. Each candidate opens on the highlighted lines with the rule and range verdicts visible. Use **Show full file** for more context and **Open in Traces** for the full review. Choose **No violation**, **Violates**, or **Skip** to advance. With the annotation controls focused, the left and right arrow keys save the corresponding verdict. On touch screens you can swipe across the verdicts.
+Open **Accelerated annotation** (`/accelerated-annotation`) to review ranges disputed by explicit agent annotations or hosted verdicts. CLI, MCP, and API bot annotations all contribute. The default order prioritizes agreement between the explicit agent and hosted reviewer, followed by explicit-agent-only and hosted-only disputes. Each candidate opens on the highlighted lines with the rule and range verdicts visible. Use **Show full file** for more context and **Open in Traces** for the full review. Choose **No violation**, **Violates**, or **Skip** to advance. With the annotation controls focused, the left and right arrow keys save the corresponding verdict. On touch screens you can swipe across the verdicts.
 
 Open **Datasets → Human alignment** to compare stored verdicts. Source content assigns each file to train, validation, or test (60%, 20%, 20%). The comparison and reviewer prompt optimization controls unlock at ten distinct files with human file decisions in each split. Prompt optimization uses training mistakes to propose reviewer instructions, selects revisions on validation, and reports both scores on the held-out test split.
 
 Run `nllint review --help` for the CLI equivalents. JSON inputs follow the same contracts as REST and MCP.
 
 ```sh
-nllint review search --query '{"project":"demo","sort":"active","limit":10,"summary_only":true}'
-nllint review annotate-range 42 --body '{"start":8,"end":10,"decision":false}'
-nllint review request-agent --body '{"labeler_id":1,"sample":{"project":"demo","limit":10},"below_confidence":0.65}'
-nllint review agent-request 123 --disagreements-only
+nllint --file src/parser.py
+nllint review issue 42:8-10
+nllint review annotate 42:8-10 reject --reason 'The caller validates this input.'
+nllint review sample --path src/parser.py
+nllint review batch 123 --wait-seconds 15
+nllint review candidates 123
 ```
+
+Copy the issue reference printed by the check. JSON diagnostics include the pair ID, run ID when supplied by the gateway, and one-based line bounds. If an inline ignore clips a finding, use its `annotation_range` for review. The watcher uses the same diagnostic fields.
 
 Use **Projects** to configure the models that process future lint requests or to include rule history from another project. See the [REST and MCP guide](docs/api.md) for integrations and the [gateway design](docs/gateway.md) for pipeline and cache behavior.
 

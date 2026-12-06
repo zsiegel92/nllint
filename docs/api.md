@@ -10,7 +10,7 @@ The gateway serves an interactive REST reference at `/docs` and its OpenAPI docu
 | --- | --- |
 | `trace_id` | A recorded lint request for one file. The trace contains a cell for each submitted rule. |
 | `run_id` | One rule's pipeline result for that file. Cached results can appear in more than one trace. |
-| `pair_id` | The annotation target for an exact file, rule, and prompt in its project and API-key context. Read it from the run. |
+| `pair_id` | The annotation target for an exact file, rule, and prompt in its project and API-key context. Read it from CLI or watcher diagnostics, or from a saved run. |
 | `rule_version` | The submitted revision of a rule, identified by the project, rule ID, path, and Markdown content. |
 
 ## Submit and poll lint work
@@ -28,9 +28,12 @@ The submission response lists `new_rule_ids`, the rules for which that submissio
 | Find project names | `GET /v1/projects` | `list_projects` |
 | Search traces | `POST /v1/traces/search` | `search_traces(query)` |
 | Read the saved file | `GET /v1/traces/{trace_id}/source` | `read_source` |
+| Inspect a saved diagnostic | `POST /v1/pairs/{pair_id}/issue` | `read_issue` |
 | Read one rule run | `GET /v1/runs/{run_id}` | `read_run` |
 | Annotate a file or range | `PUT /v1/pairs/{pair_id}/file` or `/range` | `annotate_file` or `annotate_range` |
 | Read annotation edits | `GET /v1/pairs/{pair_id}/history` | `annotation_history` |
+
+Send `{"start":8,"end":10}` to the issue endpoint, with `?run_id=123` to inspect the exact pipeline run when available. MCP takes the same bounds as `span` and the run ID as `run_id`. The response includes the saved rule, a source excerpt, and the decisions for that range. Use the returned run ID for the complete source.
 
 For REST, send the search object directly as JSON. For MCP, pass it as `query`.
 
@@ -69,12 +72,14 @@ Interactive MCP reviewers should follow relevant definitions, callers, tests, an
 
 ## Accelerated annotation
 
+From a checkout, use `nllint review sample`, `nllint review batch <id>`, and `nllint review candidates <id>`. The CLI calls the same REST handlers listed below.
+
 1. Call `sample_annotation_candidates` with `{"sample":{"project":"demo"}}`. The REST equivalent is `POST /v1/annotation-batches` with `{"project":"demo"}`. Both queue up to eight completed runs in ascending confidence order, using the built-in labeler by default. Set `limit`, `below_confidence`, `labeler_id`, `path`, `rule`, or `key_id` to adjust the sample. Reuse an optional `idempotency_key` UUID when retrying the same submission.
 2. Call `annotation_batch` with `{"request_id":123,"wait_seconds":15}` or `GET /v1/annotation-batches/123?wait_seconds=15`. The response includes batch counts, a candidate preview, and `human_review_url` for this batch. `wait_seconds` defaults to zero and allows up to 20 seconds. Query again with the same ID if `done` is false. Use `agent_annotation_request` for full verdicts and per-run errors.
 3. For agent review, call `accelerated_annotation_candidates` with `{"query":{"request_id":123}}`. It returns exact unannotated ranges where the hosted reviewer disagrees with the pipeline. Advance `offset` by `limit` when `more` is true. Call `read_run` for the source and rule, then use `pair_id`, `start_line`, and `end_line` to submit an independent judgment through `annotate_range`. Use `require_unannotated: true` to guard against a concurrent annotation. Include a short explanation in `identity.reason` for the human reviewer.
 4. Share the batch's `human_review_url` for handoff. To browse across batches, call `accelerated_annotation_candidates` with `{"query":{"project":"demo","reviewer":"human"}}`.
 
-For REST, send the query object to `POST /v1/accelerated-annotation/search`. It accepts the same project, key, rule, path, source, split, and confidence filters as trace search. Pass `reviewer: "human"` to use the same queue as the browser. Human candidates are exact ranges where at least one agent disagrees with the pipeline. A completed hosted review that omits a pipeline-positive range counts as a negative verdict for that range. Filter with `disagreement` using `both`, `mcp-only`, or `hosted-only`. The default `leverage` sort uses that order and breaks ties by descending file-check confidence. You can also sort by `confidence-desc`, `confidence-asc`, or `newest`.
+For REST, send the query object to `POST /v1/accelerated-annotation/search`. It accepts the same project, key, rule, path, source, split, and confidence filters as trace search. Pass `reviewer: "human"` to use the same queue as the browser. Human candidates are exact ranges where at least one agent disagrees with the pipeline. A completed hosted review that omits a pipeline-positive range counts as a negative verdict for that range. An explicit bot annotation from MCP, CLI, or REST supplies `agent_decision`. Filter with `disagreement` using `both`, `agent-only`, or `hosted-only`. The default `leverage` sort uses that order and breaks ties by descending file-check confidence. You can also sort by `confidence-desc`, `confidence-asc`, or `newest`.
 
 ## Compare hosted reviewer versions
 

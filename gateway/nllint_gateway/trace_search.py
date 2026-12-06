@@ -548,13 +548,14 @@ async def search_rows(
     return [TraceSearchRow.model_validate(dict(row), strict=True) for row in rows]
 
 
-Disagreement = Literal["both", "mcp-only", "hosted-only"]
+Disagreement = Literal["both", "agent-only", "hosted-only"]
 AcceleratedSort = Literal["leverage", "confidence-desc", "confidence-asc", "newest"]
 
 
 class AcceleratedSearch(TraceScope):
-    reviewer: Literal["mcp", "human"] = Field(
-        default="mcp", description="Find work for the MCP agent or the human reviewer."
+    reviewer: Literal["agent", "human"] = Field(
+        default="agent",
+        description="Find unannotated work for an agent or the human reviewer queue.",
     )
     agent_labeler_id: int | None = Field(default=None, ge=1)
     request_id: int | None = Field(
@@ -567,7 +568,7 @@ class AcceleratedSearch(TraceScope):
     )
     sort: AcceleratedSort = Field(
         default="leverage",
-        description="Human leverage prioritizes ranges disputed by both agents, then by MCP alone, then by the hosted agent alone. MCP candidates are sorted by descending file-check confidence.",
+        description="Human leverage prioritizes ranges disputed by both agents, then by an explicit agent alone, then by the hosted agent alone. Agent candidates are sorted by descending file-check confidence.",
     )
     limit: int = Field(default=20, ge=1, le=100, description="Maximum candidates.")
     offset: int = Field(default=0, ge=0, description="Number of candidates to skip.")
@@ -595,15 +596,14 @@ RANGE_COMPARISONS = f"""
             SELECT start_line,end_line FROM pipeline_ranges
             UNION
             SELECT start_line,end_line FROM annotations
-            WHERE labeler_identity->>'origin'='mcp' AND labeler_identity->>'type'='BOT'
+            WHERE labeler_identity->>'type'='BOT'
             UNION
             SELECT (bounds->>'start')::int,(bounds->>'end')::int
             FROM hosted_results CROSS JOIN LATERAL jsonb_array_elements(ranges) bounds
         )
         SELECT s.start_line,s.end_line,verdict.pipeline_decision,
-               CASE WHEN annotation.labeler_identity->>'origin'='mcp'
-                          AND annotation.labeler_identity->>'type'='BOT'
-                    THEN annotation.decision END AS mcp_decision,
+               CASE WHEN annotation.labeler_identity->>'type'='BOT'
+                    THEN annotation.decision END AS agent_decision,
                annotation.decision IS NOT NULL AS has_annotation,
                hosted.labeler_id,hosted.labeler_name,hosted.decision AS hosted_decision
         FROM spans s
@@ -624,9 +624,9 @@ RANGE_COMPARISONS = f"""
     ) target
     CROSS JOIN LATERAL (
         SELECT CASE
-            WHEN target.mcp_decision<>target.pipeline_decision THEN
+            WHEN target.agent_decision<>target.pipeline_decision THEN
                 CASE WHEN target.hosted_decision<>target.pipeline_decision THEN 'both'
-                     ELSE 'mcp-only' END
+                     ELSE 'agent-only' END
             WHEN target.hosted_decision<>target.pipeline_decision THEN 'hosted-only'
         END AS disagreement
     ) comparison
@@ -653,7 +653,7 @@ class AcceleratedRow(Strict):
     file_confidence: float | None
     start_line: int
     end_line: int
-    mcp_decision: bool | None
+    agent_decision: bool | None
     pipeline_decision: bool
     hosted_labeler_id: int | None
     hosted_labeler_name: str | None
@@ -672,7 +672,7 @@ async def accelerated_rows(
     eligible, args = search_scope(scope)
     human = query.reviewer == "human"
     if human:
-        where = """(NOT target.has_annotation OR target.mcp_decision IS NOT NULL)
+        where = """(NOT target.has_annotation OR target.agent_decision IS NOT NULL)
             AND (($16::bigint IS NULL AND options.agent_id IS NULL) OR target.labeler_id IS NOT NULL)"""
         partition = "pair_id,start_line,end_line"
         order = ACCELERATED_SORTS[query.sort]
@@ -692,10 +692,10 @@ async def accelerated_rows(
             SELECT t.id AS trace_id,t.file_path,t.created_at,p.name AS project,tr.rule_id,
                    f.rule_path,r.id AS run_id,f.id AS pair_id,q.confidence AS file_confidence,
                    (t.id=r.batch_id) AS original_trace,
-                   target.start_line,target.end_line,target.mcp_decision,target.pipeline_decision,
+                   target.start_line,target.end_line,target.agent_decision,target.pipeline_decision,
                    target.labeler_id AS hosted_labeler_id,target.labeler_name AS hosted_labeler_name,
                    target.hosted_decision,comparison.disagreement,
-                   CASE comparison.disagreement WHEN 'both' THEN 3 WHEN 'mcp-only' THEN 2 ELSE 1 END AS leverage
+                   CASE comparison.disagreement WHEN 'both' THEN 3 WHEN 'agent-only' THEN 2 ELSE 1 END AS leverage
             FROM {TRACES} JOIN ({RUNS}) ON tr.trace_id=t.id
             CROSS JOIN options
             {RANGE_COMPARISONS}
@@ -712,7 +712,7 @@ async def accelerated_rows(
             FROM candidates
         )
         SELECT trace_id,file_path,created_at,project,rule_id,rule_path,run_id,pair_id,file_confidence,
-               start_line,end_line,mcp_decision,pipeline_decision,hosted_labeler_id,hosted_labeler_name,
+               start_line,end_line,agent_decision,pipeline_decision,hosted_labeler_id,hosted_labeler_name,
                hosted_decision,disagreement,leverage
         FROM ranked WHERE duplicate_rank=1
         ORDER BY {order},run_id,start_line,end_line,trace_id

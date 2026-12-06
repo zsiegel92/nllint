@@ -23,6 +23,7 @@ class LintFinding(LineRange):
 class RuleResult(Strict):
     rule_id: str
     pair_id: int
+    run_id: int
     evaluated: bool
     ranges: list[LintFinding]
 
@@ -281,6 +282,7 @@ async def read_results(
                         RuleResult(
                             rule_id=row["rule_id"],
                             pair_id=row["pair_id"],
+                            run_id=row["id"],
                             evaluated=row["evaluated"],
                             ranges=by_run.get(row["id"], []),
                         )

@@ -138,14 +138,14 @@ export class Api {
 		run: number,
 		decision: Label,
 		rejectAll = false,
-		expectedMcpDecision?: boolean,
+		expectedAgentDecision?: boolean,
 	) {
 		return this.request(`/pairs/${pair}/file`, "PUT", {
 			decision,
 			labeler_type: "HUMAN",
 			reject_all: rejectAll,
 			run_id: run,
-			expected_mcp_decision: expectedMcpDecision,
+			expected_agent_decision: expectedAgentDecision,
 		});
 	}
 
@@ -154,15 +154,15 @@ export class Api {
 		start: number,
 		end: number,
 		decision: Label,
-		expectedMcpDecision?: Label,
+		expectedAgentDecision?: Label,
 	) {
 		return this.request(`/pairs/${pair}/range`, "PUT", {
 			start,
 			end,
 			decision,
 			labeler_type: "HUMAN",
-			expected_mcp_decision: expectedMcpDecision ?? undefined,
-			require_unannotated: expectedMcpDecision === null || undefined,
+			expected_agent_decision: expectedAgentDecision ?? undefined,
+			require_unannotated: expectedAgentDecision === null || undefined,
 		});
 	}
 }

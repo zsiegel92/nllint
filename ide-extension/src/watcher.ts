@@ -1,4 +1,4 @@
-import { spawn, type ChildProcessByStdio } from "node:child_process";
+import { execFile, spawn, type ChildProcessByStdio } from "node:child_process";
 import path from "node:path";
 import { createInterface, type Interface } from "node:readline";
 import type { Readable, Writable } from "node:stream";
@@ -27,6 +27,38 @@ export class WatchSession {
 	private disposed = false;
 	private refreshId = 0;
 	private readonly pending = new Map<number, (success: boolean) => void>();
+
+	annotate(filePath: string, target: string, decision: boolean): Promise<void> {
+		return new Promise((resolve, reject) => {
+			execFile(
+				this.executable,
+				[
+					"review",
+					"editor-annotate",
+					target,
+					decision ? "confirm" : "reject",
+					"--source",
+					filePath,
+					"--config",
+					this.configPath,
+				],
+				{
+					cwd: path.dirname(this.configPath),
+					timeout: 30_000,
+					windowsHide: true,
+				},
+				(error, _stdout, stderr) => {
+					if (error)
+						reject(
+							new Error(
+								stderr.trim().replace(/^nllint: /, "") || error.message,
+							),
+						);
+					else resolve();
+				},
+			);
+		});
+	}
 
 	refresh(filePath: string): Promise<void> {
 		const child = this.child;
@@ -95,7 +127,6 @@ export class WatchSession {
 			["watch", "--stream", "--config", this.configPath],
 			{
 				cwd: path.dirname(this.configPath),
-				env: { ...process.env, NLLINT_WATCH_PROGRESS: "1" },
 				stdio: ["pipe", "pipe", "pipe"],
 				windowsHide: true,
 			},

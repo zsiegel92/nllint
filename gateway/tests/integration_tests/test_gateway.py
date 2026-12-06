@@ -503,6 +503,40 @@ class GatewayTest(unittest.TestCase):
                 self.assertFalse(reply.get("isError"), reply)
                 return reply["structuredContent"]
 
+            self.assertEqual(ready[0].run_id, first["run_id"])
+            issue_path = f"/v1/pairs/{first['pair_id']}/issue"
+            span = {"start": 1, "end": 1}
+            issue = mcp_tool(
+                "read_issue",
+                {"pair_id": first["pair_id"], "span": span, "run_id": first["run_id"]},
+            )
+            self.assertEqual(
+                issue,
+                self.json(
+                    client.post(
+                        issue_path,
+                        params={"run_id": first["run_id"]},
+                        headers=key,
+                        json=span,
+                    )
+                ),
+            )
+            self.assertEqual(issue["run_id"], first["run_id"])
+            self.assertEqual(issue["annotation_range"], span)
+            self.assertEqual(
+                issue["source_excerpt"]["lines"][0], run["source"].splitlines()[0]
+            )
+            self.assertEqual(issue["rule"], run["rule"])
+            self.assertIs(issue["ranges"][0]["annotation"], False)
+            self.assertNotIn("source", issue)
+            unavailable = client.post(
+                issue_path,
+                params={"run_id": 999_999_999},
+                headers=key,
+                json=span,
+            )
+            self.assertEqual(unavailable.status_code, 404)
+
             labeler = mcp_tool(
                 "configure_labeler",
                 {
@@ -1633,7 +1667,6 @@ class GatewayTest(unittest.TestCase):
         )
 
         for path, line, decision in (
-            ("low.py", 1, True),
             ("low.py", 2, True),
             ("mid.py", 1, False),
             ("high.py", 2, False),
@@ -1649,6 +1682,22 @@ class GatewayTest(unittest.TestCase):
                     "identity": {"reason": "Independent review of this test range."},
                 },
             )
+        self.json(
+            client.put(
+                f"/v1/pairs/{traces['low.py']['pair_id']}/range",
+                headers={**key, "X-NLLint-Client": "cli"},
+                json={
+                    "start": 1,
+                    "end": 1,
+                    "decision": True,
+                    "require_unannotated": True,
+                    "labeler_identity": {
+                        "type": "BOT",
+                        "reason": "Independent review of this test range.",
+                    },
+                },
+            )
+        )
         remaining = mcp_tool(tool, {"query": query})["candidates"]
         self.assertEqual(
             [(row["file_path"], row["start_line"]) for row in remaining],
@@ -1663,7 +1712,7 @@ class GatewayTest(unittest.TestCase):
         )
         handoff = mcp_tool(tool, {"query": human})
         self.assertEqual(
-            handoff.pop("human_review_url"),
+            handoff["human_review_url"],
             f"http://127.0.0.1/accelerated-annotation?project={project}",
         )
         self.assertEqual(browser, handoff)
@@ -1674,8 +1723,8 @@ class GatewayTest(unittest.TestCase):
             ],
             [
                 ("low.py", "both", 1),
-                ("high.py", "mcp-only", 2),
-                ("low.py", "mcp-only", 2),
+                ("high.py", "agent-only", 2),
+                ("low.py", "agent-only", 2),
                 ("mid.py", "hosted-only", 1),
                 ("mid.py", "hosted-only", 2),
             ],
@@ -1699,6 +1748,7 @@ class GatewayTest(unittest.TestCase):
         pair_id = traces["low.py"]["pair_id"]
         read = mcp_tool("read_run", {"run_id": traces["low.py"]["run_id"]})
         checked = next(row for row in read["ranges"] if row["start"] == row["end"] == 1)
+        self.assertEqual(checked["labeler_identity"]["origin"], "cli")
         self.assertEqual(
             checked["labeler_identity"]["reason"],
             "Independent review of this test range.",
@@ -1716,7 +1766,12 @@ class GatewayTest(unittest.TestCase):
             409,
         )
         annotation = f"/api/pairs/{pair_id}/range"
-        body = {"start": 1, "end": 1, "decision": False, "expected_mcp_decision": True}
+        body = {
+            "start": 1,
+            "end": 1,
+            "decision": False,
+            "expected_agent_decision": True,
+        }
         self.json(client.put(annotation, headers=UI, json=body))
         self.assertEqual(client.put(annotation, headers=UI, json=body).status_code, 409)
         self.assertEqual(
@@ -1730,7 +1785,7 @@ class GatewayTest(unittest.TestCase):
             for row in browser["candidates"]
             if row["run_id"] == mid["run_id"] and row["start_line"] == 2
         )
-        self.assertIsNone(hosted_only["mcp_decision"])
+        self.assertIsNone(hosted_only["agent_decision"])
         self.assertTrue(hosted_only["pipeline_decision"])
         self.assertFalse(hosted_only["hosted_decision"])
         hosted_annotation = f"/api/pairs/{mid['pair_id']}/range"
@@ -1754,7 +1809,7 @@ class GatewayTest(unittest.TestCase):
         self.assertTrue(all(row["start_line"] is not None for row in rows))
         self.assertEqual(
             [
-                (row["start_line"], row["pipeline_decision"], row["mcp_decision"])
+                (row["start_line"], row["pipeline_decision"], row["agent_decision"])
                 for row in rows
                 if row["pair_id"] == high["pair_id"]
             ],

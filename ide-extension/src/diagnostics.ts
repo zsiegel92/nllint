@@ -39,6 +39,19 @@ export class DiagnosticStore implements vscode.Disposable {
 			.map(([id]) => id);
 	}
 
+	watcherForAnnotation(uri: vscode.Uri, target: string): string | undefined {
+		for (const [id, files] of this.byWatcher) {
+			const file = files.get(uri.fsPath);
+			if (
+				file?.diagnostics.some(
+					(diagnostic) => annotationTargets.get(diagnostic) === target,
+				)
+			)
+				return id;
+		}
+		return undefined;
+	}
+
 	annotationTarget(
 		uri: vscode.Uri,
 		diagnostic: vscode.Diagnostic,
@@ -207,8 +220,10 @@ function toDiagnostics(
 				diagnostic,
 				[
 					lint.pairId,
-					region.annotationRange?.start ?? region.startLine,
-					region.annotationRange?.end ?? region.endLine,
+					[
+						region.annotationRange?.start ?? region.startLine,
+						region.annotationRange?.end ?? region.endLine,
+					].join("-"),
 				].join(":"),
 			);
 		return diagnostic;
