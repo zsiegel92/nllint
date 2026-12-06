@@ -25,7 +25,7 @@ help: ## List commands and their configurable arguments
 
 ##@ Local servers
 dev: web-install $(ICON_OUT) ## Run local gateway and Vite together with reload
-	+uv run --no-project python tools/dev.py "$(MAKE)"
+	+bash tools/dev.sh
 
 api-dev: ## Run local gateway with reload for a separate Vite server
 	NLLINT_DEV_UI_URL=http://localhost:$(WEB_PORT) $(UVICORN) --reload
