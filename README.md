@@ -119,6 +119,8 @@ Vite defaults to [localhost:5175](http://localhost:5175) and the gateway default
 - `make lint` runs both language targets. `make nllint` runs the repo's natural-language rules after the configured `make lint` precondition passes. Use `make nllint ARGS="--json"` for structured output.
 - `make check` runs `make lint` plus Rust formatting and Clippy checks. `make test` runs Rust, gateway, and extension tests. Set `NLLINT_TEST_DATABASE_URL` in your shell to include Postgres integration tests against a disposable database with the gateway schema.
 
+Python tests use `test_<subject>.py`. Find gateway integration tests under `gateway/tests/integration_tests/`.
+
 Regenerate config schemas after changing the Rust settings types:
 
 ```sh
