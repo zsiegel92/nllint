@@ -19,15 +19,15 @@ export const reasoningEffortSchema = z.enum([
 export const identitySchema = z.object({
 	type: z.enum(["HUMAN", "BOT"]),
 	origin: z.string(),
-	invoked_via: z.string().optional(),
-	configured_via: z.string().optional(),
-	harness_version: z.string().optional(),
-	trajectory_id: z.string().nullable().optional(),
-	name: z.string().optional(),
-	model: z.string().optional(),
-	user_id: count.optional(),
+	invoked_via: z.string().nullish(),
+	configured_via: z.string().nullish(),
+	harness_version: z.string().nullish(),
+	trajectory_id: z.string().nullish(),
+	name: z.string().nullish(),
+	model: z.string().nullish(),
+	user_id: count.nullish(),
 	confidence: confidence.optional(),
-	reason: z.string().optional(),
+	reason: z.string().nullish(),
 });
 export const labelerSchema = z.object({
 	id,

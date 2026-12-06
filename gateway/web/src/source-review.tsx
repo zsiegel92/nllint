@@ -210,7 +210,7 @@ export type ReviewDecision = {
 	decision: Label;
 	confidence?: number | null;
 	text?: string;
-	reason?: string;
+	reason?: string | null;
 	trajectoryId?: string | null;
 };
 
