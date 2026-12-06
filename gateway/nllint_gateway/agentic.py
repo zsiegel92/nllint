@@ -288,7 +288,7 @@ async def evaluate_run(
     if target is None:
         raise HTTPException(404, "Run not found")
 
-    async def reserve(_):
+    async def reserve(_request: httpx.Request) -> None:
         await services.wait_for_agent_capacity()
 
     try:

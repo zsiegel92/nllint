@@ -22,6 +22,13 @@ dev = [
     "pyright>=1.1.414",
 ]
 
+[tool.ruff.lint]
+extend-select = ["ANN001"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/integration_tests/test_gateway.py" = ["ANN001"]
+"tests/integration_tests/test_reviewer_prompt_optimization.py" = ["ANN001"]
+
 [tool.pyright]
 include = ["nllint_gateway", "modal_app.py", "tests", "../tools"]
 typeCheckingMode = "strict"
