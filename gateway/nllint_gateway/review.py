@@ -7,9 +7,9 @@ from urllib.parse import urlencode
 from asyncpg import Record
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
-from pydantic import Field, JsonValue, TypeAdapter
+from pydantic import Field, Json, JsonValue, TypeAdapter
 
-from .agentic import StoredAgentLabel
+from .agentic import AgentIdentity, StoredAgentLabel
 from .auth import Principal, digest_key, mint_key, operator, sign
 from .contracts import (
     FileAnnotation,
@@ -1219,6 +1219,69 @@ def check_reviewer(
     return identity.get("origin") == origin
 
 
+class TrainingQuestion(Strict):
+    stage: str
+    start: int | None
+    end: int | None
+    decision: bool | None
+    confidence: float | None
+    model: str
+    provider_request_id: int | None
+
+
+class TrainingRange(ReviewRange):
+    snippet: str
+
+
+class TrainingAgentLabel(Strict):
+    labeler_id: int
+    ranges: list[LineRange]
+    labeler_identity: AgentIdentity
+    range_count: int
+    violates: bool
+
+
+class TrainingAnnotationEvent(Strict):
+    start: int | None
+    end: int | None
+    decision: bool | None
+    labeler_identity: dict[str, JsonValue] | None
+    created_at: str
+
+
+class TrainingRecord(Strict):
+    trace_id: str
+    run_id: int
+    pair_id: int
+    routing_version: str
+    provider_version_id: int
+    stage: str
+    error: str | None
+    project: str
+    key_id: int
+    trace_created_at: str
+    file_path: str
+    file_hash: str
+    rule_id: str
+    rule_path: str
+    rule_hash: str
+    rule_version: str
+    prompt_hash: str
+    file_label: bool | None
+    labeler_identity: dict[str, JsonValue] | None
+    source: str
+    rule: str
+    prompt: str
+    questions: Json[list[TrainingQuestion]]
+    ranges: list[TrainingRange] = Field(default_factory=list[TrainingRange])
+    agentic_labels: list[TrainingAgentLabel] = Field(
+        default_factory=list[TrainingAgentLabel]
+    )
+    annotation_history: list[TrainingAnnotationEvent] = Field(
+        default_factory=list[TrainingAnnotationEvent]
+    )
+
+
 async def training_records(
     request: Request,
     key_id: int | None,
@@ -1235,7 +1298,7 @@ async def training_records(
     agent_labeler_ids: list[int] | None = None,
     include_review: bool = True,
     reviewer_origin: ReviewerOrigin | None = None,
-) -> AsyncIterator[dict[str, Any]]:
+) -> AsyncIterator[TrainingRecord]:
     query = f"""
         SELECT tr.trace_id,r.id AS run_id,f.id AS pair_id,r.version AS routing_version,
                r.provider_version_id,r.stage,r.error,p.name AS project,f.key_id,
@@ -1290,18 +1353,21 @@ async def training_records(
                 await agent_labels(conn, ids) if include_agentic else {}
             )
             for row in rows:
-                item: dict[str, Any] = dict(row)
-                item["questions"] = json.loads(item["questions"])
-                item["labeler_identity"] = decode_identity(item["labeler_identity"])
-                if not include_review or not check_reviewer(
-                    item["labeler_identity"], reviewer_origin
-                ):
-                    item["file_label"] = None
-                    item["labeler_identity"] = None
+                identity = decode_identity(row["labeler_identity"])
+                show_review = include_review and check_reviewer(
+                    identity, reviewer_origin
+                )
+                item = TrainingRecord.model_validate(
+                    {
+                        **dict(row),
+                        "file_label": row["file_label"] if show_review else None,
+                        "labeler_identity": identity if show_review else None,
+                    }
+                )
                 if include_agentic:
-                    item["agentic_labels"] = [
-                        agent
-                        for agent in labels[item["run_id"]]
+                    item.agentic_labels = [
+                        TrainingAgentLabel.model_validate(agent)
+                        for agent in labels[item.run_id]
                         if not agent_labeler_ids
                         or agent["labeler_id"] in agent_labeler_ids
                     ]
@@ -1310,25 +1376,22 @@ async def training_records(
                         """
                         SELECT start_line AS start,end_line AS end,decision,labeler_identity::text,created_at::text
                         FROM annotation_history WHERE pair_id=$1 ORDER BY id
-                    """,
-                        item["pair_id"],
+                        """,
+                        item.pair_id,
                     )
-                    item["annotation_history"] = [
-                        {
-                            **dict(event),
-                            "labeler_identity": decode_identity(
-                                event["labeler_identity"]
-                            ),
-                        }
-                        for event in events
-                        if check_reviewer(
-                            decode_identity(event["labeler_identity"]), reviewer_origin
-                        )
-                    ]
-                lines = source_lines(item["source"])
-                output_ranges: list[dict[str, object]] = []
-                item["ranges"] = output_ranges
-                for region in ranges.get(item["run_id"], []):
+                    history: list[TrainingAnnotationEvent] = []
+                    for event in events:
+                        event_identity = decode_identity(event["labeler_identity"])
+                        if check_reviewer(event_identity, reviewer_origin):
+                            history.append(
+                                TrainingAnnotationEvent.model_validate(
+                                    {**dict(event), "labeler_identity": event_identity}
+                                )
+                            )
+                    item.annotation_history = history
+                lines = source_lines(item.source)
+                output_ranges: list[TrainingRange] = []
+                for region in ranges.get(item.run_id, []):
                     if not include_review or not check_reviewer(
                         region["labeler_identity"], reviewer_origin
                     ):
@@ -1345,6 +1408,7 @@ async def training_records(
                             ),
                         }
                     )
+                item.ranges = output_ranges
                 yield item
 
 
@@ -1386,7 +1450,7 @@ async def export_selection(body: SelectedExport, request: Request):
             reviewer_origin=body.reviewer_origin,
             agent_labeler_ids=body.agent_labeler_ids,
         ):
-            yield json.dumps(row, ensure_ascii=False) + "\n"
+            yield row.model_dump_json(exclude_unset=True) + "\n"
 
     return StreamingResponse(
         records(),
@@ -1512,34 +1576,54 @@ async def export(
             True,
             agent_only=True,
         ):
-            for field in ("questions", "ranges", "file_label", "labeler_identity"):
-                item.pop(field)
-            for agent in item.pop("agentic_labels"):
-                base = {**item, "labeler_identity": agent["labeler_identity"]}
+            metadata = item.model_dump(
+                mode="json",
+                exclude_unset=True,
+                exclude={
+                    "questions",
+                    "ranges",
+                    "file_label",
+                    "labeler_identity",
+                    "agentic_labels",
+                },
+            )
+            for agent in item.agentic_labels:
+                base = {
+                    **metadata,
+                    "labeler_identity": agent.labeler_identity.model_dump(
+                        mode="json", exclude_unset=True
+                    ),
+                }
                 if kind == "files":
                     yield (
                         json.dumps(
-                            {**base, "violates": agent["violates"]}, ensure_ascii=False
+                            {**base, "violates": agent.violates}, ensure_ascii=False
                         )
                         + "\n"
                     )
                 elif kind == "ranges":
                     yield (
                         json.dumps(
-                            {**base, "ranges": agent["ranges"], "coverage": "agentic"},
+                            {
+                                **base,
+                                "ranges": [
+                                    region.model_dump() for region in agent.ranges
+                                ],
+                                "coverage": "agentic",
+                            },
                             ensure_ascii=False,
                         )
                         + "\n"
                     )
                 else:
-                    lines = source_lines(item["source"])
-                    for region in agent["ranges"]:
-                        snippet = "\n".join(lines[region["start"] - 1 : region["end"]])
+                    lines = source_lines(item.source)
+                    for region in agent.ranges:
+                        snippet = "\n".join(lines[region.start - 1 : region.end])
                         yield (
                             json.dumps(
                                 {
                                     **base,
-                                    **region,
+                                    **region.model_dump(),
                                     "violates": True,
                                     "snippet": snippet,
                                 },
@@ -1559,7 +1643,7 @@ async def export(
             kind == "annotated",
             include_agentic,
         ):
-            yield json.dumps(row, ensure_ascii=False) + "\n"
+            yield row.model_dump_json(exclude_unset=True) + "\n"
 
     return StreamingResponse(
         dataset() if kind in {"all", "annotated"} else examples(),

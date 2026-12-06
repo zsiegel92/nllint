@@ -661,7 +661,7 @@ async def export_set(
             include_review=reviewer_origin is not None,
             reviewer_origin=reviewer_origin,
         ):
-            yield json.dumps(row, ensure_ascii=False) + "\n"
+            yield row.model_dump_json(exclude_unset=True) + "\n"
 
     return StreamingResponse(
         records(),
