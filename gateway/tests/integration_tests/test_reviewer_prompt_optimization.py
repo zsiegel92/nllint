@@ -1,3 +1,4 @@
+# pyright: standard
 import json
 import unittest
 from unittest.mock import AsyncMock, Mock, patch

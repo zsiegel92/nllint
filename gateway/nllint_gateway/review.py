@@ -1,8 +1,10 @@
 import json
 from collections import defaultdict
-from typing import Literal
+from collections.abc import AsyncIterator, Sequence
+from typing import Any, Literal, NotRequired, TypedDict
 from urllib.parse import urlencode
 
+from asyncpg import Record
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 from pydantic import Field, JsonValue, TypeAdapter
@@ -11,6 +13,7 @@ from .agentic import StoredAgentLabel
 from .auth import Principal, digest_key, mint_key, operator, sign
 from .contracts import (
     FileAnnotation,
+    HumanIdentity,
     Inheritance,
     KeyName,
     NewProject,
@@ -18,7 +21,7 @@ from .contracts import (
     Strict,
     source_lines,
 )
-from .db import notify_work
+from .db import Connection, notify_work
 from .lint import result_ranges
 from .routing import RoutingEdit
 from .services import ReviewServices, principal_for, request_db, services_for
@@ -357,7 +360,7 @@ async def find_traces(
             [row.id for row in page],
             rule,
         )
-        ranges = (
+        ranges: defaultdict[int, list[ReviewRange]] = (
             defaultdict(list)
             if body.summary_only
             else await review_ranges(conn, list({row["run_id"] for row in cells}))
@@ -389,7 +392,7 @@ async def find_traces(
                         ]
                     )
                     region["preview"] = preview[:500]
-    by_trace = defaultdict(list)
+    by_trace: defaultdict[str, list[dict[str, Any]]] = defaultdict(list)
     for cell in cells:
         by_trace[cell["trace_id"]].append(
             {**review_cell(cell, labels), "ranges": ranges[cell["run_id"]]}
@@ -425,7 +428,7 @@ def human_review_url(
     settings: Settings, *, project: str | None = None, request_id: int | None = None
 ):
     origin = settings.nllint_dev_ui_url or settings.nllint_app_url
-    scope = {}
+    scope: dict[str, str] = {}
     if project is not None:
         scope["project"] = project
     if request_id is not None:
@@ -462,7 +465,20 @@ async def read_source(trace_id: str, principal: Principal, services: ReviewServi
     return {"file_path": row["file_path"], "source": row["source"]}
 
 
-async def review_ranges(conn, ids):
+class ReviewRange(TypedDict):
+    start: int
+    end: int
+    model_decision: bool | None
+    confidence: float | None
+    annotation: bool | None
+    labeler_identity: dict[str, JsonValue] | None
+    candidate: bool
+    preview: NotRequired[str]
+
+
+async def review_ranges(
+    conn: Connection, ids: Sequence[int]
+) -> defaultdict[int, list[ReviewRange]]:
     rows = await conn.fetch(
         """
         SELECT r.id AS run_id, details.*
@@ -480,11 +496,19 @@ async def review_ranges(conn, ids):
     """,
         ids,
     )
-    by_run = defaultdict(list)
+    by_run: defaultdict[int, list[ReviewRange]] = defaultdict(list)
     for row in rows:
-        region = dict(row)
-        region["labeler_identity"] = decode_identity(region["labeler_identity"])
-        by_run[region.pop("run_id")].append(region)
+        by_run[row["run_id"]].append(
+            {
+                "start": row["start"],
+                "end": row["end"],
+                "model_decision": row["model_decision"],
+                "confidence": row["confidence"],
+                "annotation": row["annotation"],
+                "labeler_identity": decode_identity(row["labeler_identity"]),
+                "candidate": row["candidate"],
+            }
+        )
     return by_run
 
 
@@ -593,7 +617,7 @@ class ReviewPair(Strict):
     labeler_identity: str | None
 
 
-async def lock_pair(conn, pair_id: int) -> ReviewPair:
+async def lock_pair(conn: Connection, pair_id: int) -> ReviewPair:
     row = await conn.fetchrow(
         "SELECT key_id,project_id FROM file_rules WHERE id=$1", pair_id
     )
@@ -616,7 +640,7 @@ async def lock_pair(conn, pair_id: int) -> ReviewPair:
     return ReviewPair.model_validate(dict(row), strict=True)
 
 
-async def revision(conn, pair: ReviewPair) -> None:
+async def revision(conn: Connection, pair: ReviewPair) -> None:
     value = await conn.fetchval(
         """
         UPDATE streams SET cursor=cursor+1 WHERE key_id=$1 AND project_id=$2 RETURNING cursor
@@ -634,8 +658,10 @@ def decode_identity(raw: str | None) -> dict[str, JsonValue] | None:
     return _IDENTITY_JSON.validate_json(raw) if raw is not None else None
 
 
-async def agent_labels(conn, ids, *, summary_only=False):
-    labels = defaultdict(list)
+async def agent_labels(
+    conn: Connection, ids: Sequence[int], *, summary_only: bool = False
+):
+    labels: defaultdict[int, list[dict[str, Any]]] = defaultdict(list)
     for row in await conn.fetch(
         """
         SELECT run_id,labeler_id,ranges::text,labeler_identity::text
@@ -666,7 +692,9 @@ async def agent_labels(conn, ids, *, summary_only=False):
     return labels
 
 
-def review_cell(row, labels):
+def review_cell(
+    row: Record, labels: defaultdict[int, list[dict[str, Any]]]
+) -> dict[str, Any]:
     return {
         **dict(row),
         "labeler_identity": decode_identity(row["labeler_identity"]),
@@ -674,7 +702,9 @@ def review_cell(row, labels):
     }
 
 
-def annotation_kind(principal: Principal, body):
+def annotation_kind(
+    principal: Principal, body: FileAnnotation | RangeAnnotation
+) -> Literal["BOT", "HUMAN"]:
     if body.labeler_type:
         return body.labeler_type
     if body.labeler_identity:
@@ -682,7 +712,7 @@ def annotation_kind(principal: Principal, body):
     return "HUMAN" if principal.origin == "webapp" else "BOT"
 
 
-def protect_annotation(raw):
+def protect_annotation(raw: str | None) -> None:
     identity = decode_identity(raw)
     if identity is None or identity.get("type") != "BOT":
         raise HTTPException(
@@ -690,7 +720,9 @@ def protect_annotation(raw):
         )
 
 
-def check_mcp_decision(expected, current, raw):
+def check_mcp_decision(
+    expected: bool | None, current: bool | None, raw: str | None
+) -> None:
     if expected is None:
         return
     identity = decode_identity(raw) or {}
@@ -704,14 +736,26 @@ def check_mcp_decision(expected, current, raw):
         )
 
 
-def annotation_identity(principal: Principal, settings: Settings, body, target, kind):
+def annotation_identity(
+    principal: Principal,
+    settings: Settings,
+    body: FileAnnotation | RangeAnnotation,
+    target: Sequence[str | int],
+    kind: Literal["BOT", "HUMAN"],
+) -> str | None:
     identity = body.labeler_identity
     user_id = principal.user_id
-    if kind == "HUMAN" and identity and identity.user_id not in (None, user_id):
+    if (
+        isinstance(identity, HumanIdentity)
+        and kind == "HUMAN"
+        and identity.user_id not in (None, user_id)
+    ):
         raise HTTPException(422, "The human labeler must be the authenticated user")
     if body.decision is None:
         return None
-    data = identity.model_dump(exclude_none=True) if identity else {"type": kind}
+    data: dict[str, JsonValue] = (
+        identity.model_dump(exclude_none=True) if identity else {"type": kind}
+    )
     if principal.key_id is not None:
         data["key_id"] = principal.key_id
     data["origin"] = "api" if principal.origin == "webapp" else principal.origin
@@ -728,7 +772,14 @@ def annotation_identity(principal: Principal, settings: Settings, body, target, 
 
 
 async def record_annotation(
-    conn, principal, pair_id, decision, labeler, kind, start=None, end=None
+    conn: Connection,
+    principal: Principal,
+    pair_id: int,
+    decision: bool | None,
+    labeler: str | None,
+    kind: Literal["BOT", "HUMAN"],
+    start: int | None = None,
+    end: int | None = None,
 ):
     if labeler is None:
         labeler = json.dumps(
@@ -930,7 +981,7 @@ async def write_file_annotation(
     return {"decision": body.decision}
 
 
-async def schedule(conn, pair_id, version, delay):
+async def schedule(conn: Connection, pair_id: int, version: str, delay: int) -> None:
     # The same row and transition serve debounced annotations and immediate review.
     updated = await conn.fetchval(
         """
@@ -976,7 +1027,7 @@ async def retry(run_id: int, request: Request):
     return {"status": "pending"}
 
 
-async def retry_run(conn, run_id):
+async def retry_run(conn: Connection, run_id: int) -> bool:
     row = await conn.fetchrow(
         """
         UPDATE runs r SET stage=CASE
@@ -1097,22 +1148,22 @@ def check_reviewer(
 
 
 async def training_records(
-    request,
-    key_id,
-    project,
-    rule,
-    trace_id,
-    rule_version,
-    annotated_only,
-    include_agentic,
+    request: Request,
+    key_id: int | None,
+    project: str | None,
+    rule: str | None,
+    trace_id: str | None,
+    rule_version: list[str],
+    annotated_only: bool,
+    include_agentic: bool,
     *,
-    agent_only=False,
-    selection=None,
-    include_history=False,
-    agent_labeler_ids=None,
-    include_review=True,
-    reviewer_origin=None,
-):
+    agent_only: bool = False,
+    selection: str | None = None,
+    include_history: bool = False,
+    agent_labeler_ids: list[int] | None = None,
+    include_review: bool = True,
+    reviewer_origin: ReviewerOrigin | None = None,
+) -> AsyncIterator[dict[str, Any]]:
     query = f"""
         SELECT tr.trace_id,r.id AS run_id,f.id AS pair_id,r.version AS routing_version,
                r.provider_version_id,r.stage,r.error,p.name AS project,f.key_id,
@@ -1160,10 +1211,14 @@ async def training_records(
         )
         while rows := await cursor.fetch(100):
             ids = list({row["run_id"] for row in rows})
-            ranges = await review_ranges(conn, ids) if not agent_only else {}
-            labels = await agent_labels(conn, ids) if include_agentic else {}
+            ranges: dict[int, list[ReviewRange]] = (
+                await review_ranges(conn, ids) if not agent_only else {}
+            )
+            labels: dict[int, list[dict[str, Any]]] = (
+                await agent_labels(conn, ids) if include_agentic else {}
+            )
             for row in rows:
-                item = dict(row)
+                item: dict[str, Any] = dict(row)
                 item["questions"] = json.loads(item["questions"])
                 item["labeler_identity"] = decode_identity(item["labeler_identity"])
                 if not include_review or not check_reviewer(
@@ -1199,19 +1254,18 @@ async def training_records(
                         )
                     ]
                 lines = source_lines(item["source"])
-                item["ranges"] = []
+                output_ranges: list[dict[str, object]] = []
+                item["ranges"] = output_ranges
                 for region in ranges.get(item["run_id"], []):
                     if not include_review or not check_reviewer(
                         region["labeler_identity"], reviewer_origin
                     ):
                         if not region["candidate"]:
                             continue
-                        region = {
-                            **region,
-                            "annotation": None,
-                            "labeler_identity": None,
-                        }
-                    item["ranges"].append(
+                        region = region.copy()
+                        region["annotation"] = None
+                        region["labeler_identity"] = None
+                    output_ranges.append(
                         {
                             **region,
                             "snippet": "\n".join(
@@ -1237,7 +1291,7 @@ class SelectedExport(Strict):
     include_history: bool = False
     include_review: bool = True
     reviewer_origin: ReviewerOrigin | None = None
-    agent_labeler_ids: list[int] = Field(default_factory=list, max_length=100)
+    agent_labeler_ids: list[int] = Field(default_factory=list[int], max_length=100)
 
 
 @router.post("/export/selection")
@@ -1314,19 +1368,19 @@ async def export(
                             + "\n"
                         )
                     continue
-                regions = await conn.fetch(
+                region_rows = await conn.fetch(
                     """
                     SELECT start_line AS start,end_line AS end,decision AS violates,labeler_identity::text
                     FROM range_annotations WHERE pair_id=$1 ORDER BY start_line,end_line
                 """,
                     pair_id,
                 )
-                regions = [
+                regions: list[dict[str, Any]] = [
                     {
                         **dict(r),
                         "labeler_identity": decode_identity(r["labeler_identity"]),
                     }
-                    for r in regions
+                    for r in region_rows
                 ]
                 if kind == "ranges":
                     if label is False:

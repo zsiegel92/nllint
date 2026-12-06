@@ -2,6 +2,7 @@
 
 import json
 from collections import Counter
+from collections.abc import Mapping
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -10,6 +11,7 @@ from pydantic import Field, JsonValue, StringConstraints, TypeAdapter
 
 from .auth import Principal, operator
 from .contracts import LineRange, Strict
+from .db import Connection
 from .review import TraceSelection, check_reviewer, decode_identity, training_records
 from .services import ReviewServices, principal_for, services_for
 from .trace_search import PIPELINE_POSITIVE_RANGE, RULE_VERSION_ID
@@ -111,7 +113,9 @@ class DatasetMember(Strict):
     rule_version: str
 
 
-async def resolve_member(conn, example: Reference | TraceSelection) -> DatasetMember:
+async def resolve_member(
+    conn: Connection, example: Reference | TraceSelection
+) -> DatasetMember:
     row = await conn.fetchrow(
         f"""
         SELECT tr.trace_id,f.id AS pair_id,f.file_label,f.labeler_identity::text,
@@ -131,7 +135,7 @@ async def resolve_member(conn, example: Reference | TraceSelection) -> DatasetMe
 
 
 async def freeze_reference(
-    conn, example: Reference, source: ReferenceSource, row: DatasetMember
+    conn: Connection, example: Reference, source: ReferenceSource, row: DatasetMember
 ) -> FrozenVerdict:
     if source == "best":
         return await freeze_best(conn, example, row)
@@ -168,7 +172,9 @@ async def freeze_reference(
     )
 
 
-async def freeze_best(conn, example: Reference, row: DatasetMember) -> FrozenVerdict:
+async def freeze_best(
+    conn: Connection, example: Reference, row: DatasetMember
+) -> FrozenVerdict:
     if example.annotation_event_id is not None:
         raise HTTPException(
             422, "Choose human or MCP to freeze a specific file annotation event"
@@ -180,11 +186,13 @@ async def freeze_best(conn, example: Reference, row: DatasetMember) -> FrozenVer
            FROM range_annotations WHERE pair_id=$1 ORDER BY start_line,end_line""",
         row.pair_id,
     )
-    judged = []
+    judged: list[JudgedRange] = []
     for span in ranges:
         author = decode_identity(span["labeler_identity"])
         if reference_identity(author):
-            judged.append(JudgedRange(**{**dict(span), "labeler_identity": author}))
+            judged.append(
+                JudgedRange.model_validate({**dict(span), "labeler_identity": author})
+            )
     if expected is False and check_reviewer(identity, "human"):
         judged = [span for span in judged if not span.decision]
     elif expected is False and any(
@@ -214,7 +222,7 @@ async def freeze_best(conn, example: Reference, row: DatasetMember) -> FrozenVer
     )
 
 
-def reference_identity(identity) -> bool:
+def reference_identity(identity: dict[str, JsonValue] | None) -> bool:
     return check_reviewer(identity, "human") or check_reviewer(identity, "mcp")
 
 
@@ -251,7 +259,7 @@ async def create_set(body: NewEvalSet, principal: Principal, services: ReviewSer
         )
         if row is None:
             raise HTTPException(409, "A dataset with this name already exists")
-        members = {}
+        members: dict[tuple[str, int], EvalReference] = {}
         for example in body.examples:
             member = await resolve_member(conn, example)
             key = (member.trace_id, example.run_id)
@@ -333,7 +341,7 @@ async def append_examples(
         ):
             raise HTTPException(404, "Dataset not found")
 
-        members = []
+        members: list[dict[str, JsonValue]] = []
         for example in body.examples:
             member = await resolve_member(conn, example)
             members.append(
@@ -369,7 +377,7 @@ def binary_outcome(expected: bool, predicted: bool) -> str:
     return ("tp" if predicted else "fn") if expected else ("fp" if predicted else "tn")
 
 
-def metrics(counts):
+def metrics(counts: Mapping[str, int]):
     tp, fp, fn = (counts[key] for key in ("tp", "fp", "fn"))
     return {
         "precision": tp / (tp + fp) if tp + fp else None,
@@ -428,13 +436,13 @@ async def score_set(
             422, "Scoring requires a dataset from one baseline rule revision"
         )
 
-    counts = Counter()
-    range_counts = Counter()
-    results = []
+    counts: Counter[str] = Counter()
+    range_counts: Counter[str] = Counter()
+    results: list[dict[str, object]] = []
     exact_range_examples = 0
     for row, reference in zip(rows, references, strict=True):
         expected = reference.violates
-        expected_ranges = reference.ranges
+        expected_ranges: list[LineRange] | None = reference.ranges
         if "violates" not in reference.model_fields_set and check_reviewer(
             decode_identity(row["current_identity"]), query.annotation_source
         ):

@@ -1,13 +1,14 @@
 """Read-only source context for hosted reviewers, scoped to stored trace files."""
 
 from datetime import datetime
-from typing import Annotated, Literal
+from typing import Annotated, Literal, TypedDict
 
+from asyncpg import Record
 from pydantic import Field, StringConstraints, model_validator
 
 from .contracts import Strict, source_lines
+from .db import Connection
 from .trace_search import SPLIT_SQL
-
 
 Term = Annotated[
     str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)
@@ -37,7 +38,20 @@ class CodeSearch(Strict):
         return self
 
 
-def excerpt(row, *, start: int, count: int):
+class CodeExcerpt(TypedDict):
+    trace_id: str
+    path: str
+    start_line: int
+    end_line: int | None
+    source: str
+    more: bool
+
+
+class CodeMatch(CodeExcerpt):
+    match_line: int | None
+
+
+def excerpt(row: Record, *, start: int, count: int) -> CodeExcerpt:
     lines = source_lines(row["body"])
     selected = lines[start - 1 : start - 1 + count]
     source = "\n".join(selected)
@@ -62,7 +76,7 @@ SCOPED_FILES = f"""
 
 
 async def search_code(
-    conn,
+    conn: Connection,
     *,
     key_id: int,
     project: str,
@@ -102,7 +116,7 @@ async def search_code(
         query.match == "all",
         query.limit,
     )
-    results = []
+    results: list[CodeMatch] = []
     for row in rows:
         pos = row["first_position"] or 1
         line = row["body"].count("\n", 0, pos - 1) + 1
@@ -116,7 +130,7 @@ async def search_code(
 
 
 async def read_code(
-    conn,
+    conn: Connection,
     *,
     key_id: int,
     project: str,

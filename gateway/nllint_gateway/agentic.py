@@ -4,19 +4,21 @@ import logging
 import os
 from datetime import datetime
 from time import monotonic
-from typing import Annotated, Literal
+from typing import Annotated, Literal, TypedDict
 
 import httpx
-from asyncpg import UniqueViolationError
+from asyncpg import Record, UniqueViolationError
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import Field, Json, StringConstraints
-from pydantic_ai import Agent, ModelRetry, UsageLimits
+from pydantic_ai import Agent, ModelRetry, RunContext, UsageLimits
 from pydantic_ai.models.openrouter import OpenRouterModel, OpenRouterModelSettings
 from pydantic_ai.providers.openrouter import OpenRouterProvider
+from pydantic_ai.tools import ToolDefinition
 
 from . import code_context
 from .auth import Principal, operator
 from .contracts import BotIdentity, LineRange, Strict, source_lines
+from .db import Connection
 from .services import ReviewServices, principal_for, services_for
 
 router = APIRouter(prefix="/api", dependencies=[Depends(operator)])
@@ -45,7 +47,9 @@ class LabelerSnapshot(Labeler):
     harness_version: str | None = None
 
 
-async def get_labeler(conn, labeler_id: int | None, *, for_update: bool = False):
+async def get_labeler(
+    conn: Connection, labeler_id: int | None, *, for_update: bool = False
+):
     lock = "FOR UPDATE" if for_update else ""
     row = await conn.fetchrow(
         f"""SELECT id,name,model,max_tool_calls,instructions,configured_via,reasoning_effort
@@ -142,7 +146,11 @@ async def save_labeler(body: Labeler, request: Request, create_only: bool = Fals
 
 
 async def configure_labeler(
-    body: Labeler, principal: Principal, services: ReviewServices, *, create_only=False
+    body: Labeler,
+    principal: Principal,
+    services: ReviewServices,
+    *,
+    create_only: bool = False,
 ):
     async with services.db.tenant(principal.user_id) as conn:
         row = await conn.fetchrow(
@@ -340,7 +348,9 @@ async def evaluate_run(
     ), target["started_at"]
 
 
-async def save_label(conn, run_id: int, result: AgentEvaluation, started_at: datetime):
+async def save_label(
+    conn: Connection, run_id: int, result: AgentEvaluation, started_at: datetime
+):
     """Return the authoritative label, including when a newer evaluation won the write."""
     if not await conn.fetchval(
         "SELECT true FROM agentic_labelers WHERE id=$1 AND deleted_at IS NULL FOR SHARE",
@@ -384,10 +394,17 @@ async def save_label(conn, run_id: int, result: AgentEvaluation, started_at: dat
     }
 
 
+class SourceContext(TypedDict):
+    key_id: int
+    project: str
+    before: datetime
+    exclude_test: bool
+
+
 async def run_agent(
     principal: Principal,
     services: ReviewServices,
-    target,
+    target: Record,
     labeler: LabelerSnapshot,
     http: httpx.AsyncClient,
     *,
@@ -422,11 +439,13 @@ async def run_agent(
         ),
     )
 
-    async def prepare(ctx, tool):
+    async def prepare(
+        ctx: RunContext[None], tool: ToolDefinition
+    ) -> ToolDefinition | None:
         return tool if ctx.usage.tool_calls < limit else None
 
     if limit:
-        scope = {
+        scope: SourceContext = {
             "key_id": target["key_id"],
             "project": target["project"],
             "before": context_before or target["started_at"],

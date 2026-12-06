@@ -1,3 +1,4 @@
+# pyright: standard
 """Run against a disposable Postgres database initialized with schema.sql."""
 
 import asyncio

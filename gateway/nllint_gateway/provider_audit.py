@@ -1,5 +1,6 @@
 import json
 from collections.abc import Awaitable, Callable
+from typing import cast
 
 import httpx
 from pydantic import BaseModel, JsonValue, field_validator
@@ -22,7 +23,7 @@ class AuditedResponse(BaseModel):
     @field_validator("usage", mode="before")
     @classmethod
     def object_or_none(cls, value: object) -> object:
-        return value if isinstance(value, dict) else None
+        return cast(dict[object, object], value) if isinstance(value, dict) else None
 
 
 class ProviderAudit:

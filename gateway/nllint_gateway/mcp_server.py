@@ -3,8 +3,9 @@
 import asyncio
 from typing import Annotated, Any
 
-from fastapi import HTTPException
+from fastapi import HTTPException, Request
 from mcp.server.fastmcp import Context, FastMCP
+from mcp.server.session import ServerSession
 from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import Field
 
@@ -15,12 +16,14 @@ from . import (
     annotation_workflow,
     evaluation,
     review,
-    reviewer_prompt_optimization,
     reviewer_eval,
+    reviewer_prompt_optimization,
 )
 from .auth import Principal
 from .contracts import BotIdentity, FileAnnotation, RangeAnnotation
 from .trace_search import AcceleratedSearch, EvalSplit, TraceSearch
+
+McpContext = Context[ServerSession, object, Request]
 
 
 def make_mcp(services: review.ReviewServices):
@@ -47,7 +50,7 @@ def make_mcp(services: review.ReviewServices):
         ),
     )
 
-    def principal(ctx: Context) -> Principal:
+    def principal(ctx: McpContext) -> Principal:
         original = ctx.request_context.request
         actor = (
             getattr(original.state, "principal", None) if original is not None else None
@@ -57,12 +60,12 @@ def make_mcp(services: review.ReviewServices):
         return actor
 
     @mcp.tool()
-    async def list_projects(ctx: Context) -> list[dict[str, Any]]:
+    async def list_projects(ctx: McpContext) -> list[dict[str, Any]]:
         """List your projects. Use their names as the project filter in trace and annotation tools."""
         return await review.list_projects(principal(ctx), services)
 
     @mcp.tool()
-    async def search_traces(query: TraceSearch, ctx: Context) -> dict[str, Any]:
+    async def search_traces(query: TraceSearch, ctx: McpContext) -> dict[str, Any]:
         """Find lint traces. Read matching_run_ids for the rules that matched and cells for context.
 
         Set summary_only to skip snippets and ranges. Advance offset by limit if more is true.
@@ -71,7 +74,7 @@ def make_mcp(services: review.ReviewServices):
 
     @mcp.tool()
     async def accelerated_annotation_candidates(
-        query: AcceleratedSearch, ctx: Context
+        query: AcceleratedSearch, ctx: McpContext
     ) -> dict[str, Any]:
         """Find ranges where the hosted reviewer disagrees with the pipeline, highest file-check confidence first.
 
@@ -83,14 +86,19 @@ def make_mcp(services: review.ReviewServices):
         """
         result = await review.find_accelerated(query, principal(ctx), services)
         if query.reviewer == "human":
-            result["human_review_url"] = review.human_review_url(
-                services.settings, project=query.project, request_id=query.request_id
-            )
+            return {
+                **result,
+                "human_review_url": review.human_review_url(
+                    services.settings,
+                    project=query.project,
+                    request_id=query.request_id,
+                ),
+            }
         return result
 
     @mcp.tool()
     async def sample_annotation_candidates(
-        sample: annotation_workflow.AnnotationSample, ctx: Context
+        sample: annotation_workflow.AnnotationSample, ctx: McpContext
     ) -> dict[str, Any]:
         """Queue the lowest-confidence completed runs in a project for a hosted second opinion.
 
@@ -105,7 +113,7 @@ def make_mcp(services: review.ReviewServices):
     @mcp.tool()
     async def annotation_batch(
         request_id: int,
-        ctx: Context,
+        ctx: McpContext,
         wait_seconds: annotation_workflow.WaitSeconds = 0,
         limit: annotation_workflow.CandidateLimit = 8,
     ) -> dict[str, Any]:
@@ -120,12 +128,12 @@ def make_mcp(services: review.ReviewServices):
         )
 
     @mcp.tool()
-    async def read_source(trace_id: str, ctx: Context) -> dict[str, Any]:
+    async def read_source(trace_id: str, ctx: McpContext) -> dict[str, Any]:
         """Read the source snapshot for a trace, including related files found by search_traces."""
         return await review.read_source(trace_id, principal(ctx), services)
 
     @mcp.tool()
-    async def read_run(run_id: int, ctx: Context) -> dict[str, Any]:
+    async def read_run(run_id: int, ctx: McpContext) -> dict[str, Any]:
         """Read saved source, rule text, pipeline decisions, agent results, and current annotations.
 
         Use the saved revision for the annotation target. Inspect surrounding code, callers,
@@ -137,7 +145,7 @@ def make_mcp(services: review.ReviewServices):
     async def annotate_file(
         pair_id: int,
         decision: bool | None,
-        ctx: Context,
+        ctx: McpContext,
         run_id: int | None = None,
         identity: BotIdentity | None = None,
     ) -> dict[str, bool | None]:
@@ -165,7 +173,7 @@ def make_mcp(services: review.ReviewServices):
         start: int,
         end: int,
         decision: bool | None,
-        ctx: Context,
+        ctx: McpContext,
         identity: BotIdentity | None = None,
         require_unannotated: bool = False,
     ) -> dict[str, bool | None]:
@@ -193,7 +201,7 @@ def make_mcp(services: review.ReviewServices):
     @mcp.tool()
     async def annotation_history(
         pair_id: int,
-        ctx: Context,
+        ctx: McpContext,
         limit: Annotated[int, Field(ge=1, le=100)] = 30,
         offset: Annotated[int, Field(ge=0)] = 0,
     ) -> dict[str, Any]:
@@ -203,19 +211,21 @@ def make_mcp(services: review.ReviewServices):
         )
 
     @mcp.tool()
-    async def list_labelers(ctx: Context) -> list[dict[str, Any]]:
+    async def list_labelers(ctx: McpContext) -> list[dict[str, Any]]:
         """List saved agent labelers and their IDs for use in searches, labeling, and evaluation sets."""
         return await agentic.list_labelers(principal(ctx), services)
 
     @mcp.tool()
     async def configure_labeler(
-        config: agentic.Labeler, ctx: Context
+        config: agentic.Labeler, ctx: McpContext
     ) -> dict[str, Any]:
         """Create or update an agent labeler by name. Set its OpenRouter model, context lookup limit, and extra instructions."""
         return await agentic.configure_labeler(config, principal(ctx), services)
 
     @mcp.tool()
-    async def label_run(run_id: int, labeler_id: int, ctx: Context) -> dict[str, Any]:
+    async def label_run(
+        run_id: int, labeler_id: int, ctx: McpContext
+    ) -> dict[str, Any]:
         """Run a saved agent labeler on one run. Saves its verdict and ranges as a separate result for review."""
         result = await agentic.run_labeler(run_id, labeler_id, principal(ctx), services)
         return {**result, "run_id": run_id}
@@ -224,13 +234,13 @@ def make_mcp(services: review.ReviewServices):
     async def label_runs(
         run_ids: Annotated[list[int], Field(min_length=1, max_length=6)],
         labeler_id: int,
-        ctx: Context,
+        ctx: McpContext,
     ) -> dict[str, Any]:
         """Run a saved agent labeler on up to six runs. Returns each result or error and saves completed results."""
         actor = principal(ctx)
         slots = asyncio.Semaphore(3)
 
-        async def label(run_id):
+        async def label(run_id: int) -> dict[str, Any]:
             async with slots:
                 try:
                     result = await agentic.run_labeler(
@@ -248,7 +258,7 @@ def make_mcp(services: review.ReviewServices):
 
     @mcp.tool()
     async def request_agent_annotations(
-        request: agent_queue.AgentRequest, ctx: Context
+        request: agent_queue.AgentRequest, ctx: McpContext
     ) -> dict[str, Any]:
         """Queue explicit run IDs or sample unique completed runs by lowest pipeline file confidence.
 
@@ -257,11 +267,11 @@ def make_mcp(services: review.ReviewServices):
         labeled or queued runs for this labeler are skipped. Supply an idempotency_key UUID
         and reuse it with the same request after a timeout. Poll using the returned ID.
         """
-        return await agent_queue.create_request(request, principal(ctx), services)
+        return dict(await agent_queue.create_request(request, principal(ctx), services))
 
     @mcp.tool()
     async def agent_annotation_request(
-        request_id: int, ctx: Context, disagreements_only: bool = False
+        request_id: int, ctx: McpContext, disagreements_only: bool = False
     ) -> dict[str, Any]:
         """Poll a hosted request. Optionally return only completed items that disagree with the pipeline."""
         return await agent_queue.get_request(
@@ -270,7 +280,7 @@ def make_mcp(services: review.ReviewServices):
 
     @mcp.tool()
     async def cancel_agent_annotation_request(
-        request_id: int, ctx: Context
+        request_id: int, ctx: McpContext
     ) -> dict[str, Any]:
         """Cancel pending items, letting work already in progress finish."""
         return await agent_queue.get_request(
@@ -279,7 +289,7 @@ def make_mcp(services: review.ReviewServices):
 
     @mcp.tool()
     async def annotation_alignment(
-        query: alignment.Alignment, ctx: Context, measure: bool = True
+        query: alignment.Alignment, ctx: McpContext, measure: bool = True
     ) -> dict[str, Any]:
         """Compare stored pipeline, hosted, and MCP/CLI verdicts with human labels on a stable split."""
         return await alignment.score_alignment(
@@ -288,22 +298,25 @@ def make_mcp(services: review.ReviewServices):
 
     @mcp.tool()
     async def optimize_reviewer_prompt(
-        options: reviewer_prompt_optimization.ReviewerPromptOptimization, ctx: Context
+        options: reviewer_prompt_optimization.ReviewerPromptOptimization,
+        ctx: McpContext,
     ) -> dict[str, Any]:
         """Queue revision of a hosted reviewer's prompt instructions and score them on held-out human labels."""
-        return await reviewer_prompt_optimization.queue_reviewer_prompt_optimization(
-            options, principal(ctx), services
+        return dict(
+            await reviewer_prompt_optimization.queue_reviewer_prompt_optimization(
+                options, principal(ctx), services
+            )
         )
 
     @mcp.tool()
-    async def list_eval_sets(ctx: Context) -> list[dict[str, Any]]:
+    async def list_eval_sets(ctx: McpContext) -> list[dict[str, Any]]:
         """List saved evaluation sets, their IDs, and their example counts."""
         return await evaluation.list_sets(principal(ctx), services)
 
     @mcp.tool()
     async def list_eval_examples(
         set_id: int,
-        ctx: Context,
+        ctx: McpContext,
         offset: Annotated[int, Field(ge=0)] = 0,
         limit: Annotated[int, Field(ge=1, le=100)] = 20,
     ) -> dict[str, Any]:
@@ -314,7 +327,7 @@ def make_mcp(services: review.ReviewServices):
 
     @mcp.tool()
     async def create_eval_set(
-        dataset: evaluation.NewEvalSet, ctx: Context
+        dataset: evaluation.NewEvalSet, ctx: McpContext
     ) -> dict[str, Any]:
         """Save selected runs as a dataset with or without annotations.
 
@@ -329,7 +342,7 @@ def make_mcp(services: review.ReviewServices):
 
     @mcp.tool()
     async def score_eval_set(
-        set_id: int, query: evaluation.Evaluation, ctx: Context
+        set_id: int, query: evaluation.Evaluation, ctx: McpContext
     ) -> dict[str, Any]:
         """Score a rule revision on the same source using frozen answers or current annotations.
 
@@ -341,7 +354,7 @@ def make_mcp(services: review.ReviewServices):
 
     @mcp.tool()
     async def run_hosted_eval(
-        set_id: int, ctx: Context, config: reviewer_eval.ReviewerEval | None = None
+        set_id: int, ctx: McpContext, config: reviewer_eval.ReviewerEval | None = None
     ) -> dict[str, Any]:
         """Queue a hosted reviewer experiment against a frozen dataset without writing annotations.
 
@@ -349,11 +362,13 @@ def make_mcp(services: review.ReviewServices):
         split, model, and labeler settings on each build.
         Poll hosted_eval_report using the returned request ID.
         """
-        return await reviewer_eval.start_eval(set_id, config, principal(ctx), services)
+        return dict(
+            await reviewer_eval.start_eval(set_id, config, principal(ctx), services)
+        )
 
     @mcp.tool()
     async def hosted_eval_report(
-        request_id: int, ctx: Context, split: EvalSplit | None = None
+        request_id: int, ctx: McpContext, split: EvalSplit | None = None
     ) -> dict[str, Any]:
         """Read a hosted eval's progress, file and exact judged-range scores, and usage.
 

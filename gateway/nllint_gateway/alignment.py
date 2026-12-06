@@ -9,6 +9,7 @@ from pydantic import Field, TypeAdapter
 from .agentic import AgentEvaluation
 from .auth import Principal
 from .contracts import LineRange, Strict
+from .db import Connection
 from .services import ReviewServices, principal_for, services_for
 from .trace_search import HOSTED_CONFIG_MATCH, SPLIT_SQL, EvalSplit
 
@@ -40,9 +41,9 @@ class FrozenExample(Strict):
 
 
 class FrozenExamples(Strict):
-    train: list[FrozenExample] = Field(default_factory=list)
-    validation: list[FrozenExample] = Field(default_factory=list)
-    test: list[FrozenExample] = Field(default_factory=list)
+    train: list[FrozenExample] = Field(default_factory=list[FrozenExample])
+    validation: list[FrozenExample] = Field(default_factory=list[FrozenExample])
+    test: list[FrozenExample] = Field(default_factory=list[FrozenExample])
 
 
 class ReviewerPromptJob(Strict):
@@ -93,7 +94,7 @@ class HumanReference(Strict):
 
 
 async def human_references(
-    conn, scope: Scope, *, threshold: float = 0.8
+    conn: Connection, scope: Scope, *, threshold: float = 0.8
 ) -> list[HumanReference]:
     rows = await conn.fetch(
         f"""
@@ -142,7 +143,7 @@ async def human_references(
 
 
 def readiness(rows: list[HumanReference]):
-    sources = {split: set() for split in SPLITS}
+    sources = {split: set[str]() for split in SPLITS}
     for row in rows:
         sources[row.split].add(row.file_hash)
     counts = {split: len(hashes) for split, hashes in sources.items()}
@@ -219,7 +220,7 @@ async def score_alignment(
 
 def freeze_examples(rows: list[HumanReference]) -> FrozenExamples:
     examples: dict[EvalSplit, list[FrozenExample]] = {split: [] for split in SPLITS}
-    seen = set()
+    seen: set[str] = set()
     for row in rows:
         file_hash, split = row.file_hash, row.split
         if file_hash in seen or len(examples[split]) >= (

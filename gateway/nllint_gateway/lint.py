@@ -2,6 +2,7 @@ import json
 from collections import defaultdict
 from typing import Annotated, Literal
 
+from asyncpg import Record
 from blake3 import blake3
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
@@ -9,7 +10,7 @@ from pydantic import Field
 
 from .auth import client_key
 from .contracts import LineRange, LintRequest, ProjectName, Strict
-from .db import identity, notify_work
+from .db import Connection, identity, notify_work
 from .services import request_db, services_for
 
 router = APIRouter(prefix="/v1", tags=["Lint clients"])
@@ -222,11 +223,13 @@ async def result(trace_id: str, request: Request, key_id: int = Depends(client_k
     )
 
 
-async def read_result(conn, trace_id: str, key_id: int) -> LintResult:
+async def read_result(conn: Connection, trace_id: str, key_id: int) -> LintResult:
     return (await read_results(conn, [trace_id], key_id))[0]
 
 
-async def read_results(conn, trace_ids: list[str], key_id: int) -> list[LintResult]:
+async def read_results(
+    conn: Connection, trace_ids: list[str], key_id: int
+) -> list[LintResult]:
     trace_ids = list(dict.fromkeys(trace_ids))
     rows = await conn.fetch(
         """
@@ -243,7 +246,7 @@ async def read_results(conn, trace_ids: list[str], key_id: int) -> list[LintResu
         trace_ids,
         key_id,
     )
-    by_trace = defaultdict(list)
+    by_trace: defaultdict[str, list[Record]] = defaultdict(list)
     for row in rows:
         by_trace[row["trace_id"]].append(row)
     if len(by_trace) != len(trace_ids):
@@ -252,7 +255,9 @@ async def read_results(conn, trace_ids: list[str], key_id: int) -> list[LintResu
     statuses: dict[str, Literal["pending", "failed", "ready"]] = {}
     ready_ids: set[int] = set()
     for trace_id, trace_rows in by_trace.items():
-        stages = {row["stage"] for row in trace_rows if row["file_label"] is not False}
+        stages: set[str] = {
+            row["stage"] for row in trace_rows if row["file_label"] is not False
+        }
         if "failed" in stages:
             statuses[trace_id] = "failed"
         elif stages - {"ready"}:
@@ -290,7 +295,9 @@ async def read_results(conn, trace_ids: list[str], key_id: int) -> list[LintResu
     return results
 
 
-async def result_ranges(conn, run_ids: list[int]) -> dict[int, list[LintFinding]]:
+async def result_ranges(
+    conn: Connection, run_ids: list[int]
+) -> dict[int, list[LintFinding]]:
     ranges = await conn.fetch(
         """
         SELECT r.id AS run_id, labels.start, labels.end, labels.confidence

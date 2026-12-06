@@ -19,6 +19,9 @@ _pending: ContextVar[set[tuple[JobKind, int, int]] | None] = ContextVar(
 )
 
 
+type Connection = asyncpg.pool.PoolConnectionProxy[asyncpg.Record]
+
+
 class ApiKeyOwner(Strict):
     user_id: int
     key_id: int
@@ -85,9 +88,7 @@ class Database:
         return db
 
     @asynccontextmanager
-    async def _control(
-        self, *, readonly: bool = False
-    ) -> AsyncGenerator[asyncpg.pool.PoolConnectionProxy[asyncpg.Record]]:
+    async def _control(self, *, readonly: bool = False) -> AsyncGenerator[Connection]:
         async with (
             self._pool.acquire() as connection,
             connection.transaction(
@@ -101,7 +102,7 @@ class Database:
     @asynccontextmanager
     async def tenant(
         self, user_id: int, *, readonly: bool = False
-    ) -> AsyncGenerator[asyncpg.pool.PoolConnectionProxy[asyncpg.Record]]:
+    ) -> AsyncGenerator[Connection]:
         if type(user_id) is not int or user_id < 0:
             raise ValueError("An authenticated user ID is required")
         dispatch = self.dispatch
@@ -146,7 +147,9 @@ class Database:
     async def worker_users(self) -> list[int]:
         async with self._control() as conn:
             ids = await conn.fetch("SELECT public.nllint_worker_users() AS user_id")
-            return _USER_IDS.validate_python([row["user_id"] for row in ids], strict=True)
+            return _USER_IDS.validate_python(
+                [row["user_id"] for row in ids], strict=True
+            )
 
     async def reserve(self, provider: str, requests_per_minute: int) -> float:
         async with self._control() as conn:
@@ -182,7 +185,7 @@ _SLOT_NAMESPACE: dict[JobKind, int] = {"lint": 160305, "agent": 160309}
 
 
 async def claim_worker_slot(
-    conn: asyncpg.pool.PoolConnectionProxy[asyncpg.Record],
+    conn: Connection,
     kind: JobKind,
     slot: int | None,
 ) -> bool:
@@ -198,7 +201,7 @@ async def claim_worker_slot(
 
 
 async def notify_work(
-    conn: asyncpg.pool.PoolConnectionProxy[asyncpg.Record],
+    conn: Connection,
     kind: JobKind,
     ids: Iterable[tuple[int] | tuple[int, int]],
 ) -> None:

@@ -4,16 +4,16 @@ import json
 import logging
 from collections.abc import Sequence
 from hashlib import sha256
-from typing import Annotated
+from typing import Annotated, TypedDict
 from uuid import UUID
 
 from fastapi import APIRouter, HTTPException, Request
-from pydantic import Field, model_validator
+from pydantic import Field, JsonValue, model_validator
 
 from . import agentic, alignment
 from .auth import Principal
 from .contracts import Strict
-from .db import claim_worker_slot, notify_work
+from .db import Connection, claim_worker_slot, notify_work
 from .services import PrincipalOrigin, ReviewServices, principal_for, services_for
 from .trace_search import PIPELINE_DIFFERENCE, TraceSearch, sample_runs
 
@@ -31,7 +31,7 @@ class AgentRequest(Strict):
         description="Reuse this UUID with the same request after a timeout.",
     )
     run_ids: list[Annotated[int, Field(ge=1, le=2**63 - 1)]] = Field(
-        default_factory=list, max_length=MAX_RUNS
+        default_factory=list[int], max_length=MAX_RUNS
     )
     sample: TraceSearch | None = None
     sample_trace_ids: list[str] = Field(
@@ -67,9 +67,16 @@ class AgentRequest(Strict):
         return self
 
 
+class EnqueuedRequest(TypedDict):
+    id: int
+    labeler_id: int
+    run_ids: list[int]
+    total: int
+
+
 async def create_request(
     body: AgentRequest, actor: Principal, services: ReviewServices
-):
+) -> EnqueuedRequest:
     async with services.db.tenant(actor.user_id) as conn:
         # Serialize sample selection for this labeler against other requests.
         labeler = await agentic.get_labeler(conn, body.labeler_id, for_update=True)
@@ -127,16 +134,16 @@ async def create_request(
 
 
 async def enqueue(
-    conn,
+    conn: Connection,
     labeler: agentic.LabelerSnapshot,
     actor: Principal,
     ids: Sequence[int | None],
     *,
     reviewer_prompt_job: alignment.ReviewerPromptJob | None = None,
     reviewer_evaluation_json: str | None = None,
-    idempotency_key=None,
-    request_fingerprint=None,
-):
+    idempotency_key: UUID | None = None,
+    request_fingerprint: str | None = None,
+) -> EnqueuedRequest:
     request_id = await conn.fetchval(
         """
         INSERT INTO agent_requests(
@@ -169,13 +176,13 @@ async def enqueue(
 
 
 async def get_request(
-    request_id,
-    actor,
-    services,
+    request_id: int,
+    actor: Principal,
+    services: ReviewServices,
     *,
-    disagreements_only=False,
-    cancel=False,
-    include_items=True,
+    disagreements_only: bool = False,
+    cancel: bool = False,
+    include_items: bool = True,
 ):
     async with services.db.tenant(actor.user_id, readonly=not cancel) as conn:
         request = await conn.fetchrow(
@@ -210,12 +217,14 @@ async def get_request(
             include_items,
         )
     counts = dict.fromkeys(("pending", "completed", "failed", "cancelled"), 0)
-    items = []
+    items: list[dict[str, JsonValue]] = []
     for row in rows:
         counts[row["status"]] += 1
         if not include_items:
             continue
-        result = json.loads(row["result"]) if row["result"] else None
+        result: dict[str, JsonValue] | None = (
+            json.loads(row["result"]) if row["result"] else None
+        )
         if not disagreements_only or (
             isinstance(result, dict) and result.get("pipeline_disagrees") is True
         ):
@@ -321,7 +330,7 @@ class AgentWorker:
             )
             return True
 
-    async def perform(self, conn, job: QueuedAgentJob, user_id: int):
+    async def perform(self, conn: Connection, job: QueuedAgentJob, user_id: int):
         actor = Principal(user_id, job.origin, job.key_id)
         labeler = agentic.LabelerSnapshot.model_validate_json(job.labeler)
         if job.reviewer_prompt_job is not None:
@@ -378,6 +387,8 @@ class AgentWorker:
             run_id,
             json.dumps(result["ranges"]),
         )
+        if pipeline is None:
+            raise HTTPException(404, "Run not found")
         return {
             **result,
             "trace_id": pipeline["batch_id"],

@@ -8,6 +8,7 @@ from fastapi import HTTPException
 from pydantic import Field, TypeAdapter
 
 from .contracts import Strict
+from .db import Connection
 
 FILE_POSITIVE_POINTS = 1
 RANGE_POSITIVE_POINTS = 2
@@ -102,7 +103,7 @@ AGENT_PIPELINE_DIFFERENCE = f"""
 
 
 def review_priority():
-    def has_conflict(reviewer):
+    def has_conflict(reviewer: str) -> str:
         return " OR ".join(
             f"({FILTERS[issue].predicate.replace('options.reviewer_origin', reviewer)})"
             for issue in ("disagreements", "agent-review-disagreements")
@@ -380,7 +381,9 @@ SOURCE_SCOPE = """
 """
 
 
-def search_scope(search: TraceSearch, *, pipeline_only=False, exclude_test=False):
+def search_scope(
+    search: TraceSearch, *, pipeline_only: bool = False, exclude_test: bool = False
+):
     allowed = FILTERS.keys() - ANNOTATION_FILTERS if pipeline_only else FILTERS.keys()
     if any(issue not in allowed for issue in search.issues):
         raise HTTPException(400, "Unknown or unavailable issue filter")
@@ -424,7 +427,7 @@ _RUN_IDS = TypeAdapter(list[int])
 
 
 async def sample_runs(
-    conn,
+    conn: Connection,
     search: TraceSearch,
     *,
     labeler_id: int,
@@ -491,11 +494,11 @@ class TraceSearchRow(Strict):
 
 
 async def search_rows(
-    conn,
+    conn: Connection,
     search: TraceSearch,
     *,
-    pipeline_only=False,
-    exclude_test=False,
+    pipeline_only: bool = False,
+    exclude_test: bool = False,
     before: datetime | None = None,
 ) -> list[TraceSearchRow]:
     eligible, args = search_scope(
@@ -659,7 +662,9 @@ class AcceleratedRow(Strict):
     leverage: int
 
 
-async def accelerated_rows(conn, query: AcceleratedSearch) -> list[AcceleratedRow]:
+async def accelerated_rows(
+    conn: Connection, query: AcceleratedSearch
+) -> list[AcceleratedRow]:
     scope = TraceSearch(
         **query.model_dump(include=set(TraceScope.model_fields)),
         agent_labeler_id=query.agent_labeler_id,

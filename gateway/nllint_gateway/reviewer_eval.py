@@ -162,11 +162,11 @@ async def eval_report(
     labeler = agentic.LabelerSnapshot.model_validate_json(request["labeler"])
     hosted, pipeline = Comparison(), Comparison()
     counts = Counter(row["status"] for row in rows)
-    examples = []
+    examples: list[dict[str, object]] = []
     usage = Counter[str]()
     for row in rows:
         reference = EvalReference.model_validate_json(row["reference"])
-        example = {
+        example: dict[str, object] = {
             "run_id": row["run_id"],
             "path": reference.file_path,
             "rule": reference.rule_path,

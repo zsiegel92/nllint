@@ -1,11 +1,12 @@
 import logging
 from datetime import datetime, timedelta
 
+from asyncpg import Record
 from httpx import HTTPStatusError
 from pydantic import BaseModel, ConfigDict
 
 from .contracts import source_lines
-from .db import Database, claim_worker_slot, notify_work
+from .db import Connection, Database, claim_worker_slot, notify_work
 from .provider_audit import ProviderAudit
 from .provider_requests import (
     AdjudicationState,
@@ -97,7 +98,7 @@ class Worker:
             """,
                 run_id,
             )
-            attempted = set()
+            attempted: set[str] = set()
             for candidate in candidates:
                 batch = candidate["batch_id"]
                 stage = candidate["stage"]
@@ -131,9 +132,9 @@ class Worker:
                         return True
         return False
 
-    async def process(self, conn, stage: str, ids: list[int]):
+    async def process(self, conn: Connection, stage: str, ids: list[int]):
         candidates = await conn.fetch(DETAILS, ids)
-        rows = []
+        rows: list[Record] = []
         claims = {}
         for row in candidates:
             content = row["cache_identity"]
@@ -193,7 +194,7 @@ class Worker:
             run_ids,
         )
 
-    async def file_candidates(self, conn, rows: list[LintRun]):
+    async def file_candidates(self, conn: Connection, rows: list[LintRun]):
         sample = rows[0]
         groups: dict[str, list[LintRun]] = {}
         for row in rows:
@@ -254,7 +255,7 @@ class Worker:
                 )
 
     async def store_file_candidate(
-        self, conn, row: LintRun, answer: Decision, request_id: int | None
+        self, conn: Connection, row: LintRun, answer: Decision, request_id: int | None
     ):
         run_id = row.id
         await conn.execute(
@@ -281,7 +282,7 @@ class Worker:
             )
         await advance(conn, run_id, stage, available)
 
-    async def range_candidates(self, conn, row: LintRun):
+    async def range_candidates(self, conn: Connection, row: LintRun):
         original = await conn.fetchval(
             "SELECT decision FROM questions WHERE run_id=$1 AND stage='file'", row.id
         )
@@ -336,7 +337,7 @@ class Worker:
         )
         await advance(conn, row.id, "adjudication" if bounds else "ready")
 
-    async def adjudicate(self, conn, row: LintRun):
+    async def adjudicate(self, conn: Connection, row: LintRun):
         source = row.source
         lines = source_lines(source)
         await conn.execute(
@@ -413,7 +414,9 @@ class Worker:
         await advance(conn, row.id, "adjudication" if len(ranges) > 40 else "ready")
 
 
-async def advance(conn, run_id, stage, available=None):
+async def advance(
+    conn: Connection, run_id: int, stage: str, available: datetime | None = None
+) -> None:
     await conn.execute(
         """
         UPDATE runs SET stage=$2, attempts=0, error=NULL, available_at=coalesce($3::timestamptz, now())

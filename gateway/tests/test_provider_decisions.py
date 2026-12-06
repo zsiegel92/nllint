@@ -4,7 +4,6 @@ from unittest import IsolatedAsyncioTestCase
 from unittest.mock import Mock
 
 import httpx
-
 from nllint_gateway.provider_requests import (
     AdjudicationState,
     CandidateSnippet,
@@ -17,23 +16,23 @@ from nllint_gateway.providers import (
     Providers,
 )
 from nllint_gateway.routing import ProviderRoute
+from pydantic import JsonValue
 
 
 class ProviderDecisionsTest(IsolatedAsyncioTestCase):
     async def test_response_must_answer_every_requested_question(self):
         provider = Providers.__new__(Providers)
         provider.observation = Mock(return_value=nullcontext())
-        responses = iter(
-            [
-                {"answers": {}},
-                {
-                    "answers": {
-                        "requested": {"choice": "yes", "confidence": 0.9},
-                        "extra": {"choice": "no", "confidence": 0.7},
-                    }
-                },
-            ]
-        )
+        payloads: list[JsonValue] = [
+            {"answers": {}},
+            {
+                "answers": {
+                    "requested": {"choice": "yes", "confidence": 0.9},
+                    "extra": {"choice": "no", "confidence": 0.7},
+                }
+            },
+        ]
+        responses = iter(payloads)
 
         def reply(request: httpx.Request):
             self.assertEqual(str(request.url), "https://example.test/v1/systemone")

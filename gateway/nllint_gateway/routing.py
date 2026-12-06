@@ -7,6 +7,7 @@ from fastapi import HTTPException
 from pydantic import BaseModel, Field, SecretStr
 
 from .contracts import RangeServiceTier, Strict
+from .db import Connection
 from .provider_requests import ProviderRequestModel
 from .settings import Settings
 
@@ -144,7 +145,7 @@ class Routing:
         ).hex()
 
     async def snapshot(
-        self, conn, project_id: int, version: str, routes: ProviderRoutes
+        self, conn: Connection, project_id: int, version: str, routes: ProviderRoutes
     ) -> int:
         query = "SELECT id FROM provider_versions WHERE project_id=$1 AND version=$2"
         version_id = await conn.fetchval(query, project_id, version)

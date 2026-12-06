@@ -24,7 +24,6 @@ dev = [
 
 [tool.pyright]
 include = ["nllint_gateway", "modal_app.py", "tests", "../tools"]
-typeCheckingMode = "standard"
-strict = ["nllint_gateway/scheduler.py", "nllint_gateway/upstream.py", "nllint_gateway/dispatch.py", "nllint_gateway/services.py", "nllint_gateway/db.py", "nllint_gateway/main.py", "modal_app.py"]
+typeCheckingMode = "strict"
 venvPath = "."
 venv = ".venv"

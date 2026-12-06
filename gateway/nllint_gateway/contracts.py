@@ -13,7 +13,7 @@ class Strict(BaseModel):
 
     @field_validator("*")
     @classmethod
-    def reject_null_bytes(cls, value):
+    def reject_null_bytes[T](cls, value: T) -> T:
         if isinstance(value, str) and "\x00" in value:
             raise ValueError("NUL characters are unsupported")
         return value

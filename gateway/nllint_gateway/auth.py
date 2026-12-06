@@ -17,8 +17,8 @@ from pydantic import BaseModel, ConfigDict, Field
 from .db import Database
 from .services import Principal as Principal
 from .services import services_for
-from .upstream import GitHubToken, GitHubUser
 from .settings import Settings
+from .upstream import GitHubToken, GitHubUser
 
 bearer = HTTPBearer(auto_error=False)
 session_router = APIRouter(prefix="/api/session")
@@ -142,7 +142,16 @@ async def operator(
     raise HTTPException(401, "Sign in required")
 
 
-def cookie(response, request, name, value, max_age, path, *, secure=None):
+def cookie(
+    response: Response,
+    request: Request,
+    name: str,
+    value: str,
+    max_age: int,
+    path: str,
+    *,
+    secure: bool | None = None,
+) -> None:
     response.set_cookie(
         name,
         value,

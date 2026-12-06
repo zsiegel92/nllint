@@ -9,10 +9,10 @@ from fastapi import APIRouter, HTTPException, Request
 from pydantic import Field
 
 from . import agent_queue, agentic, alignment
-from .upstream import ChatResponse
 from .auth import Principal
 from .contracts import LineRange, Strict
 from .services import ReviewServices, principal_for, services_for
+from .upstream import ChatResponse
 
 router = APIRouter()
 MAX_FEEDBACK_EXAMPLES = 4
@@ -173,8 +173,13 @@ async def optimize_reviewer_prompt(
         )
         return alignment.annotation_score(example, actual), actual
 
-    async def score_instructions(instructions, references, *, held_out=False):
-        scores = []
+    async def score_instructions(
+        instructions: str,
+        references: list[alignment.FrozenExample],
+        *,
+        held_out: bool = False,
+    ) -> float:
+        scores: list[float] = []
         for example in references:
             score, _ = await evaluate_instructions(
                 instructions, example, held_out=held_out
@@ -190,7 +195,7 @@ async def optimize_reviewer_prompt(
         while (
             train and best_validation < 1 and remaining >= len(train) + len(validation)
         ):
-            failures = []
+            failures: list[tuple[float, TrainingFeedback]] = []
             for example in train:
                 quality, actual = await evaluate_instructions(
                     best_instructions, example, feedback=True
