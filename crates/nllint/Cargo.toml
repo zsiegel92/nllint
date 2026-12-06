@@ -5,6 +5,9 @@ edition = "2024"
 license = "MIT"
 description = "A cached, concurrent semantic code linter powered by NLLint Gateway"
 
+[lints]
+workspace = true
+
 [dependencies]
 async-trait = "0.1"
 anyhow = "1.0"

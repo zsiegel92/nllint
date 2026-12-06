@@ -158,7 +158,7 @@ class Worker:
                 else:
                     await self.adjudicate(conn, runs[0])
         except RateLimited as limited:
-            await conn.execute(
+            _ = await conn.execute(
                 """
                 UPDATE runs SET available_at=clock_timestamp()+make_interval(secs => $2)
                 WHERE id=ANY($1::bigint[])
@@ -172,7 +172,7 @@ class Worker:
             if isinstance(error, HTTPStatusError):
                 error_type += f" ({error.response.status_code})"
             LOG.warning("stage=%s runs=%s failure=%s", stage, selected, error_type)
-            await conn.execute(
+            _ = await conn.execute(
                 """
                 UPDATE runs SET attempts=attempts+1,
                 stage=CASE WHEN attempts>=2 THEN 'failed' ELSE stage END,
@@ -258,7 +258,7 @@ class Worker:
         self, conn: Connection, row: LintRun, answer: Decision, request_id: int | None
     ):
         run_id = row.id
-        await conn.execute(
+        _ = await conn.execute(
             """
             INSERT INTO questions(run_id, stage, decision, confidence, model, provider_request_id)
             VALUES ($1,'file',$2,$3,$4,$5)
@@ -323,7 +323,7 @@ class Worker:
             )
             request_id = audit.request_id
             bounds = [(region.start, region.end) for region in ranges]
-        await conn.execute(
+        _ = await conn.execute(
             "INSERT INTO questions(run_id, stage, model, provider_request_id) VALUES ($1,'ranges',$2,$3)",
             row.id,
             model,
@@ -340,7 +340,7 @@ class Worker:
     async def adjudicate(self, conn: Connection, row: LintRun):
         source = row.source
         lines = source_lines(source)
-        await conn.execute(
+        _ = await conn.execute(
             """
             INSERT INTO questions(run_id,stage,start_line,end_line,decision,confidence,model,provider_request_id)
             SELECT DISTINCT ON (q.start_line,q.end_line)
@@ -417,7 +417,7 @@ class Worker:
 async def advance(
     conn: Connection, run_id: int, stage: str, available: datetime | None = None
 ) -> None:
-    await conn.execute(
+    _ = await conn.execute(
         """
         UPDATE runs SET stage=$2, attempts=0, error=NULL, available_at=coalesce($3::timestamptz, now())
         WHERE id=$1

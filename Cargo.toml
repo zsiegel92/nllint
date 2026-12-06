@@ -2,6 +2,9 @@
 members = ["crates/nllint"]
 resolver = "3"
 
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"
+
 [profile.release]
 lto = "thin"
 strip = true

@@ -92,7 +92,7 @@ class ProviderAudit:
             response.headers.get("x-request-id") if response is not None else None
         )
         async with self.db.tenant(self.user_id) as conn:
-            await conn.execute(
+            _ = await conn.execute(
                 """
                 INSERT INTO provider_request_results(
                     request_id,http_status,transport_error,upstream_request_id,

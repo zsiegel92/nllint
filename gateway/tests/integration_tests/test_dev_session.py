@@ -7,6 +7,7 @@ from urllib.parse import parse_qs, urlsplit
 import httpx
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+
 from nllint_gateway.auth import CALLBACK, session_router
 from nllint_gateway.services import ReviewServices
 from nllint_gateway.settings import Settings

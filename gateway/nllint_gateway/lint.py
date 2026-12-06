@@ -71,7 +71,7 @@ async def lint(body: LintRequest, request: Request, key_id: int = Depends(client
             "SELECT id,routing FROM projects WHERE name=$1 FOR SHARE", body.project
         )
         if project is None:
-            await conn.execute(
+            _ = await conn.execute(
                 "INSERT INTO projects(name) VALUES ($1) ON CONFLICT DO NOTHING",
                 body.project,
             )
@@ -95,14 +95,14 @@ async def lint(body: LintRequest, request: Request, key_id: int = Depends(client
                 ]
             )
         )[:32]
-        await conn.execute(
+        _ = await conn.execute(
             """
             INSERT INTO streams(key_id, project_id) VALUES ($1,$2) ON CONFLICT DO NOTHING
         """,
             key_id,
             project_id,
         )
-        await conn.execute(
+        _ = await conn.execute(
             """
             SELECT 1 FROM streams WHERE key_id=$1 AND project_id=$2 FOR UPDATE
         """,
@@ -182,7 +182,7 @@ async def lint(body: LintRequest, request: Request, key_id: int = Depends(client
                 else:
                     batch_run_id = run_id
                     new_rule_ids.append(rule_id)
-                await conn.execute(
+                _ = await conn.execute(
                     """
                     INSERT INTO trace_runs(trace_id,run_id,rule_id) VALUES ($1,$2,$3)
                 """,

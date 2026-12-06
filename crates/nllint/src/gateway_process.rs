@@ -51,7 +51,11 @@ fn build_web(gateway: &Path, log: Option<&File>) -> anyhow::Result<()> {
         if let Some(log) = log {
             command.stdout(log.try_clone()?).stderr(log.try_clone()?);
         }
-        anyhow::ensure!(command.status()?.success(), "pnpm {} failed", args.join(" "));
+        anyhow::ensure!(
+            command.status()?.success(),
+            "pnpm {} failed",
+            args.join(" ")
+        );
     }
     Ok(())
 }
@@ -300,7 +304,8 @@ mod detached {
     }
 
     fn terminate_group(pid: i32) -> io::Result<()> {
-        // The caller verified that the recorded process is the group leader.
+        // SAFETY: the caller verified `pid` is a live process-group leader, so
+        // `-pid` targets that process group. `SIGTERM` is a valid signal value.
         if unsafe { libc::kill(-pid, libc::SIGTERM) } == 0 {
             return Ok(());
         }

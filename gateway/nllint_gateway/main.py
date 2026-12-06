@@ -17,6 +17,7 @@ from starlette.types import Receive, Scope, Send
 
 from . import (
     agent_queue,
+    agent_worker,
     agentic,
     alignment,
     annotation_workflow,
@@ -26,15 +27,15 @@ from . import (
     lint,
     mcp_server,
     review,
-    reviewer_prompt_optimization,
     reviewer_eval,
+    reviewer_prompt_optimization,
 )
 from .db import Database
 from .dispatch import DispatchJobs
 from .jobs import Worker
-from .scheduler import QueueScheduler, stop_workers
 from .providers import Providers
 from .routing import Routing
+from .scheduler import QueueScheduler, stop_workers
 from .services import ReviewServices, services_for
 from .settings import Settings
 
@@ -59,9 +60,9 @@ async def open_services(
                 settings.database_url.get_secret_value(), dispatch=dispatch
             )
         )
-        stack.push_async_callback(db.close)
+        _ = stack.push_async_callback(db.close)
         providers = Providers(settings)
-        stack.push_async_callback(providers.close)
+        _ = stack.push_async_callback(providers.close)
         yield ReviewServices(db, settings, Routing(settings), providers)
 
 
@@ -80,16 +81,16 @@ async def lifespan(
             worker = Worker(db, services.providers, settings, services.routing)
             scheduler = QueueScheduler(db)
             await stack.enter_async_context(db.listen(scheduler.wake))
-            agent_worker = agent_queue.AgentWorker(services)
+            agent_worker_instance = agent_worker.AgentWorker(services)
             tasks = [
                 asyncio.create_task(scheduler.run(slot, queue.tick_for_user))
                 for queue, slots in (
                     (worker, settings.nllint_worker_slots),
-                    (agent_worker, settings.nllint_agent_worker_slots),
+                    (agent_worker_instance, settings.nllint_agent_worker_slots),
                 )
                 for slot in range(slots)
             ]
-            stack.push_async_callback(stop_workers, tasks)
+            _ = stack.push_async_callback(stop_workers, tasks)
         yield
 
 

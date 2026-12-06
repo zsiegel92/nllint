@@ -32,7 +32,7 @@ class QueueScheduler:
                         break
                 else:
                     with suppress(TimeoutError):
-                        await asyncio.wait_for(wake.wait(), timeout=0.75)
+                        _ = await asyncio.wait_for(wake.wait(), timeout=0.75)
             except Exception:
                 LOG.exception("Queue worker failed")
                 await asyncio.sleep(0.75)
@@ -40,7 +40,7 @@ class QueueScheduler:
 
 async def stop_workers(tasks: list[asyncio.Task[None]]) -> None:
     for task in tasks:
-        task.cancel()
+        _ = task.cancel()
     for task in tasks:
         with suppress(asyncio.CancelledError):
             await task

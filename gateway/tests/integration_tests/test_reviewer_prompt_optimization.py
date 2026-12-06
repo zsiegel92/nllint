@@ -4,6 +4,8 @@ import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
+from pydantic import SecretStr
+
 from nllint_gateway.agentic import (
     AgentEvaluation,
     AgentFeedback,
@@ -15,7 +17,6 @@ from nllint_gateway.auth import Principal
 from nllint_gateway.contracts import LineRange
 from nllint_gateway.reviewer_prompt_optimization import optimize_reviewer_prompt
 from nllint_gateway.services import ReviewServices
-from pydantic import SecretStr
 
 
 class ReviewerPromptOptimizationTest(unittest.IsolatedAsyncioTestCase):

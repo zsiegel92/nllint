@@ -37,8 +37,8 @@ async def migrate(url: str) -> None:
     connection = await asyncpg.connect(url)
     try:
         async with connection.transaction():
-            await connection.execute("SELECT pg_advisory_xact_lock(160304, 0)")
-            await connection.execute(Path(__file__).with_name("schema.sql").read_text())
+            _ = await connection.execute("SELECT pg_advisory_xact_lock(160304, 0)")
+            _ = await connection.execute(Path(__file__).with_name("schema.sql").read_text())
     finally:
         await connection.close()
 
@@ -95,8 +95,8 @@ class Database:
                 isolation="repeatable_read" if readonly else None, readonly=readonly
             ),
         ):
-            await connection.execute("SET LOCAL ROLE nllint_runtime")
-            await connection.execute("SET LOCAL search_path=pg_catalog,public")
+            _ = await connection.execute("SET LOCAL ROLE nllint_runtime")
+            _ = await connection.execute("SET LOCAL search_path=pg_catalog,public")
             yield connection
 
     @asynccontextmanager
@@ -112,7 +112,7 @@ class Database:
         token = _pending.set(pending)
         try:
             async with self._control(readonly=readonly) as connection:
-                await connection.execute(
+                _ = await connection.execute(
                     "SELECT set_config('nllint.user_id',$1,true)", str(user_id)
                 )
                 yield connection
@@ -142,7 +142,7 @@ class Database:
 
     async def register(self, user_id: int) -> None:
         async with self._control() as conn:
-            await conn.execute("SELECT public.nllint_register_user($1)", user_id)
+            _ = await conn.execute("SELECT public.nllint_register_user($1)", user_id)
 
     async def worker_users(self) -> list[int]:
         async with self._control() as conn:
@@ -208,7 +208,7 @@ async def notify_work(
     if (pending := _pending.get()) is not None:
         pending.update((kind, key[0], key[1] if len(key) == 2 else 0) for key in ids)
         return
-    await conn.execute("SELECT pg_notify('nllint_queue', '')")
+    _ = await conn.execute("SELECT pg_notify('nllint_queue', '')")
 
 
 def identity(pair: asyncpg.Record) -> list[str]:

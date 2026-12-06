@@ -118,7 +118,7 @@ async def propose_reviewer_instructions(
                     ],
                 },
             )
-            response.raise_for_status()
+            _ = response.raise_for_status()
             candidate = (
                 ChatResponse.model_validate_json(response.content)
                 .choices[0]

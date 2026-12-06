@@ -23,7 +23,10 @@ dev = [
 ]
 
 [tool.ruff.lint]
-extend-select = ["ANN001"]
+extend-select = ["ANN001", "I", "B", "RUF100"]
+
+[tool.ruff.lint.flake8-bugbear]
+extend-immutable-calls = ["fastapi.Depends", "fastapi.Query"]
 
 [tool.ruff.lint.per-file-ignores]
 "tests/integration_tests/test_gateway.py" = ["ANN001"]
@@ -32,5 +35,9 @@ extend-select = ["ANN001"]
 [tool.pyright]
 include = ["nllint_gateway", "modal_app.py", "tests", "../tools"]
 typeCheckingMode = "strict"
+reportUnreachable = "error"
+reportUnnecessaryTypeIgnoreComment = "error"
+reportUnusedCallResult = "error"
+reportImportCycles = "error"
 venvPath = "."
 venv = ".venv"

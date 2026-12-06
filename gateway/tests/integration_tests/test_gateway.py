@@ -16,6 +16,9 @@ import httpx
 from blake3 import blake3
 from cryptography.fernet import Fernet
 from fastapi.testclient import TestClient
+from pydantic_ai.messages import ModelResponse, ToolCallPart, ToolReturnPart
+from pydantic_ai.models.function import FunctionModel
+
 from nllint_gateway.agentic import AgentEvaluation, AgentIdentity
 from nllint_gateway.contracts import LineRange
 from nllint_gateway.lint import ReadyLintResult, RuleResult
@@ -23,8 +26,6 @@ from nllint_gateway.main import app
 from nllint_gateway.provider_requests import ProviderRequestOptions
 from nllint_gateway.providers import Decision, Providers
 from nllint_gateway.reviewer_prompt_optimization import ReviewerPromptResult
-from pydantic_ai.messages import ModelResponse, ToolCallPart, ToolReturnPart
-from pydantic_ai.models.function import FunctionModel
 
 UI = {"X-NLLint-UI": "1"}
 

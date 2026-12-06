@@ -4,9 +4,10 @@ import os
 import unittest
 from unittest.mock import AsyncMock
 
+from pydantic import ValidationError
+
 from nllint_gateway.db import Database, claim_worker_slot, notify_work
 from nllint_gateway.dispatch import Job
-from pydantic import ValidationError
 
 
 class JobPayloadTest(unittest.TestCase):
@@ -16,9 +17,9 @@ class JobPayloadTest(unittest.TestCase):
             '{"kind":"lint","id":12,"user_id":3,"unknown":1}',
         ):
             with self.subTest(payload=payload), self.assertRaises(ValidationError):
-                Job.receive(payload, "lint")
+                _ = Job.receive(payload, "lint")
         with self.assertRaises(ValueError):
-            Job.receive('{"kind":"agent","id":12,"user_id":3}', "lint")
+            _ = Job.receive('{"kind":"agent","id":12,"user_id":3}', "lint")
 
 
 @unittest.skipUnless(os.getenv("NLLINT_TEST_DATABASE_URL"), "needs disposable Postgres")

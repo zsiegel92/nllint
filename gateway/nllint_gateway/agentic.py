@@ -220,10 +220,10 @@ async def delete_labeler(labeler_id: int, request: Request):
         )
         if deleted is None:
             raise HTTPException(404, "Editable labeler not found.")
-        await conn.execute("DELETE FROM agentic_labels WHERE labeler_id=$1", labeler_id)
+        _ = await conn.execute("DELETE FROM agentic_labels WHERE labeler_id=$1", labeler_id)
         # Workers lock the request item before saving. An in-flight worker checks
         # the deletion marker before it can write an annotation or its result.
-        await conn.execute(
+        _ = await conn.execute(
             """
             WITH items AS (
                 SELECT i.request_id,i.position

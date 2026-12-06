@@ -27,7 +27,7 @@ async def run(command: str):
 
 def main():
     parser = argparse.ArgumentParser(description="Manage the NLLint Postgres schema")
-    parser.add_argument("command", choices=("migrate", "check"))
+    _ = parser.add_argument("command", choices=("migrate", "check"))
     asyncio.run(run(parser.parse_args().command))
 
 

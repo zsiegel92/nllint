@@ -13,7 +13,7 @@ async def run():
     async with lifespan(app):
         if not services_for(app).settings.nllint_worker_enabled:
             raise RuntimeError("Enable NLLINT_WORKER_ENABLED on the worker process")
-        await stop.wait()
+        _ = await stop.wait()
 
 
 if __name__ == "__main__":

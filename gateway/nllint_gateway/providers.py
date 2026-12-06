@@ -130,7 +130,7 @@ class Providers:
                     answer.choice == "yes", answer.confidence, model
                 )
             if observation:
-                observation.update(output=results, model=model)
+                _ = observation.update(output=results, model=model)
             return results
 
     async def candidates(
@@ -206,7 +206,7 @@ class Providers:
             ).checked(len(lines))
             model = payload.model or model
             if observation:
-                observation.update(
+                _ = observation.update(
                     output=[region.model_dump() for region in ranges], model=model
                 )
             return ranges, model

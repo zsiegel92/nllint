@@ -88,7 +88,7 @@ async def create_key(body: KeyName, request: Request):
 @router.delete("/keys/{key_id}", status_code=204)
 async def revoke_key(key_id: int, request: Request):
     async with request_db(request) as conn:
-        await conn.execute(
+        _ = await conn.execute(
             """
             UPDATE api_keys SET revoked_at=coalesce(revoked_at,now()) WHERE id=$1
         """,
@@ -144,7 +144,7 @@ async def create_project(body: NewProject, request: Request):
 @router.put("/projects/{project_id}/inheritance", status_code=204)
 async def inheritance(project_id: int, body: Inheritance, request: Request):
     async with request_db(request) as conn:
-        await conn.execute("SELECT pg_advisory_xact_lock(160307, 0)")
+        _ = await conn.execute("SELECT pg_advisory_xact_lock(160307, 0)")
         parent_id = None
         if body.parent:
             parent_id = await conn.fetchval(
@@ -194,8 +194,8 @@ async def update_routing(project_id: int, body: RoutingEdit, request: Request):
             raise HTTPException(404, "Project not found")
         updated = routing.update(project["routing"], body)
         effective = routing.effective(updated)
-        await routing.snapshot(conn, project_id, routing.version(effective), effective)
-        await conn.execute(
+        _ = await routing.snapshot(conn, project_id, routing.version(effective), effective)
+        _ = await conn.execute(
             "UPDATE projects SET routing=$2 WHERE id=$1", project_id, updated
         )
     return routing.view(updated)
@@ -623,7 +623,7 @@ async def lock_pair(conn: Connection, pair_id: int) -> ReviewPair:
     )
     if row is None:
         raise HTTPException(404, "File–rule pair not found")
-    await conn.execute(
+    _ = await conn.execute(
         "SELECT 1 FROM streams WHERE key_id=$1 AND project_id=$2 FOR UPDATE",
         row["key_id"],
         row["project_id"],
@@ -648,7 +648,7 @@ async def revision(conn: Connection, pair: ReviewPair) -> None:
         pair.key_id,
         pair.project_id,
     )
-    await conn.execute("UPDATE file_rules SET revision=$2 WHERE id=$1", pair.id, value)
+    _ = await conn.execute("UPDATE file_rules SET revision=$2 WHERE id=$1", pair.id, value)
 
 
 _IDENTITY_JSON = TypeAdapter(dict[str, JsonValue] | None)
@@ -792,7 +792,7 @@ async def record_annotation(
                 ),
             }
         )
-    await conn.execute(
+    _ = await conn.execute(
         """
         INSERT INTO annotation_history(pair_id,start_line,end_line,decision,labeler_identity)
         VALUES ($1,$2,$3,$4,$5::jsonb)
@@ -884,7 +884,7 @@ async def write_file_annotation(
             raise HTTPException(
                 400, "Rejecting all ranges requires a negative file label"
             )
-        await conn.execute(
+        _ = await conn.execute(
             "SELECT id FROM runs WHERE pair_id=$1 ORDER BY id FOR UPDATE", pair_id
         )
         project_settings = await conn.fetchval(
@@ -896,7 +896,7 @@ async def write_file_annotation(
             pair.labeler_identity
         ) != decode_identity(labeler)
         if changed:
-            await conn.execute(
+            _ = await conn.execute(
                 """
                 UPDATE file_rules SET file_label=$2,file_labeled_at=now(),force_requested=false,labeler_identity=$3::jsonb WHERE id=$1
             """,
@@ -925,7 +925,7 @@ async def write_file_annotation(
                             settings.nllint_annotation_delay_seconds,
                         )
             else:
-                await conn.execute(
+                _ = await conn.execute(
                     """
                     UPDATE runs r SET stage='ready',attempts=0,error=NULL
                     WHERE pair_id=$1 AND stage='ranges' AND EXISTS (
@@ -961,7 +961,7 @@ async def write_file_annotation(
                     row["labeler_identity"]
                 ) == decode_identity(range_labeler):
                     continue
-                await conn.execute(
+                _ = await conn.execute(
                     """
                     INSERT INTO range_annotations(pair_id,start_line,end_line,decision,labeler_identity)
                     VALUES ($1,$2,$3,false,$4::jsonb)
@@ -1010,12 +1010,12 @@ async def find_ranges(run_id: int, request: Request):
         pair = await lock_pair(conn, run["pair_id"])
         if not pair.file_label:
             raise HTTPException(409, "Label the file as violating first")
-        await conn.execute("SELECT 1 FROM runs WHERE id=$1 FOR UPDATE", run_id)
-        await conn.execute(
+        _ = await conn.execute("SELECT 1 FROM runs WHERE id=$1 FOR UPDATE", run_id)
+        _ = await conn.execute(
             "UPDATE file_rules SET force_requested=true WHERE id=$1", pair.id
         )
         await schedule(conn, pair.id, run["version"], 0)
-        await retry_run(conn, run_id)
+        _ = await retry_run(conn, run_id)
     return {"trace_id": run["batch_id"]}
 
 

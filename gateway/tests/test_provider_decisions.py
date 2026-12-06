@@ -4,6 +4,8 @@ from unittest import IsolatedAsyncioTestCase
 from unittest.mock import Mock
 
 import httpx
+from pydantic import JsonValue
+
 from nllint_gateway.provider_requests import (
     AdjudicationState,
     CandidateSnippet,
@@ -16,7 +18,6 @@ from nllint_gateway.providers import (
     Providers,
 )
 from nllint_gateway.routing import ProviderRoute
-from pydantic import JsonValue
 
 
 class ProviderDecisionsTest(IsolatedAsyncioTestCase):
@@ -80,7 +81,7 @@ class ProviderDecisionsTest(IsolatedAsyncioTestCase):
         async with httpx.AsyncClient(transport=httpx.MockTransport(reply)) as http:
             provider.http = http
             with self.assertRaises(IncompleteDecisionResponse):
-                await provider.decisions(*args, trace=trace)
+                _ = await provider.decisions(*args, trace=trace)
             self.assertEqual(
                 await provider.decisions(*args, trace=trace),
                 {"requested": Decision(True, 0.9, "test")},

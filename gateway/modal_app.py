@@ -4,6 +4,7 @@ from collections import defaultdict
 from pathlib import Path
 
 import modal
+
 from nllint_gateway.dispatch import Job, JobKind
 
 ROOT = Path(__file__).resolve().parent
@@ -41,7 +42,7 @@ async def dispatch_jobs(jobs: list[Job]) -> None:
     batches: defaultdict[JobKind, list[str]] = defaultdict(list)
     for job in jobs:
         batches[job.kind].append(job.model_dump_json())
-    await asyncio.gather(
+    _ = await asyncio.gather(
         # Modal 1.x leaves the variadic iterator type unspecified in its SDK.
         *(workers[kind].spawn_map.aio(batch) for kind, batch in batches.items())  # pyright: ignore[reportUnknownMemberType]
     )
@@ -57,17 +58,17 @@ async def process_lint(payload: str) -> None:
         worker = Worker(
             services.db, services.providers, services.settings, services.routing
         )
-        await worker.tick_for_user(slot=None, user_id=job.user_id, run_id=job.id)
+        _ = await worker.tick_for_user(slot=None, user_id=job.user_id, run_id=job.id)
 
 
 @app.function(image=image, secrets=secrets, max_containers=8, timeout=3900)
 async def process_agent(payload: str) -> None:
-    from nllint_gateway.agent_queue import AgentWorker
+    from nllint_gateway.agent_worker import AgentWorker
     from nllint_gateway.main import open_services
 
     job = Job.receive(payload, "agent")
     async with open_services(dispatch_jobs, migrate=False) as services:
-        await AgentWorker(services).tick_for_user(
+        _ = await AgentWorker(services).tick_for_user(
             slot=None, user_id=job.user_id, request_id=job.id, position=job.position
         )
 

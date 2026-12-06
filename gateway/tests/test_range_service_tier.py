@@ -24,7 +24,7 @@ class RangeServiceTierTest(IsolatedAsyncioTestCase):
         async with httpx.AsyncClient(transport=httpx.MockTransport(reply)) as http:
             provider.http = http
             for expected in ("flex", "fast", None):
-                await provider.candidates(
+                _ = await provider.candidates(
                     "test",
                     RangeCandidateInput(
                         source="print(1)", rule="test", project_instructions=""
@@ -44,4 +44,4 @@ class RangeServiceTierTest(IsolatedAsyncioTestCase):
             {"decision": {"service_tier": "fast"}},
         ):
             with self.assertRaises(ValidationError):
-                RoutingEdit.model_validate(body)
+                _ = RoutingEdit.model_validate(body)
