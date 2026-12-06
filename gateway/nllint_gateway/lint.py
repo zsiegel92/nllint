@@ -22,6 +22,7 @@ class LintFinding(LineRange):
 class RuleResult(Strict):
     rule_id: str
     pair_id: int
+    evaluated: bool
     ranges: list[LintFinding]
 
 
@@ -63,6 +64,7 @@ async def lint(body: LintRequest, request: Request, key_id: int = Depends(client
     rules = sorted(
         [(rule.id, rule.path, digest(rule.text), rule.text) for rule in body.rules]
     )
+    new_rule_ids: list[str] = []
     async with request_db(request) as conn:
         project = await conn.fetchrow(
             "SELECT id,routing FROM projects WHERE name=$1 FOR SHARE", body.project
@@ -178,6 +180,7 @@ async def lint(body: LintRequest, request: Request, key_id: int = Depends(client
                     )
                 else:
                     batch_run_id = run_id
+                    new_rule_ids.append(rule_id)
                 await conn.execute(
                     """
                     INSERT INTO trace_runs(trace_id,run_id,rule_id) VALUES ($1,$2,$3)
@@ -191,7 +194,7 @@ async def lint(body: LintRequest, request: Request, key_id: int = Depends(client
                 await notify_work(conn, "lint", [(batch_run_id,)])
         result = await read_result(conn, trace_id, key_id)
     return JSONResponse(
-        result.model_dump(mode="json"),
+        {**result.model_dump(mode="json"), "new_rule_ids": new_rule_ids},
         status_code=202 if result.status == "pending" else 200,
     )
 
@@ -227,7 +230,11 @@ async def read_results(conn, trace_ids: list[str], key_id: int) -> list[LintResu
     trace_ids = list(dict.fromkeys(trace_ids))
     rows = await conn.fetch(
         """
-        SELECT t.id AS trace_id,tr.rule_id,r.id,r.stage,r.pair_id,t.version,f.file_label
+        SELECT t.id AS trace_id,tr.rule_id,r.id,r.stage,r.pair_id,t.version,f.file_label,
+               EXISTS (
+                   SELECT 1 FROM questions q JOIN provider_requests p ON p.id=q.provider_request_id
+                   WHERE q.run_id=r.id AND p.run_ids @> ARRAY[r.id]
+               ) AS evaluated
         FROM traces t
         JOIN trace_runs tr ON tr.trace_id=t.id JOIN runs r ON r.id=tr.run_id
         JOIN file_rules f ON f.id=r.pair_id
@@ -269,6 +276,7 @@ async def read_results(conn, trace_ids: list[str], key_id: int) -> list[LintResu
                         RuleResult(
                             rule_id=row["rule_id"],
                             pair_id=row["pair_id"],
+                            evaluated=row["evaluated"],
                             ranges=by_run.get(row["id"], []),
                         )
                         for row in trace_rows

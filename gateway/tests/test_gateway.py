@@ -183,15 +183,23 @@ class GatewayTest(unittest.TestCase):
                     },
                 ],
             }
-            trace_id = self.submit(client, key, data)
+            first_submission = self.json(
+                client.post("/v1/lint", headers=key, json=data), 202
+            )
+            trace_id = first_submission["id"]
+            self.assertEqual(first_submission["new_rule_ids"], ["a", "b"])
             ready = self.wait(client, key, trace_id)
+            self.assertEqual([row["evaluated"] for row in ready], [True, True])
             self.assertEqual(
                 self.json(client.get(f"/api/traces/{trace_id}/source")),
                 {"file_path": data["path"], "source": data["source"]},
             )
             self.assertEqual(len(calls), 3)
             self.assertEqual(calls[0][:2], ("file-candidates", 2))
-            self.assertEqual(self.submit(client, key, data), trace_id)
+            repeated = self.json(client.post("/v1/lint", headers=key, json=data))
+            self.assertEqual(repeated["id"], trace_id)
+            self.assertEqual(repeated["new_rule_ids"], [])
+            self.assertEqual(repeated["results"], ready)
             project = self.json(client.get("/api/projects"))[0]
             self.assertEqual((project["rules"], project["requests"]), (2, 1))
             key_id = self.json(client.get("/api/keys"))[0]["id"]
@@ -272,6 +280,9 @@ class GatewayTest(unittest.TestCase):
 
             renamed = self.submit(client, key, {**data, "path": "renamed.py"})
             renamed_ready = self.wait(client, key, renamed)
+            self.assertEqual(
+                [row["evaluated"] for row in renamed_ready], [False, False]
+            )
             self.assertEqual(
                 [(row["rule_id"], row["ranges"]) for row in renamed_ready],
                 [(row["rule_id"], row["ranges"]) for row in ready],

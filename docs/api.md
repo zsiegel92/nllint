@@ -19,6 +19,8 @@ Submit each file and its rules to `POST /v1/lint`. The response includes the tra
 
 The CLI and watcher default to 16 concurrent submissions per lint pass. In project settings, `concurrency` controls how many file submissions can be in flight. Once the gateway accepts a file, the client can submit another while polling queued trace IDs in bulk.
 
+The submission response lists `new_rule_ids`, the rules for which that submission created a run. Each ready result includes `evaluated`, which indicates that a provider evaluated at least one stage for that run. A submitted pair counts as a gateway evaluation when both apply. Existing runs and results assembled entirely from shared provider answers count as gateway reuse.
+
 ## Find and review runs
 
 | Action | REST | MCP |

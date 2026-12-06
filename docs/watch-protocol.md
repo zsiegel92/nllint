@@ -76,7 +76,9 @@ inclusive `start` and `end` to use when annotating.
     "files_checked": 18,
     "rules": 2,
       "api_requests": 1,
-      "cache_hits": 35,
+      "client_cached": 35,
+      "gateway_evaluated": 2,
+      "gateway_reused": 1,
       "violations": 1,
       "errors": 1,
       "warnings": 0

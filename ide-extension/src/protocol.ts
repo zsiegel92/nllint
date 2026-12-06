@@ -49,7 +49,9 @@ export type SnapshotStats = {
 	filesChecked: number;
 	rules: number;
 	apiRequests: number;
-	cacheHits: number;
+	clientCached: number;
+	gatewayEvaluated: number;
+	gatewayReused: number;
 	violations: number;
 	errors: number;
 	warnings: number;
@@ -240,7 +242,18 @@ function parseStats(value: unknown): SnapshotStats {
 		),
 		rules: nonnegativeInteger(record.rules, "stats.rules"),
 		apiRequests: nonnegativeInteger(record.api_requests, "stats.api_requests"),
-		cacheHits: nonnegativeInteger(record.cache_hits, "stats.cache_hits"),
+		clientCached: nonnegativeInteger(
+			record.client_cached,
+			"stats.client_cached",
+		),
+		gatewayEvaluated: nonnegativeInteger(
+			record.gateway_evaluated,
+			"stats.gateway_evaluated",
+		),
+		gatewayReused: nonnegativeInteger(
+			record.gateway_reused,
+			"stats.gateway_reused",
+		),
 		violations: nonnegativeInteger(record.violations, "stats.violations"),
 		errors: nonnegativeInteger(record.errors, "stats.errors"),
 		warnings: nonnegativeInteger(record.warnings, "stats.warnings"),

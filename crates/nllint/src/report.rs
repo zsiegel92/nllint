@@ -60,11 +60,11 @@ pub fn print_violations(violations: &[Violation], mut output: impl Write) -> io:
 pub fn print_summary(report: &RunReport, mut output: impl Write) -> io::Result<()> {
     writeln!(
         output,
-        "nllint: {} files, {} rules, {} API requests, {} cached, {} errors, {} warnings",
+        "nllint: {} files, {} rules, {} submitted, {}, {} errors, {} warnings",
         report.files_checked,
         report.rules,
         report.api_requests,
-        report.cache_hits,
+        report.pairs,
         report.count(Severity::Error),
         report.count(Severity::Warning)
     )

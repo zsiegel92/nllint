@@ -117,6 +117,10 @@ impl Default for WatchConfig {
 }
 
 impl Config {
+    pub fn cache_path(&self, root: &Path) -> PathBuf {
+        root.join(&self.cache_dir).join(crate::cache::CACHE_FILE)
+    }
+
     pub async fn load(path: &Path) -> anyhow::Result<Self> {
         ensure!(
             path.extension() == Some(OsStr::new("jsonc")),

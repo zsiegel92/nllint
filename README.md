@@ -63,6 +63,10 @@ Run `nllint precondition` or `nllint precondition check` to print and run the pr
 
 The local cache is `cache.redb` in the configured cache directory. The first run after upgrading from SQLite repopulates it from the gateway.
 
+Use `nllint cache path` to locate the cache and `nllint cache clear` to clear local lint results and sync metadata. A running watcher can continue using the database and may repopulate it as checks finish. Gateway results and annotations remain available.
+
+The lint summary counts rule–file pairs served by the client cache, newly evaluated by the gateway, or reused by the gateway. A file submission can contain multiple pairs.
+
 Build and install the [VS Code extension](ide-extension/README.md) with `make ide-install`. Install the [NLLint skill](skills/nllint/SKILL.md) with `./install-skill.sh`.
 
 ## Review results and tune rules

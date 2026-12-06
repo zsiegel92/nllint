@@ -1,5 +1,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fmt,
     path::PathBuf,
     sync::Arc,
     time::Duration,
@@ -10,26 +11,53 @@ use serde::{Deserialize, Serialize};
 use tokio::{task::JoinSet, time::Instant};
 
 use crate::{
-    cache::{CACHE_FILE, Cache},
+    cache::Cache,
     config::Config,
     files,
     gateway::{
-        Gateway, LINT_STATUS_BATCH_SIZE, LintResult, LintStatus, RuleAnswer, SyncState,
-        VersionChanged,
+        Gateway, GatewayRuleAnswer, LINT_STATUS_BATCH_SIZE, LintResult, LintStatus, RuleAnswer,
+        SyncState, VersionChanged,
     },
     hash,
     precondition::{CommandPrecondition, Precondition, PreconditionFailure},
     rule::{self, Rule, Severity},
 };
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Default, Deserialize, Serialize)]
 pub struct RunReport {
     pub files_checked: usize,
     pub rules: usize,
     pub api_requests: usize,
-    pub cache_hits: usize,
+    #[serde(flatten)]
+    pub pairs: PairCounts,
     pub violations: Vec<Violation>,
     pub precondition_failure: Option<PreconditionFailure>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
+pub struct PairCounts {
+    pub client_cached: usize,
+    pub gateway_evaluated: usize,
+    pub gateway_reused: usize,
+}
+
+impl PairCounts {
+    fn total(self) -> usize {
+        self.client_cached + self.gateway_evaluated + self.gateway_reused
+    }
+}
+
+impl fmt::Display for PairCounts {
+    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            output,
+            "{} pairs ({} client cached, {} gateway evaluated, {} gateway reused)",
+            self.total(),
+            self.client_cached,
+            self.gateway_evaluated,
+            self.gateway_reused
+        )
+    }
 }
 
 impl RunReport {
@@ -151,12 +179,9 @@ impl Engine {
             && let Some(failure) = precondition.check(&self.root, &precondition_files).await?
         {
             return Ok(RunReport {
-                files_checked: 0,
                 rules: rules.len(),
-                api_requests: 0,
-                cache_hits: 0,
-                violations: Vec::new(),
                 precondition_failure: Some(failure),
+                ..RunReport::default()
             });
         }
 
@@ -167,7 +192,7 @@ impl Engine {
                 Err(error) => return Err(error.into()),
             };
         let prompt_hash = hash::bytes(&prompt);
-        let cache = Cache::open(&self.root.join(&self.config.cache_dir).join(CACHE_FILE)).await?;
+        let cache = Cache::open(&self.config.cache_path(&self.root)).await?;
         let sync = self.provider.sync(&cache, interval, require_sync).await?;
         let context = Arc::new(FileContext {
             root: self.root.clone(),
@@ -197,7 +222,14 @@ impl Engine {
             files_checked: reports.len(),
             rules: context.rules.len(),
             api_requests: reports.iter().map(|x| x.api_requests).sum(),
-            cache_hits: reports.iter().map(|x| x.cache_hits).sum(),
+            pairs: reports
+                .iter()
+                .fold(PairCounts::default(), |mut total, file| {
+                    total.client_cached += file.pairs.client_cached;
+                    total.gateway_evaluated += file.pairs.gateway_evaluated;
+                    total.gateway_reused += file.pairs.gateway_reused;
+                    total
+                }),
             violations: reports.into_iter().flat_map(|x| x.violations).collect(),
             precondition_failure: None,
         })
@@ -233,7 +265,7 @@ impl Engine {
             {
                 let completed_checks: usize = reports
                     .iter()
-                    .map(|file: &FileProgress| file.rules_checked)
+                    .map(|file: &FileProgress| file.pairs.total())
                     .sum();
                 update(QueueProgress {
                     total: jobs.len(),
@@ -383,9 +415,8 @@ pub(crate) struct QueueProgress {
 
 pub struct FileProgress {
     pub path: PathBuf,
-    pub rules_checked: usize,
     pub api_requests: usize,
-    pub cache_hits: usize,
+    pub pairs: PairCounts,
     pub violations: Vec<Violation>,
 }
 
@@ -395,6 +426,7 @@ struct PreparedFile {
     keys: Vec<String>,
     answers: Vec<Option<RuleAnswer>>,
     missing: Vec<usize>,
+    new_rule_ids: BTreeSet<String>,
     lines: usize,
     ignored_lines: BTreeSet<usize>,
 }
@@ -451,25 +483,24 @@ async fn submit_file(
         .enumerate()
         .filter_map(|(index, answer)| answer.is_none().then_some(index))
         .collect::<Vec<_>>();
-    let result = if missing.is_empty() {
-        None
+    let (result, new_rule_ids) = if missing.is_empty() {
+        (None, BTreeSet::new())
     } else {
         let requested = missing
             .iter()
             .map(|&index| rules[index].clone())
             .collect::<Vec<_>>();
-        Some(
-            context
-                .provider
-                .submit_lint(
-                    &context.prompt,
-                    &display_path,
-                    &source,
-                    &requested,
-                    &context.sync.version,
-                )
-                .await?,
-        )
+        let submission = context
+            .provider
+            .submit_lint(
+                &context.prompt,
+                &display_path,
+                &source,
+                &requested,
+                &context.sync.version,
+            )
+            .await?;
+        (Some(submission.result), submission.new_rule_ids)
     };
     let ignored_lines = source
         .lines()
@@ -483,6 +514,7 @@ async fn submit_file(
             keys,
             answers,
             missing,
+            new_rule_ids,
             lines: source.lines().count(),
             ignored_lines,
         },
@@ -494,7 +526,7 @@ impl PreparedFile {
     async fn finish(
         self,
         context: &FileContext,
-        fresh: Vec<RuleAnswer>,
+        fresh: Vec<GatewayRuleAnswer>,
         on_file: &mut impl FnMut(&FileProgress) -> anyhow::Result<()>,
     ) -> anyhow::Result<FileProgress> {
         let Self {
@@ -503,22 +535,26 @@ impl PreparedFile {
             keys,
             mut answers,
             missing,
+            new_rule_ids,
             lines,
             ignored_lines,
         } = self;
         let mut fresh = fresh
             .into_iter()
-            .map(|answer| (answer.rule_id.clone(), answer))
+            .map(|result| (result.answer.rule_id.clone(), result))
             .collect::<BTreeMap<_, _>>();
         ensure!(
             fresh.len() == missing.len(),
             "gateway returned the wrong rule answers"
         );
         let mut entries = Vec::new();
+        let mut gateway_evaluated = 0;
         for index in &missing {
-            let answer = fresh
+            let GatewayRuleAnswer { answer, evaluated } = fresh
                 .remove(&context.rules[selections[*index].index].id)
                 .context("gateway omitted a rule")?;
+            // Poll results describe the run. Credit new work only to the submission that created it.
+            gateway_evaluated += usize::from(evaluated && new_rule_ids.contains(&answer.rule_id));
             for finding in &answer.ranges {
                 ensure!(
                     finding.region.start > 0
@@ -570,9 +606,12 @@ impl PreparedFile {
         apply_nllint_ignores(&ignored_lines, &mut violations);
         let report = FileProgress {
             path,
-            rules_checked: keys.len(),
             api_requests: usize::from(!missing.is_empty()),
-            cache_hits: keys.len() - missing.len(),
+            pairs: PairCounts {
+                client_cached: keys.len() - missing.len(),
+                gateway_evaluated,
+                gateway_reused: missing.len() - gateway_evaluated,
+            },
             violations,
         };
         on_file(&report)?;

@@ -1,13 +1,20 @@
-use std::{path::Path, sync::Arc};
+use std::{io::ErrorKind, path::Path, sync::Arc};
 
 use anyhow::Context;
 use redb::{
-    ConcurrencyMode, Database, ReadableDatabase, ReadableTable, TableDefinition, TableError,
+    Builder, ConcurrencyMode, Database, DatabaseError, ReadableDatabase, ReadableTable,
+    StorageError, TableDefinition, TableError,
 };
 use serde::{Serialize, de::DeserializeOwned};
 
 pub(crate) const CACHE_FILE: &str = "cache.redb";
 const RESULTS: TableDefinition<&str, &[u8]> = TableDefinition::new("results");
+
+fn database_builder() -> Builder {
+    let mut builder = Database::builder();
+    builder.set_concurrency_mode(ConcurrencyMode::MultiWriter);
+    builder
+}
 
 #[derive(Clone)]
 pub struct Cache {
@@ -20,15 +27,34 @@ impl Cache {
             tokio::fs::create_dir_all(parent).await?;
         }
         let path = path.to_owned();
-        let database = tokio::task::spawn_blocking(move || {
-            Database::builder()
-                .set_concurrency_mode(ConcurrencyMode::MultiWriter)
-                .create(path)
-        })
-        .await??;
+        let database =
+            tokio::task::spawn_blocking(move || database_builder().create(path)).await??;
         Ok(Self {
             database: Arc::new(database),
         })
+    }
+
+    pub async fn clear(path: &Path) -> anyhow::Result<bool> {
+        let path = path.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let database = match database_builder().open(&path) {
+                Ok(database) => database,
+                Err(DatabaseError::Storage(StorageError::Io(error)))
+                    if error.kind() == ErrorKind::NotFound =>
+                {
+                    return Ok(false);
+                }
+                Err(error) => {
+                    return Err(error)
+                        .with_context(|| format!("failed to open cache {}", path.display()));
+                }
+            };
+            let transaction = database.begin_write()?;
+            let cleared = transaction.delete_table(RESULTS)?;
+            transaction.commit()?;
+            Ok(cleared)
+        })
+        .await?
     }
 
     pub async fn get_many<T>(&self, keys: Vec<String>) -> anyhow::Result<Vec<Option<T>>>

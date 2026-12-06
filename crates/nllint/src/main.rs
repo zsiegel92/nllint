@@ -16,6 +16,7 @@ use anyhow::{Context, ensure};
 use clap::{Args, Parser, Subcommand};
 use nllint::{
     Config, Engine,
+    cache::Cache,
     config::{self, PROJECT_SETTINGS},
     files,
     gateway::{Credentials, Gateway},
@@ -96,6 +97,11 @@ enum Command {
         #[command(subcommand)]
         action: ConfigAction,
     },
+    /// Inspect or clear the local lint cache.
+    Cache {
+        #[command(subcommand)]
+        action: CacheAction,
+    },
     /// Print and run the project's precondition without linting files.
     Precondition {
         #[command(subcommand)]
@@ -129,6 +135,14 @@ enum ConfigAction {
         #[arg(long)]
         credentials: bool,
     },
+}
+
+#[derive(Subcommand)]
+enum CacheAction {
+    /// Print the resolved path to the local cache database.
+    Path,
+    /// Clear cached lint results and gateway sync metadata.
+    Clear,
 }
 
 #[derive(Subcommand)]
@@ -179,6 +193,32 @@ async fn run() -> anyhow::Result<i32> {
             GatewayAction::Stop => gateway_process::stop().await,
         },
         Some(Command::Review { action }) => review_command::run(action, config_path).await,
+        Some(Command::Cache { action }) => {
+            ensure!(
+                !cli.check.dry_run,
+                "use nllint cache path to inspect the cache"
+            );
+            ensure!(!cli.check.json, "--json is only valid for one-shot checks");
+            ensure!(!cli.stream, "--stream is only valid for checks and watch");
+            ensure!(
+                !cli.check.force_fresh,
+                "--force-fresh is only valid for one-shot checks"
+            );
+            let config_path = config_path.context("no project settings found")?;
+            let (root, config) = config::load_project(&config_path).await?;
+            let path = config.cache_path(&root);
+            match action {
+                CacheAction::Path => println!("{}", path.display()),
+                CacheAction::Clear => {
+                    if Cache::clear(&path).await? {
+                        println!("Cleared local cache at {}", path.display());
+                    } else {
+                        println!("Local cache is empty at {}", path.display());
+                    }
+                }
+            }
+            Ok(0)
+        }
         Some(Command::Config { action }) => match action {
             ConfigAction::Path => {
                 if let Some(path) = config_path {
@@ -263,7 +303,7 @@ async fn run() -> anyhow::Result<i32> {
                 if cli.check.json {
                     println!(
                         "{}",
-                        serde_json::json!({"files_checked":0,"rules":0,"api_requests":0,"cache_hits":0,"violations":[],"precondition_failure":null})
+                        serde_json::to_string(&nllint::engine::RunReport::default())?
                     );
                 } else {
                     eprintln!("nllint: no settings for this project");

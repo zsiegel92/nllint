@@ -14,7 +14,7 @@ use tokio::sync::mpsc;
 
 use crate::{
     Config, Engine, config,
-    engine::{FileProgress, QueueProgress, RunReport, Violation},
+    engine::{FileProgress, PairCounts, QueueProgress, RunReport, Violation},
     files::{self, FileMatcher},
     gateway::Gateway,
     precondition::PreconditionFailure,
@@ -248,14 +248,7 @@ async fn run_once(
         return Snapshot::from_report(
             root,
             sequence,
-            RunReport {
-                files_checked: 0,
-                rules: 0,
-                api_requests: 0,
-                cache_hits: 0,
-                violations: Vec::new(),
-                precondition_failure: None,
-            },
+            RunReport::default(),
             updated_paths,
             full_update,
             state,
@@ -322,9 +315,10 @@ async fn run_once(
         Ok(report) => {
             if report.api_requests > 0 || last_logged.is_some() {
                 eprintln!(
-                    "Check {sequence} finished · {} files checked, {} submitted · {:.1}s",
+                    "Check {sequence} finished · {} files checked, {} submitted · {} · {:.1}s",
                     report.files_checked,
                     report.api_requests,
+                    report.pairs,
                     started.elapsed().as_secs_f64(),
                 );
             }
@@ -615,7 +609,8 @@ struct Stats {
     files_checked: usize,
     rules: usize,
     api_requests: usize,
-    cache_hits: usize,
+    #[serde(flatten)]
+    pairs: PairCounts,
     violations: usize,
     errors: usize,
     warnings: usize,
@@ -676,7 +671,7 @@ impl Snapshot {
             files_checked: report.files_checked,
             rules: report.rules,
             api_requests: report.api_requests,
-            cache_hits: report.cache_hits,
+            pairs: report.pairs,
             violations: diagnostics.len(),
             errors,
             warnings,
@@ -790,10 +785,12 @@ mod tests {
     #[test]
     fn file_result_contains_only_its_file() {
         let file = FileProgress {
-            rules_checked: 1,
             path: "src/a.ts".into(),
             api_requests: 1,
-            cache_hits: 0,
+            pairs: PairCounts {
+                gateway_evaluated: 1,
+                ..PairCounts::default()
+            },
             violations: vec![Violation {
                 path: "src/a.ts".into(),
                 rule_id: "rule".into(),
@@ -882,7 +879,10 @@ mod tests {
             files_checked: 2,
             rules: 1,
             api_requests: 0,
-            cache_hits: 2,
+            pairs: PairCounts {
+                client_cached: 2,
+                ..PairCounts::default()
+            },
             violations,
             precondition_failure: None,
         };

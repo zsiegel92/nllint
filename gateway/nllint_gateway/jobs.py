@@ -228,16 +228,7 @@ class Worker:
             }
             await self.reserve("decision")
             route = self.routing.decode(sample.provider_routing).decision
-            audit = self.audit(
-                sample,
-                "file",
-                [
-                    row.id
-                    for group in groups.values()
-                    if str(group[0].id) in missing
-                    for row in group
-                ],
-            )
+            audit = self.audit(sample, "file", [row.id for row in missing.values()])
             answers.update(
                 await self.providers.decisions(
                     sample.batch_id,

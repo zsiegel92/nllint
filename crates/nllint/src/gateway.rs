@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeSet,
     path::Path,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -22,6 +23,13 @@ pub struct RuleAnswer {
     pub ranges: Vec<Finding>,
 }
 
+#[derive(Deserialize)]
+pub struct GatewayRuleAnswer {
+    #[serde(flatten)]
+    pub answer: RuleAnswer,
+    pub evaluated: bool,
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 pub struct Finding {
     #[serde(flatten)]
@@ -34,7 +42,7 @@ pub const LINT_STATUS_BATCH_SIZE: usize = 256;
 #[derive(Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum LintStatus {
-    Ready { results: Vec<RuleAnswer> },
+    Ready { results: Vec<GatewayRuleAnswer> },
     Pending,
     Failed,
 }
@@ -45,6 +53,13 @@ pub struct LintResult {
     version: String,
     #[serde(flatten)]
     pub status: LintStatus,
+}
+
+#[derive(Deserialize)]
+pub struct LintSubmission {
+    #[serde(flatten)]
+    pub result: LintResult,
+    pub new_rule_ids: BTreeSet<String>,
 }
 
 impl LintResult {
@@ -279,9 +294,9 @@ impl Gateway {
         source: &str,
         rules: &[(&Rule, String)],
         expected_version: &str,
-    ) -> anyhow::Result<LintResult> {
+    ) -> anyhow::Result<LintSubmission> {
         // The engine bounds concurrent submissions independently of other HTTP calls.
-        let result: LintResult = self
+        let submission: LintSubmission = self
             .send(
                 self.http
                     .post(format!("{}/v1/lint", self.base_url))
@@ -293,8 +308,8 @@ impl Gateway {
                     })),
             )
             .await?;
-        result.validate(expected_version)?;
-        Ok(result)
+        submission.result.validate(expected_version)?;
+        Ok(submission)
     }
 
     pub async fn lint_results(
