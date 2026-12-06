@@ -97,7 +97,21 @@ class Evaluation(Strict):
     limit: int = Field(default=20, ge=1, le=100)
 
 
-async def resolve_member(conn, example: Reference | TraceSelection):
+class DatasetMember(Strict):
+    trace_id: str
+    pair_id: int
+    file_label: bool | None
+    labeler_identity: str | None
+    key_id: int
+    file_hash: str
+    file_path: str
+    rule_path: str
+    prompt_hash: str
+    routing_version: str
+    rule_version: str
+
+
+async def resolve_member(conn, example: Reference | TraceSelection) -> DatasetMember:
     row = await conn.fetchrow(
         f"""
         SELECT tr.trace_id,f.id AS pair_id,f.file_label,f.labeler_identity::text,
@@ -113,11 +127,11 @@ async def resolve_member(conn, example: Reference | TraceSelection):
     if row is None:
         scope = f" in trace {example.trace_id}" if example.trace_id is not None else ""
         raise HTTPException(404, f"Run {example.run_id} not found{scope}")
-    return row
+    return DatasetMember.model_validate(dict(row), strict=True)
 
 
 async def freeze_reference(
-    conn, example: Reference, source: ReferenceSource, row
+    conn, example: Reference, source: ReferenceSource, row: DatasetMember
 ) -> FrozenVerdict:
     if source == "best":
         return await freeze_best(conn, example, row)
@@ -128,7 +142,7 @@ async def freeze_reference(
             WHERE id=$1 AND pair_id=$2 AND start_line IS NULL AND decision IS NOT NULL
         """,
             example.annotation_event_id,
-            row["pair_id"],
+            row.pair_id,
         )
         if event is None:
             raise HTTPException(
@@ -138,8 +152,8 @@ async def freeze_reference(
         expected = event["decision"]
         identity = decode_identity(event["labeler_identity"])
     else:
-        expected = row["file_label"]
-        identity = decode_identity(row["labeler_identity"])
+        expected = row.file_label
+        identity = decode_identity(row.labeler_identity)
 
     if expected is None or not check_reviewer(identity, source):
         source_name = "human" if source == "human" else "MCP"
@@ -154,17 +168,17 @@ async def freeze_reference(
     )
 
 
-async def freeze_best(conn, example: Reference, row) -> FrozenVerdict:
+async def freeze_best(conn, example: Reference, row: DatasetMember) -> FrozenVerdict:
     if example.annotation_event_id is not None:
         raise HTTPException(
             422, "Choose human or MCP to freeze a specific file annotation event"
         )
-    identity = decode_identity(row["labeler_identity"])
-    expected = row["file_label"] if reference_identity(identity) else None
+    identity = decode_identity(row.labeler_identity)
+    expected = row.file_label if reference_identity(identity) else None
     ranges = await conn.fetch(
         """SELECT start_line AS start,end_line AS end,decision,labeler_identity::text
            FROM range_annotations WHERE pair_id=$1 ORDER BY start_line,end_line""",
-        row["pair_id"],
+        row.pair_id,
     )
     judged = []
     for span in ranges:
@@ -204,15 +218,17 @@ def reference_identity(identity) -> bool:
     return check_reviewer(identity, "human") or check_reviewer(identity, "mcp")
 
 
-def member_reference(member, verdict: FrozenVerdict | None = None) -> EvalReference:
+def member_reference(
+    member: DatasetMember, verdict: FrozenVerdict | None = None
+) -> EvalReference:
     return EvalReference(
-        key_id=member["key_id"],
-        file_hash=member["file_hash"],
-        file_path=member["file_path"],
-        rule_path=member["rule_path"],
-        prompt_hash=member["prompt_hash"],
-        routing_version=member["routing_version"],
-        rule_version=member["rule_version"],
+        key_id=member.key_id,
+        file_hash=member.file_hash,
+        file_path=member.file_path,
+        rule_path=member.rule_path,
+        prompt_hash=member.prompt_hash,
+        routing_version=member.routing_version,
+        rule_version=member.rule_version,
         **(verdict.model_dump() if verdict is not None else {}),
     )
 
@@ -238,7 +254,7 @@ async def create_set(body: NewEvalSet, principal: Principal, services: ReviewSer
         members = {}
         for example in body.examples:
             member = await resolve_member(conn, example)
-            key = (member["trace_id"], example.run_id)
+            key = (member.trace_id, example.run_id)
             if key in members:
                 raise HTTPException(
                     422, "Each trace and rule run may appear once per dataset"

@@ -31,10 +31,13 @@ def services_for(app: FastAPI) -> ReviewServices:
     return services
 
 
+PrincipalOrigin = Literal["api", "webapp", "ide", "mcp", "cli"]
+
+
 @dataclass(frozen=True)
 class Principal:
     user_id: int
-    origin: Literal["api", "webapp", "ide", "mcp", "cli"]
+    origin: PrincipalOrigin
     key_id: int | None = None
 
 

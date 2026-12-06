@@ -5,8 +5,9 @@ from urllib.parse import urlencode
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
-from pydantic import Field
+from pydantic import Field, JsonValue, TypeAdapter
 
+from .agentic import StoredAgentLabel
 from .auth import Principal, digest_key, mint_key, operator, sign
 from .contracts import (
     FileAnnotation,
@@ -353,7 +354,7 @@ async def find_traces(
             {CELL} WHERE tr.trace_id=ANY($1::text[]) AND ($2::text IS NULL OR f.rule_path=$2)
             ORDER BY f.rule_path
         """,
-            [row["id"] for row in page],
+            [row.id for row in page],
             rule,
         )
         ranges = (
@@ -394,7 +395,7 @@ async def find_traces(
             {**review_cell(cell, labels), "ranges": ranges[cell["run_id"]]}
         )
     return {
-        "traces": [{**dict(row), "cells": by_trace[row["id"]]} for row in page],
+        "traces": [{**row.model_dump(), "cells": by_trace[row.id]} for row in page],
         "more": len(rows) > limit,
     }
 
@@ -413,7 +414,7 @@ async def find_accelerated(
         rows = await accelerated_rows(conn, body)
     return {
         "candidates": [
-            {**dict(row), "created_at": row["created_at"].isoformat()}
+            {**row.model_dump(), "created_at": row.created_at.isoformat()}
             for row in rows[: body.limit]
         ],
         "more": len(rows) > body.limit,
@@ -583,35 +584,56 @@ async def provider_requests(run_id: int, request: Request):
     }
 
 
-async def lock_pair(conn, pair_id):
-    row = await conn.fetchrow("SELECT * FROM file_rules WHERE id=$1", pair_id)
+class ReviewPair(Strict):
+    id: int
+    key_id: int
+    project_id: int
+    file_hash: str
+    file_label: bool | None
+    labeler_identity: str | None
+
+
+async def lock_pair(conn, pair_id: int) -> ReviewPair:
+    row = await conn.fetchrow(
+        "SELECT key_id,project_id FROM file_rules WHERE id=$1", pair_id
+    )
     if row is None:
         raise HTTPException(404, "File–rule pair not found")
     await conn.execute(
-        """
-        SELECT 1 FROM streams WHERE key_id=$1 AND project_id=$2 FOR UPDATE
-    """,
+        "SELECT 1 FROM streams WHERE key_id=$1 AND project_id=$2 FOR UPDATE",
         row["key_id"],
         row["project_id"],
     )
-    return await conn.fetchrow("SELECT * FROM file_rules WHERE id=$1", pair_id)
+    row = await conn.fetchrow(
+        """
+        SELECT id,key_id,project_id,file_hash,file_label,labeler_identity
+        FROM file_rules WHERE id=$1
+        """,
+        pair_id,
+    )
+    if row is None:
+        raise HTTPException(404, "File–rule pair not found")
+    return ReviewPair.model_validate(dict(row), strict=True)
 
 
-async def revision(conn, pair):
+async def revision(conn, pair: ReviewPair) -> None:
     value = await conn.fetchval(
         """
         UPDATE streams SET cursor=cursor+1 WHERE key_id=$1 AND project_id=$2 RETURNING cursor
     """,
-        pair["key_id"],
-        pair["project_id"],
+        pair.key_id,
+        pair.project_id,
     )
     await conn.execute(
-        "UPDATE file_rules SET revision=$2 WHERE id=$1", pair["id"], value
+        "UPDATE file_rules SET revision=$2 WHERE id=$1", pair.id, value
     )
 
 
-def decode_identity(raw):
-    return json.loads(raw) if raw else None
+_IDENTITY_JSON = TypeAdapter(dict[str, JsonValue] | None)
+
+
+def decode_identity(raw: str | None) -> dict[str, JsonValue] | None:
+    return _IDENTITY_JSON.validate_json(raw) if raw is not None else None
 
 
 async def agent_labels(conn, ids, *, summary_only=False):
@@ -623,17 +645,24 @@ async def agent_labels(conn, ids, *, summary_only=False):
     """,
         ids,
     ):
-        ranges = json.loads(row["ranges"])
-        identity = json.loads(row["labeler_identity"])
-        if summary_only:
-            identity.pop("instructions", None)
+        label = StoredAgentLabel.model_validate(
+            {"ranges": row["ranges"], "labeler_identity": row["labeler_identity"]},
+            strict=True,
+        )
+        payload = label.model_dump(
+            mode="json",
+            exclude_unset=True,
+            exclude={"labeler_identity": {"instructions"}, "ranges": True}
+            if summary_only
+            else None,
+        )
         labels[row["run_id"]].append(
             {
                 "labeler_id": row["labeler_id"],
-                "range_count": len(ranges),
-                "ranges": [] if summary_only else ranges,
-                "violates": bool(ranges),
-                "labeler_identity": identity,
+                "ranges": [],
+                **payload,
+                "range_count": len(label.ranges),
+                "violates": bool(label.ranges),
             }
         )
     return labels
@@ -657,7 +686,7 @@ def annotation_kind(principal: Principal, body):
 
 def protect_annotation(raw):
     identity = decode_identity(raw)
-    if identity is None or identity["type"] == "HUMAN":
+    if identity is None or identity.get("type") != "BOT":
         raise HTTPException(
             409, "A bot cannot replace or clear a human or unattributed annotation"
         )
@@ -785,11 +814,11 @@ async def write_file_annotation(
     async with services.db.tenant(principal.user_id) as conn:
         pair = await lock_pair(conn, pair_id)
         check_mcp_decision(
-            body.expected_mcp_decision, pair["file_label"], pair["labeler_identity"]
+            body.expected_mcp_decision, pair.file_label, pair.labeler_identity
         )
         if kind == "BOT":
-            if pair["file_label"] is not None:
-                protect_annotation(pair["labeler_identity"])
+            if pair.file_label is not None:
+                protect_annotation(pair.labeler_identity)
             if body.decision is False and await conn.fetchval(
                 """
                 SELECT EXISTS (SELECT 1 FROM range_annotations
@@ -810,12 +839,12 @@ async def write_file_annotation(
             "SELECT id FROM runs WHERE pair_id=$1 ORDER BY id FOR UPDATE", pair_id
         )
         project_settings = await conn.fetchval(
-            "SELECT routing FROM projects WHERE id=$1", pair["project_id"]
+            "SELECT routing FROM projects WHERE id=$1", pair.project_id
         )
         routing = services.routing
         version = routing.version(routing.effective(project_settings))
-        changed = pair["file_label"] != body.decision or decode_identity(
-            pair["labeler_identity"]
+        changed = pair.file_label != body.decision or decode_identity(
+            pair.labeler_identity
         ) != decode_identity(labeler)
         if changed:
             await conn.execute(
@@ -930,13 +959,13 @@ async def find_ranges(run_id: int, request: Request):
         if run is None:
             raise HTTPException(404, "Run not found")
         pair = await lock_pair(conn, run["pair_id"])
-        if not pair["file_label"]:
+        if not pair.file_label:
             raise HTTPException(409, "Label the file as violating first")
         await conn.execute("SELECT 1 FROM runs WHERE id=$1 FOR UPDATE", run_id)
         await conn.execute(
-            "UPDATE file_rules SET force_requested=true WHERE id=$1", pair["id"]
+            "UPDATE file_rules SET force_requested=true WHERE id=$1", pair.id
         )
-        await schedule(conn, pair["id"], run["version"], 0)
+        await schedule(conn, pair.id, run["version"], 0)
         await retry_run(conn, run_id)
     return {"trace_id": run["batch_id"]}
 
@@ -987,8 +1016,8 @@ async def write_range_annotation(
         pair = await lock_pair(conn, pair_id)
         source = await conn.fetchval(
             "SELECT body FROM texts WHERE (key_id,hash)=($1,$2)",
-            pair["key_id"],
-            pair["file_hash"],
+            pair.key_id,
+            pair.file_hash,
         )
         if body.end > len(source_lines(source)):
             raise HTTPException(422, "Range is outside the file")
@@ -1057,14 +1086,16 @@ async def write_range_annotation(
     return {"decision": body.decision}
 
 
-def check_reviewer(identity, origin: ReviewerOrigin | None) -> bool:
+def check_reviewer(
+    identity: dict[str, JsonValue] | None, origin: ReviewerOrigin | None
+) -> bool:
     if origin is None:
         return True
     if identity is None:
         return origin == "unattributed"
     if origin == "human":
-        return identity["type"] == "HUMAN"
-    return identity["origin"] == origin
+        return identity.get("type") == "HUMAN"
+    return identity.get("origin") == origin
 
 
 async def training_records(

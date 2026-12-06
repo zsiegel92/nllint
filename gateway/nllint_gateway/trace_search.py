@@ -5,7 +5,7 @@ from datetime import datetime
 from typing import Literal
 
 from fastapi import HTTPException
-from pydantic import Field
+from pydantic import Field, TypeAdapter
 
 from .contracts import Strict
 
@@ -420,6 +420,9 @@ def search_scope(search: TraceSearch, *, pipeline_only=False, exclude_test=False
     return eligible, args
 
 
+_RUN_IDS = TypeAdapter(list[int])
+
+
 async def sample_runs(
     conn,
     search: TraceSearch,
@@ -430,12 +433,12 @@ async def sample_runs(
     priority_trace_ids: list[str],
     all_on_page: bool,
     harness_version: str,
-):
+) -> list[int]:
     eligible, args = search_scope(search)
-    return await conn.fetch(
+    rows = await conn.fetch(
         f"""
         {OPTIONS}
-        SELECT r.id, q.confidence
+        SELECT r.id
         FROM {TRACES} JOIN ({RUNS}) ON tr.trace_id=t.id
         CROSS JOIN options
         WHERE {TRACE_SCOPE} AND {SOURCE_SCOPE} AND ({eligible})
@@ -468,6 +471,23 @@ async def sample_runs(
         priority_trace_ids,
         harness_version,
     )
+    return _RUN_IDS.validate_python([row["id"] for row in rows], strict=True)
+
+
+class TraceSearchRow(Strict):
+    id: str
+    file_path: str
+    created_at: datetime
+    key_id: int
+    key_name: str
+    project: str
+    project_id: int
+    score: int
+    confidence_min: float | None
+    confidence_max: float | None
+    matching_run_ids: list[int]
+    disagreements: int
+    review_priority: int | float
 
 
 async def search_rows(
@@ -477,7 +497,7 @@ async def search_rows(
     pipeline_only=False,
     exclude_test=False,
     before: datetime | None = None,
-):
+) -> list[TraceSearchRow]:
     eligible, args = search_scope(
         search, pipeline_only=pipeline_only, exclude_test=exclude_test
     )
@@ -521,7 +541,8 @@ async def search_rows(
           AND ($16::timestamptz IS NULL OR t.created_at <= $16)
         ORDER BY {TRACE_SORTS[search.sort].order_by} LIMIT $5 OFFSET $6
         """
-    return await conn.fetch(sql, *args, before)
+    rows = await conn.fetch(sql, *args, before)
+    return [TraceSearchRow.model_validate(dict(row), strict=True) for row in rows]
 
 
 Disagreement = Literal["both", "mcp-only", "hosted-only"]
@@ -617,7 +638,28 @@ ACCELERATED_SORTS = {
 }
 
 
-async def accelerated_rows(conn, query: AcceleratedSearch):
+class AcceleratedRow(Strict):
+    trace_id: str
+    file_path: str
+    created_at: datetime
+    project: str
+    rule_id: str
+    rule_path: str
+    run_id: int
+    pair_id: int
+    file_confidence: float | None
+    start_line: int
+    end_line: int
+    mcp_decision: bool | None
+    pipeline_decision: bool
+    hosted_labeler_id: int | None
+    hosted_labeler_name: str | None
+    hosted_decision: bool | None
+    disagreement: Disagreement
+    leverage: int
+
+
+async def accelerated_rows(conn, query: AcceleratedSearch) -> list[AcceleratedRow]:
     scope = TraceSearch(
         **query.model_dump(include=set(TraceScope.model_fields)),
         agent_labeler_id=query.agent_labeler_id,
@@ -633,7 +675,7 @@ async def accelerated_rows(conn, query: AcceleratedSearch):
         where = "NOT target.has_annotation AND comparison.disagreement='hosted-only'"
         partition = "run_id,start_line,end_line"
         order = ACCELERATED_SORTS["confidence-desc"]
-    return await conn.fetch(
+    rows = await conn.fetch(
         f"""
         {OPTIONS}, requested_reviews AS (
             SELECT i.run_id,j.labeler_id,i.result->'ranges' AS ranges,
@@ -675,3 +717,4 @@ async def accelerated_rows(conn, query: AcceleratedSearch):
         query.request_id,
         query.disagreement if human else None,
     )
+    return [AcceleratedRow.model_validate(dict(row), strict=True) for row in rows]

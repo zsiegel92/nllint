@@ -1,11 +1,10 @@
 """Evaluate a hosted reviewer on frozen dataset examples without writing labels."""
 
-import json
 from collections import Counter
 from datetime import datetime
 
 from fastapi import APIRouter, HTTPException, Request
-from pydantic import Field
+from pydantic import Field, JsonValue
 
 from . import agent_queue, agentic
 from .contracts import LineRange, Strict
@@ -19,6 +18,10 @@ router = APIRouter(tags=["Hosted reviewer evaluation"])
 class ReviewerEval(Strict):
     labeler_id: int | None = Field(default=None, ge=1)
     split: EvalSplit | None = None
+
+
+class FailedReviewerResult(Strict):
+    error: JsonValue
 
 
 class ReviewerEvalJob(Strict):
@@ -183,7 +186,8 @@ async def eval_report(
             if result.usage is not None:
                 usage.update(result.usage.model_dump())
         elif row["status"] == "failed":
-            example["error"] = json.loads(row["result"])["error"]
+            failure = FailedReviewerResult.model_validate_json(row["result"])
+            example["error"] = failure.error
         examples.append(example)
     return {
         "id": request_id,

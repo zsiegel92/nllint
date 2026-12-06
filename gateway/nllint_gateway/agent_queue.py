@@ -14,7 +14,7 @@ from . import agentic, alignment
 from .auth import Principal
 from .contracts import Strict
 from .db import claim_worker_slot, notify_work
-from .services import ReviewServices, principal_for, services_for
+from .services import PrincipalOrigin, ReviewServices, principal_for, services_for
 from .trace_search import PIPELINE_DIFFERENCE, TraceSearch, sample_runs
 
 router = APIRouter()
@@ -99,7 +99,7 @@ async def create_request(
                     "total": len(previous["run_ids"]),
                 }
         if body.sample is not None:
-            rows = await sample_runs(
+            ids = await sample_runs(
                 conn,
                 body.sample,
                 labeler_id=labeler.id,
@@ -109,7 +109,6 @@ async def create_request(
                 all_on_page=body.sample_all_on_page,
                 harness_version=agentic.HARNESS_VERSION,
             )
-            ids = [row["id"] for row in rows]
         else:
             ids = list(dict.fromkeys(body.run_ids))
             found = await conn.fetchval(
@@ -217,7 +216,9 @@ async def get_request(
         if not include_items:
             continue
         result = json.loads(row["result"]) if row["result"] else None
-        if not disagreements_only or (result and result.get("pipeline_disagrees")):
+        if not disagreements_only or (
+            isinstance(result, dict) and result.get("pipeline_disagrees") is True
+        ):
             items.append({**dict(row), "result": result})
     return {
         **dict(request),
@@ -258,6 +259,17 @@ async def cancel(request_id: int, request: Request):
     )
 
 
+class QueuedAgentJob(Strict):
+    request_id: int
+    position: int
+    run_id: int | None
+    origin: PrincipalOrigin
+    key_id: int | None
+    labeler: str
+    reviewer_prompt_job: str | None
+    reviewer_evaluation: str | None
+
+
 class AgentWorker:
     def __init__(self, services: ReviewServices):
         self.services = services
@@ -287,7 +299,8 @@ class AgentWorker:
                 return False
             try:
                 async with conn.transaction():
-                    result = await self.perform(conn, job, user_id)
+                    work = QueuedAgentJob.model_validate(dict(job), strict=True)
+                    result = await self.perform(conn, work, user_id)
                 status = "completed"
             except HTTPException as error:
                 status, result = "failed", {"error": error.detail}
@@ -308,26 +321,28 @@ class AgentWorker:
             )
             return True
 
-    async def perform(self, conn, job, user_id):
-        actor = Principal(user_id, job["origin"], job["key_id"])
-        labeler = agentic.LabelerSnapshot.model_validate_json(job["labeler"])
-        if job["reviewer_prompt_job"] is not None:
+    async def perform(self, conn, job: QueuedAgentJob, user_id: int):
+        actor = Principal(user_id, job.origin, job.key_id)
+        labeler = agentic.LabelerSnapshot.model_validate_json(job.labeler)
+        if job.reviewer_prompt_job is not None:
             from .reviewer_prompt_optimization import optimize_reviewer_prompt
 
             result = await optimize_reviewer_prompt(
                 alignment.ReviewerPromptJob.model_validate_json(
-                    job["reviewer_prompt_job"]
+                    job.reviewer_prompt_job
                 ),
                 labeler,
                 actor,
                 self.services,
             )
             return result.model_dump()
-        run_id = job["run_id"]
-        if job["reviewer_evaluation"] is not None:
+        run_id = job.run_id
+        if run_id is None:
+            raise ValueError("Expected a run ID for the queued review")
+        if job.reviewer_evaluation is not None:
             from .reviewer_eval import ReviewerEvalJob
 
-            evaluation = ReviewerEvalJob.model_validate_json(job["reviewer_evaluation"])
+            evaluation = ReviewerEvalJob.model_validate_json(job.reviewer_evaluation)
             if evaluation.harness != agentic.HARNESS_VERSION or (
                 evaluation.revision is not None
                 and evaluation.revision != agentic.REVIEWER_REVISION

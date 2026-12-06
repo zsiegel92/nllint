@@ -9,7 +9,7 @@ from typing import Annotated, Literal
 import httpx
 from asyncpg import UniqueViolationError
 from fastapi import APIRouter, Depends, HTTPException, Request
-from pydantic import Field, StringConstraints
+from pydantic import Field, Json, StringConstraints
 from pydantic_ai import Agent, ModelRetry, UsageLimits
 from pydantic_ai.models.openrouter import OpenRouterModel, OpenRouterModelSettings
 from pydantic_ai.providers.openrouter import OpenRouterProvider
@@ -85,6 +85,11 @@ class AgentIdentity(BotIdentity):
     instructions: str | None = None
     configured_via: str | None = None
     invoked_via: str | None = None
+
+
+class StoredAgentLabel(Strict):
+    ranges: Json[list[LineRange]]
+    labeler_identity: Json[AgentIdentity]
 
 
 class AgentFeedback(Strict):
@@ -369,12 +374,13 @@ async def save_label(conn, run_id: int, result: AgentEvaluation, started_at: dat
         run_id,
         result.labeler_id,
     )
-    ranges = json.loads(row["ranges"])
+    if row is None:
+        raise RuntimeError("Expected a stored label after the write was superseded")
+    label = StoredAgentLabel.model_validate(dict(row), strict=True)
     return {
         "labeler_id": result.labeler_id,
-        "ranges": ranges,
-        "violates": bool(ranges),
-        "labeler_identity": json.loads(row["labeler_identity"]),
+        **label.model_dump(mode="json", exclude_unset=True),
+        "violates": bool(label.ranges),
     }
 
 

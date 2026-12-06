@@ -7,7 +7,9 @@ from contextvars import ContextVar
 from pathlib import Path
 
 import asyncpg
+from pydantic import TypeAdapter
 
+from .contracts import Strict
 from .dispatch import DispatchJobs, Job, JobKind
 from .settings import Settings
 
@@ -17,7 +19,18 @@ _pending: ContextVar[set[tuple[JobKind, int, int]] | None] = ContextVar(
 )
 
 
-async def migrate(url: str):
+class ApiKeyOwner(Strict):
+    user_id: int
+    key_id: int
+
+
+_USER_IDS = TypeAdapter(list[int])
+_DELAY = TypeAdapter(float)
+_BOOLEAN = TypeAdapter(bool)
+_PAIR_IDENTITY = TypeAdapter(list[str])
+
+
+async def migrate(url: str) -> None:
     connection = await asyncpg.connect(url)
     try:
         async with connection.transaction():
@@ -30,12 +43,14 @@ async def migrate(url: str):
 class Database:
     def __init__(
         self, pool: asyncpg.Pool[asyncpg.Record], dispatch: DispatchJobs | None = None
-    ):
+    ) -> None:
         self._pool = pool
         self.dispatch = dispatch
 
     @classmethod
-    async def open(cls, settings: Settings, *, dispatch: DispatchJobs | None = None):
+    async def open(
+        cls, settings: Settings, *, dispatch: DispatchJobs | None = None
+    ) -> Database:
         if settings.database_migration_url is not None:
             await migrate(settings.database_migration_url.get_secret_value())
         return await cls.connect(
@@ -47,7 +62,7 @@ class Database:
     @classmethod
     async def connect(
         cls, url: str, workers: int = 0, *, dispatch: DispatchJobs | None = None
-    ):
+    ) -> Database:
         pool = await asyncpg.create_pool(
             url,
             min_size=1,
@@ -60,7 +75,7 @@ class Database:
                 privileged = await conn.fetchval("""
                     SELECT rolsuper OR rolbypassrls FROM pg_roles WHERE rolname=current_user
                 """)
-                if privileged:
+                if _BOOLEAN.validate_python(privileged, strict=True):
                     raise RuntimeError(
                         "The nllint_runtime role must be subject to row-level security"
                     )
@@ -115,35 +130,37 @@ class Database:
                     "Job submission failed after commit; scheduled sweep will retry"
                 )
 
-    async def lookup_key(self, digest: str):
+    async def lookup_key(self, digest: str) -> ApiKeyOwner | None:
         async with self._control() as conn:
-            return await conn.fetchrow(
-                "SELECT * FROM public.nllint_lookup_key($1)", digest
+            row = await conn.fetchrow(
+                "SELECT user_id,key_id FROM public.nllint_lookup_key($1)", digest
             )
+            if row is None:
+                return None
+            return ApiKeyOwner.model_validate(dict(row), strict=True)
 
-    async def register(self, user_id: int):
+    async def register(self, user_id: int) -> None:
         async with self._control() as conn:
-            await conn.fetchval("SELECT public.nllint_register_user($1)", user_id)
+            await conn.execute("SELECT public.nllint_register_user($1)", user_id)
 
     async def worker_users(self) -> list[int]:
         async with self._control() as conn:
-            return [
-                row[0]
-                for row in await conn.fetch("SELECT public.nllint_worker_users()")
-            ]
+            ids = await conn.fetch("SELECT public.nllint_worker_users() AS user_id")
+            return _USER_IDS.validate_python([row["user_id"] for row in ids], strict=True)
 
     async def reserve(self, provider: str, requests_per_minute: int) -> float:
         async with self._control() as conn:
-            return float(
-                await conn.fetchval(
-                    "SELECT public.nllint_reserve_provider($1,$2)",
-                    provider,
-                    60 / requests_per_minute,
-                )
+            delay = await conn.fetchval(
+                "SELECT public.nllint_reserve_provider($1,$2)",
+                provider,
+                60 / requests_per_minute,
             )
+            return _DELAY.validate_python(delay, strict=True)
 
     @asynccontextmanager
-    async def listen(self, wake: Callable[[object, int, str, object], None]):
+    async def listen(
+        self, wake: Callable[[object, int, str, object], None]
+    ) -> AsyncGenerator[None]:
         async with self._pool.acquire() as conn:
             await conn.add_listener("nllint_queue", wake)
             try:
@@ -152,11 +169,11 @@ class Database:
                 if not conn.is_closed():
                     await conn.remove_listener("nllint_queue", wake)
 
-    async def health(self):
+    async def health(self) -> None:
         async with self._control() as conn:
             await conn.fetchval("SELECT 1")
 
-    async def close(self):
+    async def close(self) -> None:
         await self._pool.close()
 
 
@@ -172,18 +189,19 @@ async def claim_worker_slot(
     """Local processes share numbered slots. Modal grants capacity before invocation."""
     if slot is None:
         return True
-    return await conn.fetchval(
+    acquired = await conn.fetchval(
         "SELECT pg_try_advisory_xact_lock($1::int, $2::int)",
         _SLOT_NAMESPACE[kind],
         slot,
     )
+    return _BOOLEAN.validate_python(acquired, strict=True)
 
 
 async def notify_work(
     conn: asyncpg.pool.PoolConnectionProxy[asyncpg.Record],
     kind: JobKind,
     ids: Iterable[tuple[int] | tuple[int, int]],
-):
+) -> None:
     if (pending := _pending.get()) is not None:
         pending.update((kind, key[0], key[1] if len(key) == 2 else 0) for key in ids)
         return
@@ -191,7 +209,7 @@ async def notify_work(
 
 
 def identity(pair: asyncpg.Record) -> list[str]:
-    return [
+    values = [
         pair[column]
         for column in (
             "file_path",
@@ -201,3 +219,4 @@ def identity(pair: asyncpg.Record) -> list[str]:
             "prompt_hash",
         )
     ]
+    return _PAIR_IDENTITY.validate_python(values, strict=True)

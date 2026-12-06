@@ -81,8 +81,21 @@ class Score:
         }
 
 
-async def human_references(conn, scope: Scope, *, threshold=0.8):
-    return await conn.fetch(
+class HumanReference(Strict):
+    run_id: int
+    file_hash: str
+    expected: bool
+    split: EvalSplit
+    pipeline_file: bool | None
+    pipeline_ranges: bool | None
+    agent_review: bool | None
+    human_ranges: str
+
+
+async def human_references(
+    conn, scope: Scope, *, threshold: float = 0.8
+) -> list[HumanReference]:
+    rows = await conn.fetch(
         f"""
         WITH labeled AS (
             SELECT DISTINCT ON (f.file_hash,f.rule_path,f.rule_hash,f.prompt_hash)
@@ -97,7 +110,7 @@ async def human_references(conn, scope: Scope, *, threshold=0.8):
             ORDER BY f.file_hash,f.rule_path,f.rule_hash,f.prompt_hash,
                 f.file_labeled_at DESC NULLS LAST,r.id DESC
         )
-        SELECT l.*, q.decision AS pipeline_file,
+        SELECT l.run_id,l.file_hash,l.expected,l.split,q.decision AS pipeline_file,
                CASE WHEN l.stage='ready' THEN q.decision AND EXISTS (
                  SELECT 1 FROM questions a WHERE a.run_id=l.run_id
                    AND a.stage='adjudication' AND a.decision AND a.confidence >= $4
@@ -125,12 +138,13 @@ async def human_references(conn, scope: Scope, *, threshold=0.8):
         scope.routing_version,
         threshold,
     )
+    return [HumanReference.model_validate(dict(row), strict=True) for row in rows]
 
 
-def readiness(rows):
+def readiness(rows: list[HumanReference]):
     sources = {split: set() for split in SPLITS}
     for row in rows:
-        sources[row["split"]].add(row["file_hash"])
+        sources[row.split].add(row.file_hash)
     counts = {split: len(hashes) for split, hashes in sources.items()}
     return {
         "minimum": MINIMUM,
@@ -161,7 +175,7 @@ async def score_alignment(
         state = readiness(rows)
         if not measure or not state["ready"]:
             return state
-        selected = [row for row in rows if row["split"] == body.split]
+        selected = [row for row in rows if row.split == body.split]
         hosted = {}
         if body.labeler_id is not None:
             if not await conn.fetchval(
@@ -176,20 +190,23 @@ async def score_alignment(
                     AND ({HOSTED_CONFIG_MATCH})
                 """,
                 body.labeler_id,
-                [row["run_id"] for row in selected],
+                [row.run_id for row in selected],
             )
             hosted = {row["run_id"]: row["violates"] for row in predictions}
-    models = ["pipeline_file", "pipeline_ranges", "agent_review"]
+    scores = {
+        model: Score() for model in ("pipeline_file", "pipeline_ranges", "agent_review")
+    }
     if body.labeler_id is not None:
-        models.append("hosted")
-    scores = {model: Score() for model in models}
+        scores["hosted"] = Score()
     peer = Score()
     for row in selected:
-        if row["agent_review"] is not None:
-            peer.add(row["agent_review"], hosted.get(row["run_id"]))
-        for model, score in scores.items():
-            actual = hosted.get(row["run_id"]) if model == "hosted" else row[model]
-            score.add(row["expected"], actual)
+        if row.agent_review is not None:
+            peer.add(row.agent_review, hosted.get(row.run_id))
+        scores["pipeline_file"].add(row.expected, row.pipeline_file)
+        scores["pipeline_ranges"].add(row.expected, row.pipeline_ranges)
+        scores["agent_review"].add(row.expected, row.agent_review)
+        if "hosted" in scores:
+            scores["hosted"].add(row.expected, hosted.get(row.run_id))
     return {
         **state,
         "split": body.split,
@@ -200,11 +217,11 @@ async def score_alignment(
     }
 
 
-def freeze_examples(rows) -> FrozenExamples:
+def freeze_examples(rows: list[HumanReference]) -> FrozenExamples:
     examples: dict[EvalSplit, list[FrozenExample]] = {split: [] for split in SPLITS}
     seen = set()
     for row in rows:
-        file_hash, split = row["file_hash"], row["split"]
+        file_hash, split = row.file_hash, row.split
         if file_hash in seen or len(examples[split]) >= (
             20 if split == "train" else 10
         ):
@@ -212,9 +229,9 @@ def freeze_examples(rows) -> FrozenExamples:
         seen.add(file_hash)
         examples[split].append(
             FrozenExample(
-                run_id=row["run_id"],
-                expected=row["expected"],
-                ranges=HUMAN_RANGE_LABELS.validate_json(row["human_ranges"]),
+                run_id=row.run_id,
+                expected=row.expected,
+                ranges=HUMAN_RANGE_LABELS.validate_json(row.human_ranges),
             )
         )
     return FrozenExamples.model_validate(examples)

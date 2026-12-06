@@ -147,19 +147,21 @@ class Routing:
         self, conn, project_id: int, version: str, routes: ProviderRoutes
     ) -> int:
         query = "SELECT id FROM provider_versions WHERE project_id=$1 AND version=$2"
-        existing = await conn.fetchval(query, project_id, version)
-        if existing is not None:
-            return existing
-        await conn.execute(
-            """
-            INSERT INTO provider_versions(project_id,version,routing) VALUES ($1,$2,$3)
-            ON CONFLICT DO NOTHING
-            """,
-            project_id,
-            version,
-            self.encode(routes),
-        )
-        return await conn.fetchval(query, project_id, version)
+        version_id = await conn.fetchval(query, project_id, version)
+        if version_id is None:
+            await conn.execute(
+                """
+                INSERT INTO provider_versions(project_id,version,routing) VALUES ($1,$2,$3)
+                ON CONFLICT DO NOTHING
+                """,
+                project_id,
+                version,
+                self.encode(routes),
+            )
+            version_id = await conn.fetchval(query, project_id, version)
+        if type(version_id) is not int:
+            raise TypeError("Expected an integer provider version ID")
+        return version_id
 
     def view(self, stored: bytes | None):
         overrides = self.overrides(stored)

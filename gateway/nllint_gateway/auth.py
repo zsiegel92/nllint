@@ -41,8 +41,8 @@ async def authenticate_key(
 ) -> Principal:
     if token and token.startswith("nllint_") and len(token) == 50:
         row = await db.lookup_key(digest_key(token))
-        if row and settings.allows(row["user_id"]):
-            return Principal(row["user_id"], "api", row["key_id"])
+        if row is not None and settings.allows(row.user_id):
+            return Principal(row.user_id, "api", row.key_id)
     raise HTTPException(401, "Valid gateway API key required")
 
 
