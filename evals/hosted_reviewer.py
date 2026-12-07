@@ -85,6 +85,8 @@ async def run(split: str, output: Path, concurrency: int, name: str) -> int:
                 },
                 langfuse=providers.langfuse,
                 trace_enabled=settings.langfuse_tracing_enabled,
+                langfuse_base_url=settings.langfuse_base_url,
+                langfuse_project_id=settings.langfuse_project_id,
                 concurrency=concurrency,
                 output=output,
                 metadata={

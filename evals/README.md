@@ -9,7 +9,7 @@ PYTHONPATH="$PWD/gateway:$PWD" uv run --project gateway --locked --env-file "$PW
   -m evals.offline.fixtures my-project evals/fixtures/my-set/traces.jsonl
 ```
 
-Use [the fixture curation skill](../skills/nllint-eval-fixtures/SKILL.md) for source branches, annotation, and dataset splits. [The typed evaluator](offline/evaluation.py) takes cases with separate input and target, an async executor, and named typed scorers. Each case has a Langfuse trace with the `offline-eval` tag. All cases in an invocation share a session and carry the Git revision and dataset hash. Local reports include individual outputs, scores, failures, and trace IDs.
+Use [the fixture curation skill](../skills/nllint-eval-fixtures/SKILL.md) for source branches, annotation, and dataset splits. [The typed evaluator](offline/evaluation.py) takes cases with separate input and target, an async executor, and named typed scorers. Each case has a Langfuse trace with the `offline-eval` tag. All cases in an invocation share a session and carry the Git revision and dataset hash. Set `LANGFUSE_PROJECT_ID` alongside `LANGFUSE_BASE_URL` to get a direct session link at the start of the run. Langfuse creates the session view after it indexes the first case, so the startup link can briefly show “Session not found.” With tracing enabled, the evaluator prints the session ID if the project ID is missing. Local reports include the session link when available, individual outputs, scores, failures, and trace IDs.
 
 ## Hosted reviewer baseline
 
