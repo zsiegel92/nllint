@@ -10,3 +10,13 @@ PYTHONPATH="$PWD/gateway:$PWD" uv run --project gateway --locked --env-file "$PW
 ```
 
 Use [the fixture curation skill](../skills/nllint-eval-fixtures/SKILL.md) for source branches, annotation, and dataset splits. [The typed evaluator](offline/evaluation.py) takes cases with separate input and target, an async executor, and named typed scorers. Each case has a Langfuse trace with the `offline-eval` tag. All cases in an invocation share a session and carry the Git revision and dataset hash. Local reports include individual outputs, scores, failures, and trace IDs.
+
+## Hosted reviewer baseline
+
+```sh
+PYTHONPATH="$PWD/gateway:$PWD" uv run --project gateway --locked --env-file "$PWD/.env" \
+  -m evals.hosted_reviewer --split development --name baseline \
+  --output evals/results/baseline-development.json
+```
+
+Run each split in the baseline and candidate worktrees. Use `holdout` to confirm a development winner and `human` to check overlap with existing human-confirmed spans. The built-in production labeler settings are pinned in the eval entry point. The report records the resolved model, exact output, and model and tool call counts.
