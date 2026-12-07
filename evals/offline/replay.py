@@ -3,7 +3,7 @@
 import asyncio
 import subprocess
 import tempfile
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncGenerator, Sequence
 from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.parse import urlencode
@@ -25,15 +25,15 @@ OWNER = Principal(0, "cli")
 
 
 @asynccontextmanager
-async def replay_database(traces: Sequence[Trace]) -> AsyncIterator[Database]:
+async def replay_database(traces: Sequence[Trace]) -> AsyncGenerator[Database]:
     with tempfile.TemporaryDirectory(prefix="nllint-eval-", dir="/tmp") as directory:
         data = Path(directory) / "pg"
-        subprocess.run(
+        _ = subprocess.run(
             ["initdb", "-D", data, "-A", "trust", "-E", "UTF8", "--no-locale"],
             check=True,
             stdout=subprocess.DEVNULL,
         )
-        subprocess.run(
+        _ = subprocess.run(
             [
                 "pg_ctl",
                 "-D",
@@ -58,7 +58,7 @@ async def replay_database(traces: Sequence[Trace]) -> AsyncIterator[Database]:
             finally:
                 await db.close()
         finally:
-            subprocess.run(
+            _ = subprocess.run(
                 ["pg_ctl", "-D", data, "-m", "fast", "-w", "stop"],
                 check=True,
                 stdout=subprocess.DEVNULL,
@@ -68,8 +68,8 @@ async def replay_database(traces: Sequence[Trace]) -> AsyncIterator[Database]:
 async def restore(db: Database, traces: Sequence[Trace]) -> None:
     await db.register(OWNER.user_id)
     async with db.tenant(OWNER.user_id) as conn:
-        projects = {}
-        keys = {}
+        projects: dict[str, tuple[int, int]] = {}
+        keys: dict[int, int] = {}
         for name in sorted({trace.project for trace in traces}):
             project = await conn.fetchval(
                 "INSERT INTO projects(name) VALUES ($1) RETURNING id", name
@@ -155,7 +155,7 @@ class Prediction(BaseModel):
     ranges: list[tuple[int, int]]
     tool_calls: int
     model_requests: int
-    resolved_model: str
+    resolved_model: str | None
 
 
 class HostedReviewer:
@@ -194,7 +194,7 @@ class HostedReviewer:
             result = await run_agent(OWNER, self.services, target, case.labeler, http)
         return Prediction(
             ranges=[(region.start, region.end) for region in result.output.ranges],
-            tool_calls=result.usage().tool_calls,
-            model_requests=result.usage().requests,
+            tool_calls=result.usage.tool_calls,
+            model_requests=result.usage.requests,
             resolved_model=result.response.model_name,
         )

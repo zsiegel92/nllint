@@ -1,0 +1,6 @@
+{
+  "include": ["."],
+  "extraPaths": ["..", "../gateway"],
+  "typeCheckingMode": "strict",
+  "reportUnusedCallResult": "error"
+}

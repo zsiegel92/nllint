@@ -1,5 +1,4 @@
 import argparse
-import json
 import os
 from datetime import datetime
 from pathlib import Path
@@ -56,12 +55,21 @@ class Judgment(BaseModel):
     reason: str
 
 
+class GatewayCredentials(BaseModel):
+    gateway_base_url: str | None = None
+    gateway_api_key: str | None = None
+
+
 def gateway_credentials() -> tuple[str, str]:
     home = Path(os.getenv("XDG_CONFIG_HOME") or Path.home() / ".config")
     path = home / "nllint" / "config.json"
-    saved = json.loads(path.read_text()) if path.exists() else {}
-    url = os.getenv("NLLINT_GATEWAY_BASE_URL") or saved.get("gateway_base_url")
-    key = os.getenv("NLLINT_GATEWAY_API_KEY") or saved.get("gateway_api_key")
+    saved = (
+        GatewayCredentials.model_validate_json(path.read_bytes())
+        if path.exists()
+        else GatewayCredentials()
+    )
+    url = os.getenv("NLLINT_GATEWAY_BASE_URL") or saved.gateway_base_url
+    key = os.getenv("NLLINT_GATEWAY_API_KEY") or saved.gateway_api_key
     if not url or not key:
         raise SystemExit(
             "Set NLLINT gateway credentials or run from a configured NLLint client."
@@ -82,7 +90,7 @@ def pull(project: str, run_ids: set[int], key_id: int | None) -> list[Trace]:
         headers={"Authorization": f"Bearer {key}"},
         timeout=90,
     ) as response:
-        response.raise_for_status()
+        _ = response.raise_for_status()
         for line in response.iter_lines():
             if line.strip():
                 trace = Trace.model_validate_json(line)
@@ -115,10 +123,10 @@ def main() -> None:
     parser = argparse.ArgumentParser(
         description="Pull immutable trace inputs for offline evaluation."
     )
-    parser.add_argument("project")
-    parser.add_argument("output", type=Path)
-    parser.add_argument("--run", type=int, action="append", default=[])
-    parser.add_argument("--key-id", type=int)
+    _ = parser.add_argument("project")
+    _ = parser.add_argument("output", type=Path)
+    _ = parser.add_argument("--run", type=int, action="append", default=[])
+    _ = parser.add_argument("--key-id", type=int)
     args = parser.parse_args()
     traces = pull(args.project, set(args.run), args.key_id)
     args.output.parent.mkdir(parents=True, exist_ok=True)

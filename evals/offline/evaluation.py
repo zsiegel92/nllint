@@ -121,7 +121,9 @@ async def evaluate[Input: BaseModel, Target: BaseModel, Output: BaseModel](
                         )
                 except Exception as error:
                     if span:
-                        span.update(level="ERROR", status_message=type(error).__name__)
+                        _ = span.update(
+                            level="ERROR", status_message=type(error).__name__
+                        )
                     return CaseResult(
                         id=case.id,
                         scores={},
@@ -129,7 +131,7 @@ async def evaluate[Input: BaseModel, Target: BaseModel, Output: BaseModel](
                         trace_id=span.trace_id if span else None,
                     )
                 if span:
-                    span.update(
+                    _ = span.update(
                         output={
                             "prediction": value.model_dump(mode="json"),
                             "scores": scores,
@@ -160,5 +162,5 @@ async def evaluate[Input: BaseModel, Target: BaseModel, Output: BaseModel](
     )
     if output is not None:
         output.parent.mkdir(parents=True, exist_ok=True)
-        output.write_text(report.model_dump_json(indent=2) + "\n")
+        _ = output.write_text(report.model_dump_json(indent=2) + "\n")
     return report
