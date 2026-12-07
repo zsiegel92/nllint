@@ -14,9 +14,9 @@ Use [the fixture curation skill](../skills/nllint-eval-fixtures/SKILL.md) for so
 ## Hosted reviewer baseline
 
 ```sh
-PYTHONPATH="$PWD/gateway:$PWD" uv run --project gateway --locked --env-file "$PWD/.env" \
-  -m evals.hosted_reviewer --split development --name baseline \
-  --output evals/results/baseline-development.json
+make offline-eval
+make offline-eval OFFLINE_EVAL_SPLIT=holdout OFFLINE_EVAL_NAME=baseline
+make offline-eval OFFLINE_EVAL_SPLIT=human ENV_FILE=/path/to/.env ARGS=--concurrency=1
 ```
 
-Run each split in the baseline and candidate worktrees. Use `holdout` to confirm a development winner and `human` to check overlap with existing human-confirmed spans. The built-in production labeler settings are pinned in the eval entry point. The report records the resolved model, exact output, and model and tool call counts.
+The default runs the development split and writes `evals/results/local-development.json`. Set `OFFLINE_EVAL_OUTPUT` to choose a report path. Run each split in the baseline and candidate worktrees. Use `holdout` to confirm a development winner and `human` to check overlap with existing human-confirmed spans. The built-in production labeler settings are pinned in the eval entry point. The report records the resolved model, exact output, and model and tool call counts.

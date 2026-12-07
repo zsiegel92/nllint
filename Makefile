@@ -7,6 +7,9 @@ API_HOST ?= 127.0.0.1
 BACKEND_URL ?= http://127.0.0.1:$(API_PORT)
 MODAL ?= uv run --locked modal
 ARGS ?=
+OFFLINE_EVAL_SPLIT ?= development
+OFFLINE_EVAL_NAME ?= local
+OFFLINE_EVAL_OUTPUT ?= evals/results/$(OFFLINE_EVAL_NAME)-$(OFFLINE_EVAL_SPLIT).json
 WEB_DEPS := gateway/web/node_modules/.nllint-installed
 IDE_DEPS := ide-extension/node_modules/.nllint-installed
 
@@ -17,11 +20,11 @@ VITE = pnpm --dir gateway/web run dev -- --host 127.0.0.1 --port $(WEB_PORT) --s
 
 .PHONY: web-icons help dev api-dev web-dev serve web-install web-build modal-serve deploy worker
 .PHONY: db-migrate db-check daemon-start daemon-stop daemon-restart cli-build cli-release cli-install cli-run cli-watch ide-package ide-install skill-install check test
-.PHONY: format format-check lint lint-python lint-typescript nllint
+.PHONY: format format-check lint lint-python lint-typescript nllint offline-eval
 
 help: ## List commands and their configurable arguments
 	@awk 'BEGIN { FS = ":.*## " } /^##@ / { print "\n" substr($$0, 5) } /^[a-z][a-z-]*:.*## / { printf "  %-16s %s\n", $$1, $$2 }' $(MAKEFILE_LIST)
-	@printf '\n  ENV_FILE=%s  API_HOST=%s  API_PORT=%s  WEB_PORT=%s\n  BACKEND_URL=%s\n  ARGS="..." passes arguments to nllint, cli-run, or cli-watch.\n' "$(ENV_FILE)" "$(API_HOST)" "$(API_PORT)" "$(WEB_PORT)" "$(BACKEND_URL)"
+	@printf '\n  ENV_FILE=%s  API_HOST=%s  API_PORT=%s  WEB_PORT=%s\n  BACKEND_URL=%s\n  ARGS="..." passes arguments to nllint, cli-run, cli-watch, or offline-eval.\n' "$(ENV_FILE)" "$(API_HOST)" "$(API_PORT)" "$(WEB_PORT)" "$(BACKEND_URL)"
 
 ##@ Local servers
 dev: web-install $(ICON_OUT) ## Run local gateway and Vite together with reload
@@ -140,6 +143,11 @@ lint-typescript: web-install $(IDE_DEPS) ## Type-check and lint the web app and 
 	pnpm --dir ide-extension run lint
 
 nllint: cli-run ## Run NLLint on this repo with optional ARGS
+
+offline-eval: ## Replay frozen hosted reviewer fixtures (OFFLINE_EVAL_SPLIT, OFFLINE_EVAL_NAME)
+	PYTHONPATH="$(CURDIR)" $(GATEWAY_RUN) python -m evals.hosted_reviewer \
+		--split "$(OFFLINE_EVAL_SPLIT)" --name "$(OFFLINE_EVAL_NAME)" \
+		--output "$(abspath $(OFFLINE_EVAL_OUTPUT))" $(ARGS)
 
 check: lint ## Run Python, TypeScript, and Rust static checks
 	cargo fmt --all --check
