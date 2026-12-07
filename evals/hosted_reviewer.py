@@ -111,7 +111,9 @@ def main() -> None:
     _ = parser.add_argument(
         "--split", choices=["development", "holdout", "human"], required=True
     )
-    _ = parser.add_argument("--name", required=True, help="Experiment name for Langfuse")
+    _ = parser.add_argument(
+        "--name", required=True, help="Experiment name for Langfuse"
+    )
     _ = parser.add_argument("--output", type=Path, required=True)
     _ = parser.add_argument("--concurrency", type=int, default=2)
     args = parser.parse_args()
