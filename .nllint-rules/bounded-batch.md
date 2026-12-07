@@ -1,0 +1,3 @@
+Keep the batch size sent to the export service between 1 and 100.
+---
+For user-derived values passed as the second argument to publish_batch, report the single line containing the call if the value can be below 1 or above 100. A local clamp, rejection of invalid values, or a helper that demonstrably bounds the result is sufficient. Examine definitions in the package when the answer depends on a helper. Names, type annotations, and a conversion to int do not establish bounds. A literal in range is acceptable. If the available source cannot establish whether a helper bounds the value, abstain. Ignore other calls and other files.

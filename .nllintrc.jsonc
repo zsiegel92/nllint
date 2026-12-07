@@ -1,17 +1,24 @@
 {
   "$schema": "./schema/nllint.schema.json",
-  "project_id": "nllint",
-  "precondition": { "command": ["make", "-j2", "lint"] },
+  "project_id": "offline-reviewer-fixtures-2026-12",
   "rule_sets": [
     {
-      "match": ["**/*.py", "**/*.ts", "**/*.tsx"],
-      "exclude": ["**/*.d.ts"],
-      "warn": { "validate-network-data": 0.8, "avoid-dictly-typed-data": 0.8 }
+      "match": [
+        "eval_scenarios/**/handler.py"
+      ],
+      "warn": {
+        "bounded-batch": 0.8
+      }
     },
     {
-      "match": ["**/*.py", "**/*.ts", "**/*.tsx", "**/*.rs", "**/*.sql", "**/*.sh"],
-      "exclude": ["**/*.d.ts"],
-      "warn": { "no-signpost-comments": 0.8, "single-current-implementation": 0.8 }
+      "match": [
+        "eval_scenarios/**/values.py",
+        "eval_scenarios/**/policy.py",
+        "eval_scenarios/**/transport.py"
+      ],
+      "warn": {
+        "context-only": 0.8
+      }
     }
   ]
 }
