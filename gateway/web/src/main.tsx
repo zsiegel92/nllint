@@ -61,7 +61,7 @@ import { TooltipProvider } from "./tooltip-button";
 import { traceSelectionLimit } from "./trace-selection";
 import type { TraceSelectionActions } from "./trace-selection";
 import { Disclosure } from "./disclosure";
-import { FilePenLine } from "lucide-react";
+import { FilePenLine, RefreshCw } from "lucide-react";
 import type { Bounds } from "./source-review";
 import brandIcon from "./assets/what-the-smell.png";
 import "./style.css";
@@ -419,6 +419,7 @@ function Workspace({
 	const [error, setError] = useState("");
 	const [busy, setBusy] = useState(false);
 	const [reload, setReload] = useState(0);
+	const [reloadingTraces, setReloadingTraces] = useState(false);
 	const [fallbackTrace, setFallbackTrace] = useState<Trace>();
 	const refresh = useCallback(() => setReload((value) => value + 1), []);
 	const close = useCallback(() => {
@@ -512,6 +513,9 @@ function Workspace({
 				})
 				.catch((error) => {
 					if (mounted) setError(error.message);
+				})
+				.finally(() => {
+					if (mounted) setReloadingTraces(false);
 				});
 		}
 		fetchData();
@@ -826,12 +830,40 @@ function Workspace({
 									ruleScope={ruleScope.toString()}
 									onError={setError}
 								/>
-								{!agentOnly && (
-									<TableStages
-										selected={stages}
-										onChange={(stages) => void setQuery({ stages })}
-									/>
-								)}
+								<div className="trace-table-actions">
+									<div className="trace-view-options">
+										<TableStages
+											selected={stages}
+											inactive={agentOnly}
+											onChange={(stages) => {
+												setAgentOnly(false);
+												void setQuery({ stages });
+											}}
+										/>
+										<div className="trace-agent-view">
+											<button
+												type="button"
+												aria-pressed={agentOnly}
+												onClick={() => setAgentOnly((value) => !value)}
+											>
+												Agent results only
+											</button>
+										</div>
+									</div>
+									<button
+										className="quiet icon-label"
+										type="button"
+										aria-busy={reloadingTraces}
+										disabled={reloadingTraces}
+										onClick={() => {
+											setReloadingTraces(true);
+											refresh();
+										}}
+									>
+										<RefreshCw size={16} aria-hidden="true" />
+										Reload traces
+									</button>
+								</div>
 							</section>
 							<section className="trace-actions" aria-label="Trace actions">
 								<div className="trace-action-panels">
@@ -1035,39 +1067,28 @@ function Workspace({
 									/>
 								</div>
 							</section>
-							<div className="matrix-bar trace-table-actions">
-								<div className="trace-table-actions">
-									<button className="quiet" type="button" onClick={refresh}>
-										Refresh
-									</button>
+							{!traceId && !browsingRequest && (
+								<nav
+									className="matrix-bar pagination trace-pagination"
+									aria-label="Trace pages"
+								>
 									<button
 										type="button"
-										aria-pressed={agentOnly}
-										onClick={() => setAgentOnly((value) => !value)}
+										disabled={!page}
+										onClick={() => void setQuery({ page: page - 1 })}
 									>
-										Agent results only
+										← Previous
 									</button>
-								</div>
-								{!traceId && !browsingRequest && (
-									<nav className="pagination" aria-label="Trace pages">
-										<button
-											type="button"
-											disabled={!page}
-											onClick={() => void setQuery({ page: page - 1 })}
-										>
-											← Previous
-										</button>
-										<span>Page {page + 1}</span>
-										<button
-											type="button"
-											disabled={!data?.more}
-											onClick={() => void setQuery({ page: page + 1 })}
-										>
-											Next →
-										</button>
-									</nav>
-								)}
-							</div>
+									<span>Page {page + 1}</span>
+									<button
+										type="button"
+										disabled={!data?.more}
+										onClick={() => void setQuery({ page: page + 1 })}
+									>
+										Next →
+									</button>
+								</nav>
+							)}
 							{browsingRequest ? (
 								<AgentRequestResults
 									request={agentStatus}

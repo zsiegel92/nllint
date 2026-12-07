@@ -1884,3 +1884,40 @@ td
 	overflow-wrap: anywhere;
 	margin: 0 0 0.35rem;
 }
+
+.trace-view-options {
+	display: flex;
+	align-items: stretch;
+	border: 1px solid var(--line);
+	border-radius: 10px;
+	background: var(--panel);
+	overflow: hidden;
+}
+.trace-pipeline-view,
+.trace-agent-view {
+	padding: 0.45rem;
+}
+.trace-pipeline-view[data-inactive="true"] {
+	background: #eceef1;
+}
+.trace-pipeline-view[data-inactive="true"] button {
+	color: var(--muted);
+}
+.trace-agent-view {
+	display: flex;
+	align-items: center;
+	border-inline-start: 1px solid var(--line);
+}
+.trace-pagination {
+	justify-content: flex-end;
+}
+@media (prefers-reduced-motion: no-preference) {
+	.trace-table-actions button[aria-busy="true"] svg {
+		animation: trace-reload-spin 0.8s linear infinite;
+	}
+}
+@keyframes trace-reload-spin {
+	to {
+		transform: rotate(360deg);
+	}
+}

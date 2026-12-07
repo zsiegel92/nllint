@@ -9,24 +9,31 @@ const labels: Record<Mode, string> = {
 
 export function TableStages({
 	selected,
+	inactive,
 	onChange,
 }: {
 	selected: Mode[];
+	inactive: boolean;
 	onChange: (stages: Mode[]) => void;
 }) {
 	return (
 		// biome-ignore lint/a11y/useSemanticElements: The labeled group or region preserves the existing layout and accessible semantics.
-		<div className="segmented" role="group" aria-label="Show pipeline results">
+		<div
+			className="segmented trace-pipeline-view"
+			role="group"
+			aria-label="Show pipeline results"
+			data-inactive={inactive}
+		>
 			{modes.map((stage) => (
 				<button
 					key={stage}
 					type="button"
-					aria-pressed={selected.includes(stage)}
+					aria-pressed={!inactive && selected.includes(stage)}
 					onClick={() =>
 						onChange(
 							modes.filter((item) =>
 								item === stage
-									? !selected.includes(item)
+									? inactive || !selected.includes(item)
 									: selected.includes(item),
 							),
 						)
