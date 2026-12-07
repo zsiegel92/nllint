@@ -1809,7 +1809,7 @@ td
 }
 
 .trajectory-dialog {
-	width: min(48rem, calc(100% - 2rem));
+	width: min(60rem, calc(100% - 2rem));
 	max-height: 80vh;
 	overflow: auto;
 	border: 1px solid var(--line);
@@ -1829,7 +1829,58 @@ td
 	gap: 1rem;
 }
 
-.trajectory-dialog pre {
-	white-space: pre-wrap;
+.trajectory-calls {
+	display: grid;
+	gap: 0.75rem;
+	margin: 1rem 0 0;
+	padding-inline-start: 1.5rem;
+}
+
+.trajectory-calls details {
+	border: 1px solid var(--line);
+	border-radius: 6px;
+}
+
+.trajectory-calls summary {
+	padding: 0.6rem 0.75rem;
+	cursor: pointer;
+	font-weight: 600;
+}
+
+.trajectory-calls summary:hover {
+	background: var(--hover);
+}
+
+.trajectory-call-body {
+	display: grid;
+	gap: 0.75rem;
+	padding: 0.75rem;
+	border-top: 1px solid var(--line);
+}
+
+.trajectory-call-body > div {
+	min-width: 0;
+}
+
+.trajectory-call-body h3 {
+	margin: 0 0 0.35rem;
+	font-size: 0.875rem;
+	color: var(--muted);
+}
+
+.trajectory-call-body .code-block {
+	margin: 0;
+}
+
+.trajectory-excerpt + .trajectory-excerpt {
+	margin-top: 0.75rem;
+}
+
+.trajectory-excerpt p {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: baseline;
+	gap: 0.2rem 0.6rem;
 	overflow-wrap: anywhere;
+	margin: 0 0 0.35rem;
 }

@@ -3,9 +3,13 @@ import { useId, useRef, useState } from "react";
 import { z } from "zod";
 import { Api } from "./api";
 import { agentTrajectorySchema } from "./api-schemas";
+import { CodeBlock, languageForPath } from "./code";
 
 const api = new Api();
-const eventLabels = { call: "Call", return: "Result", retry: "Retry" };
+const toolLabels = { search_code: "Search code", read_file: "Read file" };
+const eventLabels = { call: "Arguments", return: "Result", retry: "Retry" };
+
+type ToolEvent = z.infer<typeof agentTrajectorySchema>["events"][number];
 
 const excerptSchema = z.object({
 	trace_id: z.string(),
@@ -15,11 +19,7 @@ const excerptSchema = z.object({
 	source: z.string(),
 });
 
-function ToolEventData({
-	event,
-}: {
-	event: z.infer<typeof agentTrajectorySchema>["events"][number];
-}) {
+function ToolEventData({ event }: { event: ToolEvent }) {
 	if (event.kind === "return") {
 		const excerpts = z
 			.array(excerptSchema)
@@ -27,17 +27,67 @@ function ToolEventData({
 		if (excerpts.success) {
 			if (!excerpts.data.length) return <p>No matching files.</p>;
 			return excerpts.data.map((excerpt) => (
-				<section key={excerpt.trace_id}>
+				<section key={excerpt.trace_id} className="trajectory-excerpt">
 					<p>
-						{excerpt.path} · lines {excerpt.start_line}–
-						{excerpt.end_line ?? excerpt.start_line}
+						<code>{excerpt.path}</code>
+						{excerpt.end_line !== null && (
+							<small>
+								{excerpt.start_line === excerpt.end_line
+									? `Line ${excerpt.start_line}`
+									: `Lines ${excerpt.start_line}–${excerpt.end_line}`}
+							</small>
+						)}
 					</p>
-					<pre>{excerpt.source}</pre>
+					<CodeBlock
+						source={excerpt.source}
+						language={languageForPath(excerpt.path)}
+					/>
 				</section>
 			));
 		}
 	}
-	return <pre>{JSON.stringify(event.data, null, 2)}</pre>;
+	if (event.kind === "retry" && typeof event.data === "string")
+		return <p>{event.data}</p>;
+	return (
+		<CodeBlock
+			source={
+				typeof event.data === "string"
+					? event.data
+					: JSON.stringify(event.data, null, 2)
+			}
+			language="json"
+		/>
+	);
+}
+
+function TrajectoryCalls({ events }: { events: ToolEvent[] }) {
+	const calls = new Map<string, [ToolEvent, ...ToolEvent[]]>();
+	for (const event of events) {
+		const call = calls.get(event.call_id);
+		if (call) call.push(event);
+		else calls.set(event.call_id, [event]);
+	}
+
+	return (
+		<ol className="trajectory-calls">
+			{Array.from(calls, ([id, call]) => (
+				<li key={id}>
+					<details open>
+						<summary>{toolLabels[call[0].tool]}</summary>
+						<div className="trajectory-call-body">
+							{call.map((event, index) => (
+								// biome-ignore lint/suspicious/noArrayIndexKey: Captured events are immutable and ordered.
+								<div key={index}>
+									<h3>{eventLabels[event.kind]}</h3>
+									<ToolEventData event={event} />
+								</div>
+							))}
+						</div>
+					</details>
+				</li>
+			))}
+		</ol>
+	);
 }
 
 export function AgentTrajectoryButton({ id }: { id?: string | null }) {
@@ -112,18 +162,7 @@ export function AgentTrajectoryButton({ id }: { id?: string | null }) {
 						{trajectory.events.length === 0 ? (
 							<p>The reviewer made no context lookups.</p>
 						) : (
-							<ol>
-								{trajectory.events.map((event) => (
-									<li key={`${event.call_id}:${event.kind}`}>
-										<details>
-											<summary>
-												{eventLabels[event.kind]} · {event.tool}
-											</summary>
-											<ToolEventData event={event} />
-										</details>
-									</li>
-								))}
-							</ol>
+							<TrajectoryCalls events={trajectory.events} />
 						)}
 					</>
 				) : (
