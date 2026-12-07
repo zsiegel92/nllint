@@ -551,7 +551,8 @@ thead th {
 .labeler-edit-actions .labeler-delete {
 	color: var(--danger-text);
 }
-.alert-dialog-overlay {
+.alert-dialog-overlay,
+.trajectory-dialog-backdrop {
 	position: fixed;
 	inset: 0;
 	z-index: 20;
@@ -1809,17 +1810,18 @@ td
 }
 
 .trajectory-dialog {
+	position: fixed;
+	inset: 50% auto auto 50%;
+	transform: translate(-50%, -50%);
+	z-index: 21;
 	width: min(60rem, calc(100% - 2rem));
-	max-height: 80vh;
+	max-height: calc(100dvh - 2rem);
 	overflow: auto;
+	padding: 1rem;
 	border: 1px solid var(--line);
 	border-radius: 0.6rem;
 	background: var(--panel);
 	color: var(--ink);
-}
-
-.trajectory-dialog::backdrop {
-	background: rgb(0 0 0 / 50%);
 }
 
 .trajectory-dialog > header {

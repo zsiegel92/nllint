@@ -1,5 +1,6 @@
+import { Dialog } from "@base-ui/react/dialog";
 import { ListTree, X } from "lucide-react";
-import { useId, useRef, useState } from "react";
+import { useRef, useState } from "react";
 import { z } from "zod";
 import { Api } from "./api";
 import { agentTrajectorySchema } from "./api-schemas";
@@ -91,18 +92,15 @@ function TrajectoryCalls({ events }: { events: ToolEvent[] }) {
 }
 
 export function AgentTrajectoryButton({ id }: { id?: string | null }) {
-	const dialog = useRef<HTMLDialogElement>(null);
 	const request = useRef(0);
-	const title = useId();
 	const [trajectory, setTrajectory] =
 		useState<z.infer<typeof agentTrajectorySchema>>();
 	const [error, setError] = useState<string>();
 
 	if (!id) return null;
 
-	function open(trajectoryId: string) {
+	function load(trajectoryId: string) {
 		const generation = ++request.current;
-		dialog.current?.showModal();
 		setTrajectory(undefined);
 		setError(undefined);
 		void api
@@ -116,59 +114,59 @@ export function AgentTrajectoryButton({ id }: { id?: string | null }) {
 	}
 
 	return (
-		<>
-			<button
-				type="button"
+		<Dialog.Root
+			onOpenChange={(open) => {
+				if (open) load(id);
+				else request.current++;
+			}}
+		>
+			<Dialog.Trigger
 				className="trajectory-icon"
 				aria-label="View hosted review trajectory"
 				title="View hosted review trajectory"
-				onClick={() => open(id)}
 			>
 				<ListTree size={15} aria-hidden="true" />
-			</button>
-			<dialog
-				ref={dialog}
-				className="trajectory-dialog"
-				aria-labelledby={title}
-			>
-				<header>
-					<h2 id={title}>Hosted review trajectory</h2>
-					<button
-						type="button"
-						className="trajectory-icon"
-						aria-label="Close trajectory"
-						onClick={() => dialog.current?.close()}
-					>
-						<X size={18} aria-hidden="true" />
-					</button>
-				</header>
-				{error ? (
-					<p role="alert">{error}</p>
-				) : trajectory ? (
-					<>
-						<p>
-							{trajectory.labeler_name} · {trajectory.file_path}
-						</p>
-						{trajectory.langfuse_url && (
-							<a
-								href={trajectory.langfuse_url}
-								target="_blank"
-								rel="noreferrer"
-							>
-								Open in Langfuse
-							</a>
-						)}
-						{trajectory.failed && <p>The hosted review failed.</p>}
-						{trajectory.events.length === 0 ? (
-							<p>The reviewer made no context lookups.</p>
-						) : (
-							<TrajectoryCalls events={trajectory.events} />
-						)}
-					</>
-				) : (
-					<p role="status">Loading trajectory…</p>
-				)}
-			</dialog>
-		</>
+			</Dialog.Trigger>
+			<Dialog.Portal>
+				<Dialog.Backdrop className="trajectory-dialog-backdrop" />
+				<Dialog.Popup className="trajectory-dialog">
+					<header>
+						<Dialog.Title>Hosted review trajectory</Dialog.Title>
+						<Dialog.Close
+							className="trajectory-icon"
+							aria-label="Close trajectory"
+						>
+							<X size={18} aria-hidden="true" />
+						</Dialog.Close>
+					</header>
+					{error ? (
+						<p role="alert">{error}</p>
+					) : trajectory ? (
+						<>
+							<p>
+								{trajectory.labeler_name} · {trajectory.file_path}
+							</p>
+							{trajectory.langfuse_url && (
+								<a
+									href={trajectory.langfuse_url}
+									target="_blank"
+									rel="noreferrer"
+								>
+									Open in Langfuse
+								</a>
+							)}
+							{trajectory.failed && <p>The hosted review failed.</p>}
+							{trajectory.events.length === 0 ? (
+								<p>The reviewer made no context lookups.</p>
+							) : (
+								<TrajectoryCalls events={trajectory.events} />
+							)}
+						</>
+					) : (
+						<p role="status">Loading trajectory…</p>
+					)}
+				</Dialog.Popup>
+			</Dialog.Portal>
+		</Dialog.Root>
 	);
 }
