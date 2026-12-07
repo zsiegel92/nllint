@@ -471,6 +471,9 @@ async def run_agent(
         instructions=(
             "Apply the supplied lint rule and project prompt to the target file. "
             "Return only definite violations as inclusive, one-based line ranges in that file. "
+            "Review all relevant definitions and call sites across the complete target file before finalizing. "
+            "Check each direction named by the rule, including return types and yielded values when the rule covers "
+            "data passed between functions. Consolidate duplicate symptoms onto their shared source. "
             "Return an empty array if there are no violations. Avoid overlapping ranges. "
             f"You have at most {limit} read-only context calls over submitted files. "
             "When the verdict depends on an imported symbol or a helper's contract, search for its literal name "
