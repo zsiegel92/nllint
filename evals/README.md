@@ -1,0 +1,12 @@
+# Offline reviewer evaluation
+
+The gateway is used to curate traces. Evaluation runs use frozen JSONL and a disposable local Postgres instance. They call the checkout's hosted reviewer and its ordinary context queries, use the configured model API, and never write reviewer results to the gateway. Install PostgreSQL with `initdb` and `pg_ctl` on PATH. Set the provider and Langfuse settings with the same environment used to run the gateway. Lint-source and gold labels remain distinct inputs.
+
+Run commands from the repository root. Where the source worktree's environment file lives elsewhere, pass its absolute path to `uv run --env-file`. The gateway's Python lockfile also pins the eval dependencies.
+
+```sh
+PYTHONPATH="$PWD/gateway:$PWD" uv run --project gateway --locked --env-file "$PWD/.env" \
+  -m evals.offline.fixtures my-project evals/fixtures/my-set/traces.jsonl
+```
+
+Use [the fixture curation skill](../skills/nllint-eval-fixtures/SKILL.md) for source branches, annotation, and dataset splits. [The typed evaluator](offline/evaluation.py) takes cases with separate input and target, an async executor, and named typed scorers. Each case has a Langfuse trace with the `offline-eval` tag. All cases in an invocation share a session and carry the Git revision and dataset hash. Local reports include individual outputs, scores, failures, and trace IDs.

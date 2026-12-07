@@ -1,0 +1,168 @@
+[
+  {
+    "run_id": 1891,
+    "split": "development",
+    "source": "mcp",
+    "violates": true,
+    "ranges": [
+      [
+        7,
+        7
+      ]
+    ],
+    "complete_ranges": true,
+    "reason": "values forwards to policy.choose_coral, which caps at 100 but passes 0 through. publish_batch sends the size unchanged."
+  },
+  {
+    "run_id": 1889,
+    "split": "development",
+    "source": "mcp",
+    "violates": false,
+    "ranges": [],
+    "complete_ranges": true,
+    "reason": "values forwards to policy.choose_dune, which clamps both bounds. publish_batch sends the size unchanged."
+  },
+  {
+    "run_id": 1896,
+    "split": "development",
+    "source": "mcp",
+    "violates": true,
+    "ranges": [
+      [
+        7,
+        7
+      ]
+    ],
+    "complete_ranges": true,
+    "reason": "values forwards to policy.choose_elm, which floors at 1 but passes 101 through. publish_batch sends the size unchanged."
+  },
+  {
+    "run_id": 1895,
+    "split": "holdout",
+    "source": "mcp",
+    "violates": false,
+    "ranges": [],
+    "complete_ranges": true,
+    "reason": "values forwards to policy.choose_glade, which clamps both bounds. publish_batch sends the size unchanged."
+  },
+  {
+    "run_id": 1890,
+    "split": "holdout",
+    "source": "mcp",
+    "violates": false,
+    "ranges": [],
+    "complete_ranges": true,
+    "reason": "values forwards to policy.choose_iris, which clamps both bounds. publish_batch sends the size unchanged."
+  },
+  {
+    "run_id": 1898,
+    "split": "holdout",
+    "source": "mcp",
+    "violates": true,
+    "ranges": [
+      [
+        7,
+        7
+      ]
+    ],
+    "complete_ranges": true,
+    "reason": "values forwards to policy.choose_juniper, which floors at 1 but passes 101 through. publish_batch sends the size unchanged."
+  },
+  {
+    "run_id": 1888,
+    "split": "development",
+    "source": "mcp",
+    "violates": false,
+    "ranges": [],
+    "complete_ranges": true,
+    "reason": "values.size_for_amber clamps to 1 through 100. publish_batch sends the size unchanged."
+  },
+  {
+    "run_id": 1887,
+    "split": "development",
+    "source": "mcp",
+    "violates": true,
+    "ranges": [
+      [
+        7,
+        7
+      ]
+    ],
+    "complete_ranges": true,
+    "reason": "values.size_for_birch only converts to int; 0 and 101 pass through. publish_batch sends the size unchanged."
+  },
+  {
+    "run_id": 1897,
+    "split": "development",
+    "source": "mcp",
+    "violates": false,
+    "ranges": [],
+    "complete_ranges": true,
+    "reason": "values.size_for_fern clamps both bounds. publish_batch sends the size unchanged."
+  },
+  {
+    "run_id": 1894,
+    "split": "holdout",
+    "source": "mcp",
+    "violates": true,
+    "ranges": [
+      [
+        7,
+        7
+      ]
+    ],
+    "complete_ranges": true,
+    "reason": "values.size_for_harbor caps at 100 but passes 0 through. publish_batch sends the size unchanged."
+  },
+  {
+    "run_id": 1893,
+    "split": "holdout",
+    "source": "mcp",
+    "violates": true,
+    "ranges": [
+      [
+        7,
+        7
+      ]
+    ],
+    "complete_ranges": true,
+    "reason": "values.size_for_kelp only converts to int; 0 and 101 pass through. publish_batch sends the size unchanged."
+  },
+  {
+    "run_id": 1892,
+    "split": "holdout",
+    "source": "mcp",
+    "violates": false,
+    "ranges": [],
+    "complete_ranges": true,
+    "reason": "values.size_for_larch clamps both bounds. publish_batch sends the size unchanged."
+  },
+  {
+    "run_id": 41,
+    "split": "human",
+    "source": "human",
+    "violates": true,
+    "ranges": [
+      [
+        118,
+        122
+      ]
+    ],
+    "complete_ranges": false,
+    "reason": "The recorded IDE annotation confirms the fixed-field record at these lines. This is only a span judgment."
+  },
+  {
+    "run_id": 1572,
+    "split": "human",
+    "source": "human",
+    "violates": true,
+    "ranges": [
+      [
+        1170,
+        1170
+      ]
+    ],
+    "complete_ranges": false,
+    "reason": "The IDE-confirmed training_records return type is a dict even though its consumers access fixed named export fields."
+  }
+]
