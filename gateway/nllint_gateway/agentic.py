@@ -25,7 +25,7 @@ from .db import Connection
 from .services import ReviewServices, principal_for, services_for
 
 router = APIRouter(prefix="/api", dependencies=[Depends(operator)])
-HARNESS_VERSION = "3"
+HARNESS_VERSION = "4"
 REVIEWER_REVISION = os.environ.get("NLLINT_REVIEWER_REVISION") or None
 logger = logging.getLogger(__name__)
 

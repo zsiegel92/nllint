@@ -599,7 +599,7 @@ class GatewayTest(unittest.TestCase):
                     {"run_id": first["run_id"], "labeler_id": labeler["id"]},
                 )
             self.assertTrue(agentic["violates"])
-            self.assertEqual(agentic["labeler_identity"]["harness_version"], "3")
+            self.assertEqual(agentic["labeler_identity"]["harness_version"], "4")
             self.assertEqual(agentic["labeler_identity"]["origin"], "agentic")
             self.assertEqual(agentic["labeler_identity"]["invoked_via"], "mcp")
             trajectory_id = agentic["labeler_identity"]["trajectory_id"]
