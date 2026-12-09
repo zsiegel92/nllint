@@ -1,17 +1,28 @@
 {
-  "$schema": "./schema/nllint.schema.json",
-  "project_id": "nllint",
-  "precondition": { "command": ["make", "-j2", "lint"] },
-  "rule_sets": [
-    {
-      "match": ["**/*.py", "**/*.ts", "**/*.tsx"],
-      "exclude": ["**/*.d.ts"],
-      "warn": { "validate-network-data": 0.8, "avoid-dictly-typed-data": 0.8 }
-    },
-    {
-      "match": ["**/*.py", "**/*.ts", "**/*.tsx", "**/*.rs", "**/*.sql", "**/*.sh"],
-      "exclude": ["**/*.d.ts"],
-      "warn": { "no-signpost-comments": 0.8, "single-current-implementation": 0.8 }
-    }
-  ]
+	"$schema": "./schema/nllint.schema.json",
+	"project_id": "nllint",
+	"precondition": { "command": ["make", "-j2", "lint"] },
+	"rule_sets": [
+		{
+			"match": ["**/*.py", "**/*.ts", "**/*.tsx"],
+			"exclude": ["**/*.d.ts"],
+			"warn": { "validate-network-data": 0.8, "avoid-dictly-typed-data": 0.8 }
+		},
+		{
+			"match": [
+				"**/*.py",
+				"**/*.ts",
+				"**/*.tsx",
+				"**/*.rs",
+				"**/*.sql",
+				"**/*.sh"
+			],
+			"exclude": ["**/*.d.ts"],
+			"warn": {
+				"no-signpost-comments": 0.8,
+				"single-current-implementation": 0.8,
+				"use-milliseconds": 0.75
+			}
+		}
+	]
 }
