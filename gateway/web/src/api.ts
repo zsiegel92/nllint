@@ -88,6 +88,7 @@ export class Api {
 		path: string,
 		method = "GET",
 		payload?: unknown,
+		signal?: AbortSignal,
 	): Promise<Response> {
 		const response = await fetch(`/api${path}`, {
 			method,
@@ -99,6 +100,7 @@ export class Api {
 			},
 			body: payload === undefined ? undefined : JSON.stringify(payload),
 			cache: "no-store",
+			signal,
 		});
 		if (!response.ok) {
 			const body: unknown = await response.json().catch(() => null);
@@ -117,8 +119,9 @@ export class Api {
 		schema: z.ZodType<T>,
 		method?: string,
 		payload?: unknown,
+		signal?: AbortSignal,
 	): Promise<T> {
-		const response = await this.request(path, method, payload);
+		const response = await this.request(path, method, payload, signal);
 		const endpoint = path.split("?")[0];
 		const body: unknown = await response.json().catch(() => {
 			throw new Error(`Gateway returned invalid JSON for ${endpoint}`);

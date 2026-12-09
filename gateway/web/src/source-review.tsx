@@ -1,3 +1,4 @@
+import type { AnnotationChange } from "./annotation-queries";
 import { AgentTrajectoryButton } from "./agent-trajectory";
 import {
 	useCallback,
@@ -8,7 +9,7 @@ import {
 	useState,
 } from "react";
 import type { CSSProperties, PointerEvent as ReactPointerEvent } from "react";
-import { ArrowLeft, ArrowRight, Eye } from "lucide-react";
+import { ArrowLeft, ArrowRight, Eye, X } from "lucide-react";
 import { HighlightedSource, highlightLines } from "./code";
 import type { Language } from "./code";
 import { attribution, label, probability, rangeText } from "./api";
@@ -18,22 +19,32 @@ import { orderedRanges } from "./range-navigation";
 import type { Direction, RangeNavigation, RangeStep } from "./range-navigation";
 
 export type Bounds = Pick<Range, "start" | "end">;
-export type SaveRange = (cell: Cell, range: Bounds, decision: Label) => void;
+export type SaveRange = (
+	cell: Cell,
+	range: Bounds,
+	decision: Label,
+) => Promise<boolean>;
 
 export function LabelButtons({
 	active,
 	save,
 	disabled,
+	pending,
+	showClear = true,
 }: {
 	active: Label;
 	save: (decision: Label) => void;
 	disabled?: boolean;
+	pending?: Label;
+	showClear?: boolean;
 }) {
+	const selected = pending === undefined ? active : pending;
 	return (
 		<div className="label-buttons">
 			<button
 				type="button"
-				aria-pressed={active === false}
+				aria-pressed={selected === false}
+				data-pending={pending === false}
 				disabled={disabled}
 				onClick={() => save(false)}
 			>
@@ -41,21 +52,25 @@ export function LabelButtons({
 			</button>
 			<button
 				type="button"
-				aria-pressed={active === true}
+				aria-pressed={selected === true}
+				data-pending={pending === true}
 				disabled={disabled}
 				onClick={() => save(true)}
 			>
 				Violates
 			</button>
-			<button
-				type="button"
-				className="quiet"
-				data-unavailable={active === null}
-				disabled={disabled || active === null}
-				onClick={() => save(null)}
-			>
-				Clear annotation
-			</button>
+			{showClear && (
+				<button
+					type="button"
+					className="quiet"
+					data-unavailable={active === null && pending !== null}
+					data-pending={pending === null}
+					disabled={disabled || active === null}
+					onClick={() => save(null)}
+				>
+					Clear annotation
+				</button>
+			)}
 		</div>
 	);
 }
@@ -126,32 +141,67 @@ function colorStyle(color: string): CSSProperties & { "--rule-color": string } {
 	return { "--rule-color": color };
 }
 
+export function AnnotationSaving() {
+	return (
+		<span className="annotation-saving" role="status">
+			<span className="spinner" aria-hidden="true" />
+			<span className="sr-only">Saving annotation</span>
+		</span>
+	);
+}
+
+function pendingRangeDecision(
+	change: AnnotationChange | undefined,
+	cell: Cell,
+	range: Bounds,
+) {
+	if (
+		change?.kind === "range" &&
+		change.pairId === cell.pair_id &&
+		change.start === range.start &&
+		change.end === range.end
+	)
+		return change.decision;
+}
+
 export function AnnotationVerdict({
 	identity,
 	decision,
 	reserveSpace = false,
+	pending,
 }: {
 	identity: Identity | null;
 	decision: Label;
 	reserveSpace?: boolean;
+	pending?: Label;
 }) {
-	if (decision === null && !reserveSpace) return null;
+	const saving = pending !== undefined;
+	if (decision === null && !reserveSpace && !saving) return null;
 	return (
 		<span
 			className="annotation-verdict"
-			data-unavailable={decision === null}
+			data-unavailable={decision === null && !saving}
+			data-pending={saving}
 			title="Human annotations take precedence over bot annotations; explicit reviews override pipeline findings."
 		>
 			<span>
-				{identity
-					? `${attribution(identity)} annotation`
-					: attribution(identity)}
+				{saving
+					? "Human annotation"
+					: identity
+						? `${attribution(identity)} annotation`
+						: attribution(identity)}
 			</span>
 			<strong>
-				{label(decision ?? false)}
-				{identity?.confidence != null &&
+				{saving
+					? pending === null
+						? "Clearing"
+						: label(pending)
+					: label(decision ?? false)}
+				{!saving &&
+					identity?.confidence != null &&
 					` · ${Math.round(identity.confidence * 100)}%`}
 			</strong>
+			{saving && <AnnotationSaving />}
 		</span>
 	);
 }
@@ -160,10 +210,12 @@ function RangeControls({
 	marker,
 	save,
 	busy,
+	pending,
 }: {
 	marker: Marker;
 	save?: SaveRange;
 	busy: boolean;
+	pending?: Label;
 }) {
 	return (
 		<>
@@ -174,6 +226,7 @@ function RangeControls({
 			{save && (
 				<LabelButtons
 					active={marker.range.annotation}
+					pending={pending}
 					disabled={busy}
 					save={(decision) => save(marker.cell, marker.range, decision)}
 				/>
@@ -182,6 +235,7 @@ function RangeControls({
 				identity={marker.range.labeler_identity}
 				decision={marker.range.annotation}
 				reserveSpace={save !== undefined}
+				pending={pending}
 			/>
 		</>
 	);
@@ -209,6 +263,8 @@ export type ReviewDecision = {
 	text?: string;
 	reason?: string | null;
 	trajectoryId?: string | null;
+	pending?: boolean;
+	clear?: { onClick: () => void; disabled: boolean };
 };
 
 function rangeDecisions({ cell, range }: Marker): ReviewDecision[] {
@@ -232,12 +288,16 @@ function rangeDecisions({ cell, range }: Marker): ReviewDecision[] {
 					? "Unchecked"
 					: undefined,
 		},
-		{
-			name: "MCP",
-			decision: mcp?.annotation ?? null,
-			confidence: mcp?.labeler_identity?.confidence,
-			reason: mcp?.labeler_identity?.reason,
-		},
+		...(mcp
+			? [
+					{
+						name: "MCP",
+						decision: mcp.annotation,
+						confidence: mcp.labeler_identity?.confidence,
+						reason: mcp.labeler_identity?.reason,
+					},
+				]
+			: []),
 		...cell.agentic_labels.map((agent) => {
 			const decision = agent.ranges.some(
 				(item) => item.start === range.start && item.end === range.end,
@@ -260,11 +320,36 @@ export function ReviewDecisions({
 	return (
 		<dl className="review-decisions">
 			{decisions.map(
-				({ name, decision, confidence, text, reason, trajectoryId }, index) => (
+				(
+					{
+						name,
+						decision,
+						confidence,
+						text,
+						reason,
+						trajectoryId,
+						pending,
+						clear,
+					},
+					index,
+				) => (
 					// biome-ignore lint/suspicious/noArrayIndexKey: These stateless rendered items are identified by their position.
-					<div key={index}>
+					<div key={index} data-pending={pending}>
 						<dt>
-							{name} <AgentTrajectoryButton id={trajectoryId} />
+							<span>{name}</span>
+							<AgentTrajectoryButton id={trajectoryId} />
+							{clear && (
+								<button
+									type="button"
+									className="annotation-clear"
+									aria-label="Clear annotation"
+									title="Clear annotation"
+									disabled={clear.disabled}
+									onClick={clear.onClick}
+								>
+									<X size={13} aria-hidden="true" />
+								</button>
+							)}
 						</dt>
 						<dd>
 							<span
@@ -273,6 +358,7 @@ export function ReviewDecisions({
 								{text ?? (decision === null ? "No result" : label(decision))}
 								{confidence != null && ` · ${probability(confidence)}`}
 							</span>
+							{pending && <AnnotationSaving />}
 							{reason && <p>{reason}</p>}
 						</dd>
 					</div>
@@ -305,7 +391,7 @@ function RangeStepButton({
 		>
 			{Array.from({ length: count }, (_, index) => (
 				// biome-ignore lint/suspicious/noArrayIndexKey: The icons are identical and stateless.
-				<Arrow key={index} size={14} aria-hidden="true" />
+				<Arrow key={index} size={17} aria-hidden="true" />
 			))}
 		</button>
 	);
@@ -324,6 +410,7 @@ export function SourceReview({
 	onLanguage,
 	save,
 	busy = false,
+	pendingAnnotation,
 	canEdit = false,
 	scrollAtRegionOnOpen = false,
 	makeAreaOutsideRegionCollapsible = false,
@@ -342,6 +429,7 @@ export function SourceReview({
 	onLanguage: (language: Language) => void;
 	save?: SaveRange;
 	busy?: boolean;
+	pendingAnnotation?: AnnotationChange;
 	canEdit?: boolean;
 	scrollAtRegionOnOpen?: boolean;
 	makeAreaOutsideRegionCollapsible?: boolean;
@@ -376,6 +464,9 @@ export function SourceReview({
 					({ range }) => range.model_decision === true || range.agent,
 				) ?? markers[0]);
 	const navigation = focused && navigateRanges?.(focused.cell, focused.range);
+	const pendingFocus = focused
+		? pendingRangeDecision(pendingAnnotation, focused.cell, focused.range)
+		: undefined;
 	const hovered =
 		!adding && hover
 			? markers.find((marker) => marker.key === hover.key)
@@ -384,6 +475,10 @@ export function SourceReview({
 	const selectedRule =
 		cells.find((cell) => cell.run_id === rangeRule) ??
 		(cells.length === 1 ? cells[0] : undefined);
+	const pendingSelection =
+		selectedRule && selection
+			? pendingRangeDecision(pendingAnnotation, selectedRule, selection)
+			: undefined;
 	const hasContext =
 		makeAreaOutsideRegionCollapsible &&
 		activeRegion !== undefined &&
@@ -399,6 +494,30 @@ export function SourceReview({
 	const focusEnd = activeRegion?.end;
 	const decisions =
 		regionDecisions ?? (focused ? rangeDecisions(focused) : undefined);
+	if (decisions && focused && edit && !regionDecisions) {
+		const identity = focused.range.labeler_identity;
+		const pending = pendingFocus !== undefined;
+		const decision = pending
+			? pendingFocus
+			: identity?.type === "BOT"
+				? null
+				: focused.range.annotation;
+		decisions.push({
+			name: "Human",
+			decision,
+			text:
+				pendingFocus === null
+					? "Clearing"
+					: decision === null
+						? "Unreviewed"
+						: undefined,
+			pending,
+			clear: {
+				onClick: () => edit(focused.cell, focused.range, null),
+				disabled: busy || decision === null,
+			},
+		});
+	}
 	const visibleMarkers = markers.filter(
 		({ range }) => range.end >= firstLine && range.start <= lastLine,
 	);
@@ -531,41 +650,42 @@ export function SourceReview({
 							</button>
 						)}
 					</div>
-					{focused && edit && (
-						<LabelButtons
-							active={focused.range.annotation}
-							disabled={busy}
-							save={(decision) => edit(focused.cell, focused.range, decision)}
-						/>
-					)}
-					{navigation && (
-						<div
-							className="range-focus-navigation"
-							aria-busy={navigationPending}
-						>
-							<RangeStepButton
-								step={navigation.previous}
-								direction={-1}
-								busy={navigationPending || busy}
-							/>
-							<small>
-								{navigation.position} of {navigation.total}
-							</small>
-							<RangeStepButton
-								step={navigation.next}
-								direction={1}
-								busy={navigationPending || busy}
-							/>
+					{decisions && <ReviewDecisions decisions={decisions} />}
+					{((focused && edit) || navigation) && (
+						<div className="range-review-actions">
+							{focused && edit && (
+								<LabelButtons
+									active={focused.range.annotation}
+									showClear={focused.range.labeler_identity?.type === "BOT"}
+									pending={pendingFocus}
+									disabled={busy}
+									save={(decision) =>
+										edit(focused.cell, focused.range, decision)
+									}
+								/>
+							)}
+							{navigation && (
+								<div
+									className="range-focus-navigation"
+									aria-busy={navigationPending}
+								>
+									<RangeStepButton
+										step={navigation.previous}
+										direction={-1}
+										busy={navigationPending || busy}
+									/>
+									<small>
+										{navigation.position} of {navigation.total}
+									</small>
+									<RangeStepButton
+										step={navigation.next}
+										direction={1}
+										busy={navigationPending || busy}
+									/>
+								</div>
+							)}
 						</div>
 					)}
-					{focused && edit && (
-						<AnnotationVerdict
-							identity={focused.range.labeler_identity}
-							decision={focused.range.annotation}
-							reserveSpace
-						/>
-					)}
-					{decisions && <ReviewDecisions decisions={decisions} />}
 				</div>
 			)}
 			{hasContext && !adding && (
@@ -608,13 +728,22 @@ export function SourceReview({
 							<strong>{rangeText(selection)}</strong>
 							<LabelButtons
 								active={null}
+								pending={pendingSelection}
 								disabled={busy || !selectedRule}
-								save={(decision) => {
-									if (!selectedRule) return;
-									edit(selectedRule, selection, decision);
+								save={async (decision) => {
+									if (
+										!selectedRule ||
+										!(await edit(selectedRule, selection, decision))
+									)
+										return;
 									setAdding(false);
 									setSelection(undefined);
 								}}
+							/>
+							<AnnotationVerdict
+								identity={null}
+								decision={null}
+								pending={pendingSelection}
 							/>
 						</>
 					) : (
@@ -805,7 +934,16 @@ export function SourceReview({
 												hide();
 										}}
 									>
-										<RangeControls marker={marker} save={edit} busy={busy} />
+										<RangeControls
+											marker={marker}
+											save={edit}
+											busy={busy}
+											pending={pendingRangeDecision(
+												pendingAnnotation,
+												marker.cell,
+												marker.range,
+											)}
+										/>
 									</div>
 								)}
 							</div>

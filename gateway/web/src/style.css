@@ -1048,6 +1048,7 @@ td
 }
 .focused-annotation {
 	margin: 0.35rem 0.65rem;
+	gap: 0.5rem;
 }
 .range-hover-actions {
 	position: absolute;
@@ -1181,16 +1182,28 @@ td
 .focused-annotation {
 	touch-action: pan-y;
 }
+.range-review-actions {
+	display: grid;
+	gap: 0.3rem;
+}
 .range-focus-navigation {
-	display: flex;
+	display: grid;
+	grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
 	align-items: center;
-	gap: 0.5rem;
+	gap: 0.65rem;
+}
+.range-focus-navigation small {
+	color: var(--muted);
+	font-variant-numeric: tabular-nums;
 }
 .range-focus-navigation button {
 	display: inline-flex;
 	align-items: center;
-	gap: 0.1rem;
-	padding: 0.2rem 0.45rem;
+	justify-content: center;
+	gap: 0.12rem;
+	min-height: 2.5rem;
+	padding: 0.35rem;
+	background: var(--surface-subtle);
 }
 
 .agent-result {
@@ -1622,6 +1635,47 @@ td
 .annotation-verdict > span {
 	overflow-wrap: anywhere;
 }
+.annotation-verdict[data-pending="true"] {
+	border-style: dashed;
+}
+.range-review-actions .label-buttons {
+	display: grid;
+	grid-template-columns: repeat(2, minmax(0, 1fr));
+	align-items: stretch;
+	gap: 0.5rem;
+}
+.range-review-actions .label-buttons > button {
+	min-height: 2.8rem;
+	padding: 0.4rem;
+	font-size: 0.95rem;
+	font-weight: 650;
+	overflow-wrap: anywhere;
+}
+.range-review-actions .label-buttons > .quiet {
+	grid-column: 1 / -1;
+	min-height: auto;
+	font-size: 0.8rem;
+}
+.label-buttons button[data-pending="true"],
+.annotation-actions button[data-pending="true"] {
+	border-style: dashed;
+	border-color: var(--selected-border);
+	background: var(--selected);
+	color: var(--on-selected);
+	opacity: 0.85;
+}
+.annotation-saving {
+	display: inline-flex;
+	align-items: center;
+}
+.annotation-saving .spinner {
+	width: 0.65rem;
+	height: 0.65rem;
+	margin: 0;
+	border-width: 1px;
+	border-color: currentColor transparent currentColor currentColor;
+	opacity: 0.65;
+}
 .label-buttons button[data-unavailable="true"],
 .annotation-verdict[data-unavailable="true"] {
 	visibility: hidden;
@@ -1792,17 +1846,63 @@ td
 	font-size: 0.8rem;
 }
 .review-decisions {
-	display: flex;
-	flex-wrap: wrap;
-	gap: 0.35rem 1rem;
-	margin: 0.25rem 0;
+	display: grid;
+	grid-template-columns: repeat(auto-fit, minmax(min(100%, 5.3rem), 1fr));
+	gap: 0.3rem;
+	margin: 0;
+}
+.review-decisions > div {
+	min-width: 0;
+	padding: 0.3rem 0.4rem;
+	border: 1px solid var(--line);
+	border-radius: 5px;
+	background: var(--surface-subtle);
+}
+.review-decisions > div[data-pending="true"] {
+	border-color: var(--annotation-border);
+	border-style: dashed;
 }
 .review-decisions dt {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 0.15rem 0.25rem;
+	min-height: 1.5rem;
 	color: var(--muted);
 	font-size: 0.8rem;
+	font-weight: 600;
+	overflow-wrap: anywhere;
+}
+.review-decisions .trajectory-icon {
+	margin-inline-start: 0;
+}
+.review-decisions .annotation-clear {
+	display: inline-grid;
+	place-items: center;
+	width: 1.5rem;
+	height: 1.5rem;
+	margin-inline-start: auto;
+	padding: 0;
+	border: 0;
+	border-radius: 50%;
+	background: transparent;
+	color: inherit;
+}
+.review-decisions .annotation-clear:disabled {
+	visibility: hidden;
 }
 .review-decisions dd {
-	margin: 0.1rem 0 0;
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 0.2rem;
+	min-width: 0;
+	margin: 0.15rem 0 0;
+}
+.review-decisions dd p {
+	margin: 0.2rem 0 0;
+	font-size: 0.8rem;
+	overflow-wrap: anywhere;
 }
 @media (max-width: 760px) {
 	.annotation-workspace {
@@ -1823,6 +1923,13 @@ td
 	background: var(--panel);
 	border: 1px solid var(--line);
 	border-radius: 8px;
+}
+
+.annotation-queue-saving {
+	display: inline-flex;
+	align-items: center;
+	width: 0.65rem;
+	color: var(--muted);
 }
 
 .trajectory-icon {

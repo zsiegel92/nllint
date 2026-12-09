@@ -1,3 +1,16 @@
+import {
+	queryOptions,
+	useMutation,
+	useQuery,
+	useQueryClient,
+} from "@tanstack/react-query";
+import {
+	annotationHistoryKey,
+	annotationQueueKey,
+	reviewRunsKey,
+	traceDetailsKey,
+	tracePagesKey,
+} from "./annotation-queries";
 import type { z } from "zod";
 import { candidatePageSchema } from "./api-schemas";
 import {
@@ -12,7 +25,7 @@ import { probability } from "./api";
 import { useAgentRequest } from "./agentic";
 import type { Api, Key, Labeler, Project, Run } from "./api";
 import { languageForPath, RuleDefinition } from "./code";
-import { SourceReview } from "./source-review";
+import { AnnotationSaving, SourceReview } from "./source-review";
 import { Disclosure } from "./disclosure";
 import { useReviewRun } from "./use-review-run";
 import { gatewayQuery, navigation, rangeParam, tracePath } from "./navigation";
@@ -208,82 +221,108 @@ function AnnotationQueue({
 	requestPending: boolean;
 	requestRevision: number;
 }) {
-	const [batch, setBatch] = useState<CandidatePage>();
+	const queryClient = useQueryClient();
 	const [offset, setOffset] = useState(0);
-	const [revision, setRevision] = useState(0);
 	const [skipped, setSkipped] = useState<Set<string>>(() => new Set());
-	const [reviewed, setReviewed] = useState(0);
-	const [busy, setBusy] = useState(false);
-	const [failed, setFailed] = useState(false);
+	const [reviewed, setReviewed] = useState<Set<string>>(() => new Set());
 	const actions = useRef<HTMLDivElement>(null);
-	const candidate = batch?.candidates.find(
-		(item) => !skipped.has(candidateKey(item)),
-	);
-	const { run, error: sourceError } = useReviewRun(api, candidate?.run_id);
-
-	// biome-ignore lint/correctness/useExhaustiveDependencies: These dependencies intentionally trigger refreshes when the revision changes.
-	useEffect(() => {
-		let active = true;
-		api
-			.json("/accelerated-annotation/search", candidatePageSchema, "POST", {
-				...JSON.parse(search),
-				limit: pageSize,
-				offset,
-			})
-			.then((result) => {
-				if (active) setBatch(result);
-			})
-			.catch((error) => {
-				if (active) {
-					setFailed(true);
-					onError(error.message);
-				}
-			});
-		return () => {
-			active = false;
-		};
-	}, [api, offset, onError, requestRevision, revision, search]);
-
-	useEffect(() => {
-		if (!candidate && batch?.more) {
-			setBatch(undefined);
-			setOffset((value) => value + pageSize);
-		}
-	}, [batch, candidate]);
-
-	function refresh() {
-		setBatch(undefined);
-		setFailed(false);
-		setOffset(0);
-		setRevision((value) => value + 1);
+	function candidatePage(offset: number) {
+		return queryOptions({
+			queryKey: [...annotationQueueKey, search, requestRevision, offset],
+			queryFn: ({ signal }) =>
+				api.json(
+					"/accelerated-annotation/search",
+					candidatePageSchema,
+					"POST",
+					{
+						...JSON.parse(search),
+						limit: pageSize,
+						offset,
+					},
+					signal,
+				),
+		});
 	}
 
-	async function save(decision: boolean) {
-		if (!candidate || !run || busy) return;
-		actions.current?.focus({ preventScroll: true });
-		setBusy(true);
-		try {
-			await api.range(
+	const queue = useQuery(candidatePage(offset));
+	const batch = queue.data;
+	const mutation = useMutation({
+		mutationFn: ({
+			candidate,
+			decision,
+		}: {
+			candidate: Candidate;
+			decision: boolean;
+		}) =>
+			api.range(
 				candidate.pair_id,
 				candidate.start_line,
 				candidate.end_line,
 				decision,
 				candidate.agent_decision,
-			);
-			setReviewed((value) => value + 1);
-			refresh();
-		} catch (error) {
-			onError((error as Error).message);
-		} finally {
-			setBusy(false);
-		}
+			),
+		onSuccess: async (_, { candidate }) => {
+			await queryClient.cancelQueries({ queryKey: annotationQueueKey });
+			await queryClient.invalidateQueries({
+				queryKey: annotationQueueKey,
+				refetchType: "none",
+			});
+			try {
+				await Promise.all([
+					queryClient.fetchQuery(candidatePage(0)),
+					queryClient.invalidateQueries({ queryKey: tracePagesKey }),
+					queryClient.invalidateQueries({ queryKey: traceDetailsKey }),
+					queryClient.invalidateQueries({ queryKey: reviewRunsKey }),
+					queryClient.invalidateQueries({
+						queryKey: [...annotationHistoryKey, candidate.pair_id],
+					}),
+				]);
+			} catch (error) {
+				onError(
+					`Annotation saved, but the review queue could not refresh. ${(error as Error).message}`,
+				);
+			}
+			setReviewed((previous) => new Set(previous).add(candidateKey(candidate)));
+			setOffset(0);
+		},
+		onError: (error) => onError(error.message),
+	});
+	const busy = mutation.isPending;
+	const pending = busy ? mutation.variables : undefined;
+	const candidate =
+		pending?.candidate ??
+		batch?.candidates.find(
+			(item) =>
+				!skipped.has(candidateKey(item)) && !reviewed.has(candidateKey(item)),
+		);
+	const { run, error: sourceError } = useReviewRun(api, candidate?.run_id);
+
+	useEffect(() => {
+		if (queue.error) onError(queue.error.message);
+	}, [onError, queue.error]);
+
+	useEffect(() => {
+		if (!candidate && batch?.more) setOffset((value) => value + pageSize);
+	}, [batch, candidate]);
+
+	function refresh() {
+		setOffset(0);
+		void queryClient.invalidateQueries({
+			queryKey: [...annotationQueueKey, search],
+		});
+	}
+
+	function save(decision: boolean) {
+		if (!candidate || !run || busy) return;
+		actions.current?.focus({ preventScroll: true });
+		mutation.mutate({ candidate, decision });
 	}
 
 	return (
 		<section className="annotation-queue" aria-label="Review queue">
 			<div className="matrix-bar">
 				<span role="status">
-					{reviewed} reviewed · {skipped.size} skipped
+					{reviewed.size} reviewed · {skipped.size} skipped
 				</span>
 				<button
 					className="quiet"
@@ -306,7 +345,7 @@ function AnnotationQueue({
 					busy={busy}
 					onSave={save}
 				/>
-			) : failed ? (
+			) : queue.isError ? (
 				<p className="empty">Could not load review candidates.</p>
 			) : !batch || batch.more ? (
 				<p className="empty" role="status">
@@ -347,6 +386,8 @@ function AnnotationQueue({
 					type="button"
 					disabled={busy || !run}
 					aria-keyshortcuts="ArrowLeft"
+					aria-pressed={pending ? !pending.decision : undefined}
+					data-pending={pending?.decision === false}
 					onClick={() => void save(false)}
 				>
 					Mark as no violation
@@ -356,6 +397,8 @@ function AnnotationQueue({
 					className="primary"
 					disabled={busy || !run}
 					aria-keyshortcuts="ArrowRight"
+					aria-pressed={pending ? pending.decision : undefined}
+					data-pending={pending?.decision === true}
 					onClick={() => void save(true)}
 				>
 					Mark as violation
@@ -374,6 +417,9 @@ function AnnotationQueue({
 				>
 					Skip candidate
 				</button>
+				<span className="annotation-queue-saving">
+					{pending && <AnnotationSaving />}
+				</span>
 			</div>
 		</section>
 	);

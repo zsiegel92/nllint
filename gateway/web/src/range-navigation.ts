@@ -87,13 +87,13 @@ export async function findRangePage(
 	agentOnly: boolean,
 	load: (
 		page: number,
-	) => Promise<{ traces: Trace[]; more: boolean; path: string } | undefined>,
+	) => Promise<{ traces: Trace[]; more: boolean } | undefined>,
 ) {
 	for (let next = page + direction; next >= 0; next += direction) {
 		const result = await load(next);
 		if (!result) return;
 		const target = findFileRange(result.traces, direction, agentOnly);
-		if (target) return { page: next, result, target };
+		if (target) return { page: next, target };
 		if (direction === 1 && !result.more) return;
 	}
 }

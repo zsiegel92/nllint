@@ -1,3 +1,6 @@
+import { useQuery } from "@tanstack/react-query";
+import { annotationHistoryKey } from "./annotation-queries";
+import type { AnnotationChange } from "./annotation-queries";
 import {
 	annotationHistorySchema,
 	historySchema,
@@ -5,7 +8,7 @@ import {
 	sourceSchema,
 } from "./api-schemas";
 import { AgentResults } from "./agentic";
-import { useEffect, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 import * as ToggleGroup from "@radix-ui/react-toggle-group";
 import { Eye, FilePenLine, Pencil } from "lucide-react";
 import { Link } from "react-router";
@@ -29,9 +32,7 @@ import { useReviewRun } from "./use-review-run";
 import type { SaveRange } from "./source-review";
 import { type Api, attribution, label, probability } from "./api";
 import type {
-	AnnotationEvent,
 	Cell,
-	History,
 	Label,
 	Labeler,
 	Mode,
@@ -528,64 +529,57 @@ function RuleDetails({
 		wantsRun && !loadedRun ? cell.run_id : undefined,
 	);
 	const { run, error: runError } = loadedRun ?? fetchedRun;
-	const [error, setError] = useState("");
-	const [history, setHistory] = useState<History[]>();
-	const [provider, setProvider] = useState<ProviderHistory>();
-	const [events, setEvents] = useState<{
-		events: AnnotationEvent[];
-		more: boolean;
-	}>();
 	const [eventPage, setEventPage] = useState(0);
-	useEffect(() => {
-		let active = true;
-		if (tab === "history") {
-			api
-				.json(
-					`/history?${new URLSearchParams({ project_id: String(trace.project_id), rule: cell.rule_path })}`,
-					historySchema,
-				)
-				.then((result) => {
-					if (active) setHistory(result);
-				})
-				.catch((error) => {
-					if (active) setError(error.message);
-				});
-		} else if (tab === "annotations") {
-			api
-				.json(
-					`/pairs/${cell.pair_id}/history?offset=${eventPage * 30}`,
-					annotationHistorySchema,
-				)
-				.then((result) => {
-					if (active) setEvents(result);
-				})
-				.catch((error) => {
-					if (active) setError(error.message);
-				});
-		} else if (tab === "provider") {
-			api
-				.json(`/runs/${cell.run_id}/provider-requests`, providerHistorySchema)
-				.then((result) => {
-					if (active) setProvider(result);
-				})
-				.catch((error) => {
-					if (active) setError(error.message);
-				});
-		}
-		return () => {
-			active = false;
-		};
-	}, [
-		api,
-		cell.run_id,
-		cell.rule_path,
-		cell.pair_id,
-		eventPage,
-		tab,
-		trace.project_id,
-	]);
+	const history = useQuery({
+		queryKey: ["rule-history", trace.project_id, cell.rule_path],
+		queryFn: ({ signal }) =>
+			api.json(
+				`/history?${new URLSearchParams({ project_id: String(trace.project_id), rule: cell.rule_path })}`,
+				historySchema,
+				"GET",
+				undefined,
+				signal,
+			),
+		enabled: tab === "history",
+	});
+	const annotationHistory = useQuery({
+		queryKey: [...annotationHistoryKey, cell.pair_id, eventPage],
+		queryFn: ({ signal }) =>
+			api.json(
+				`/pairs/${cell.pair_id}/history?offset=${eventPage * 30}`,
+				annotationHistorySchema,
+				"GET",
+				undefined,
+				signal,
+			),
+		enabled: tab === "annotations",
+	});
+	const providerHistory = useQuery({
+		queryKey: ["provider-history", cell.run_id],
+		queryFn: ({ signal }) =>
+			api.json(
+				`/runs/${cell.run_id}/provider-requests`,
+				providerHistorySchema,
+				"GET",
+				undefined,
+				signal,
+			),
+		enabled: tab === "provider",
+	});
+	const events = annotationHistory.data;
+	const provider = providerHistory.data;
+	const detailsError =
+		tab === "history"
+			? history.error
+			: tab === "annotations"
+				? annotationHistory.error
+				: tab === "provider"
+					? providerHistory.error
+					: undefined;
+	const [retryError, setRetryError] = useState("");
+	const error = retryError || detailsError?.message;
 
-	const otherVersions = history?.filter(
+	const otherVersions = history.data?.filter(
 		(item) => item.rule_hash !== cell.rule_hash,
 	);
 	return (
@@ -609,7 +603,7 @@ function RuleDetails({
 							api
 								.request(`/runs/${cell.run_id}/retry`, "POST")
 								.then(refresh)
-								.catch((error) => setError(error.message))
+								.catch((error) => setRetryError(error.message))
 						}
 					>
 						Retry
@@ -696,6 +690,7 @@ function RuleCard({
 	canAnnotate,
 	saveFile,
 	busy,
+	pendingAnnotation,
 	refresh,
 	loadedRun,
 }: {
@@ -706,9 +701,15 @@ function RuleCard({
 	canAnnotate: boolean;
 	saveFile: SetFileLabel;
 	busy: boolean;
+	pendingAnnotation?: AnnotationChange;
 	refresh: () => void;
 	loadedRun?: ReturnType<typeof useReviewRun>;
 }) {
+	const pending =
+		pendingAnnotation?.kind === "file" &&
+		pendingAnnotation.pairId === cell.pair_id
+			? pendingAnnotation.decision
+			: undefined;
 	const [tab, setTab] = useState<RuleDetail | "">(focused ? "definition" : "");
 	return (
 		<section className="review-rule">
@@ -740,6 +741,7 @@ function RuleCard({
 			{canAnnotate && (
 				<LabelButtons
 					active={cell.file_label}
+					pending={pending}
 					disabled={busy}
 					save={(decision) => saveFile(cell, decision)}
 				/>
@@ -747,6 +749,7 @@ function RuleCard({
 			<AnnotationVerdict
 				identity={cell.labeler_identity}
 				decision={cell.file_label}
+				pending={pending}
 				reserveSpace={canAnnotate}
 			/>
 			{canAnnotate && <FileFollowup cell={cell} save={saveFile} busy={busy} />}
@@ -776,6 +779,7 @@ export function ReviewPanel({
 	saveFile,
 	saveRange,
 	busy,
+	pendingAnnotation,
 	language,
 	onLanguage,
 	onMode,
@@ -794,6 +798,7 @@ export function ReviewPanel({
 	saveFile: SetFileLabel;
 	saveRange: SaveRange;
 	busy: boolean;
+	pendingAnnotation?: AnnotationChange;
 	language: Language;
 	onLanguage: (language: Language) => void;
 	onMode: (mode: ReviewMode) => void;
@@ -803,31 +808,26 @@ export function ReviewPanel({
 	navigationPending: boolean;
 	onAllRules: () => void;
 }) {
-	const [traceSource, setTraceSource] = useState<string>();
-	const [traceSourceError, setTraceSourceError] = useState("");
+	const traceSource = useQuery({
+		queryKey: ["trace-source", trace.id],
+		queryFn: ({ signal }) =>
+			api.json(
+				`/traces/${encodeURIComponent(trace.id)}/source`,
+				sourceSchema,
+				"GET",
+				undefined,
+				signal,
+			),
+		enabled: !cell,
+		staleTime: Infinity,
+	});
 	const loadedRun = useReviewRun(api, cell?.run_id);
-	const source = cell ? loadedRun.run?.source : traceSource;
-	const error = cell ? loadedRun.error : traceSourceError;
+	const source = cell ? loadedRun.run?.source : traceSource.data?.source;
+	const error = cell ? loadedRun.error : traceSource.error?.message;
 	const cells = useMemo(
 		() => (cell ? [cell] : trace.cells),
 		[cell, trace.cells],
 	);
-
-	useEffect(() => {
-		if (cell) return;
-		let active = true;
-		api
-			.json(`/traces/${encodeURIComponent(trace.id)}/source`, sourceSchema)
-			.then((result) => {
-				if (active) setTraceSource(result.source);
-			})
-			.catch((error) => {
-				if (active) setTraceSourceError(error.message);
-			});
-		return () => {
-			active = false;
-		};
-	}, [api, cell, trace.id]);
 
 	return (
 		<aside className="review-panel" aria-label="Review">
@@ -878,6 +878,7 @@ export function ReviewPanel({
 					save={saveRange}
 					canEdit={mode === "ranges"}
 					busy={busy}
+					pendingAnnotation={pendingAnnotation}
 				/>
 			)}
 			{mode === "ranges" &&
@@ -904,6 +905,7 @@ export function ReviewPanel({
 					canAnnotate={mode === "files"}
 					saveFile={saveFile}
 					busy={busy}
+					pendingAnnotation={pendingAnnotation}
 					refresh={refresh}
 					loadedRun={cell ? loadedRun : undefined}
 				/>
