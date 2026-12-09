@@ -319,18 +319,13 @@ impl Gateway {
         ids: &[String],
         expected_version: &str,
     ) -> anyhow::Result<Vec<LintResult>> {
-        let results: Vec<LintResult> = match self
+        let results: Vec<LintResult> = self
             .request(
                 self.http
                     .post(format!("{}/v1/lint/results", self.base_url))
                     .json(&json!({ "ids": ids })),
             )
-            .await
-        {
-            Ok(results) => results,
-            Err(error) if is_transient(&error) => return Ok(Vec::new()),
-            Err(error) => return Err(error),
-        };
+            .await?;
         ensure!(
             results.iter().map(|result| &result.id).eq(ids),
             "gateway returned the wrong lint job IDs"
@@ -342,7 +337,7 @@ impl Gateway {
     }
 }
 
-fn is_transient(error: &anyhow::Error) -> bool {
+pub(crate) fn is_transient(error: &anyhow::Error) -> bool {
     error.downcast_ref::<reqwest::Error>().is_some_and(|error| {
         error.is_connect()
             || error.is_timeout()

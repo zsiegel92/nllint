@@ -16,7 +16,7 @@ use crate::{
     files,
     gateway::{
         Gateway, GatewayRuleAnswer, LINT_STATUS_BATCH_SIZE, LintResult, LintStatus, RuleAnswer,
-        SyncState, VersionChanged,
+        SyncState, VersionChanged, is_transient,
     },
     hash,
     precondition::{CommandPrecondition, Precondition, PreconditionFailure},
@@ -334,20 +334,26 @@ impl Engine {
                     let context = Arc::clone(&context);
                     polls.spawn(async move {
                         let mut completed = Vec::new();
+                        let mut failed_jobs = 0;
+                        let mut poll_error = None;
                         for batch in ids.chunks(LINT_STATUS_BATCH_SIZE) {
-                            completed.extend(
-                                context.provider.lint_results(batch, &context.sync.version)
-                                    .await?
-                                    .into_iter()
-                                    .filter(|result| !matches!(result.status, LintStatus::Pending)),
-                            );
+                            match context.provider.lint_results(batch, &context.sync.version).await {
+                                Ok(results) => completed.extend(results.into_iter().filter(
+                                    |result| !matches!(result.status, LintStatus::Pending),
+                                )),
+                                Err(error) if is_transient(&error) => {
+                                    failed_jobs += batch.len();
+                                    poll_error.get_or_insert(error);
+                                }
+                                Err(error) => return Err(error).context("lint result poll failed"),
+                            }
                         }
-                        Ok::<_, anyhow::Error>(completed)
+                        Ok((completed, failed_jobs, poll_error))
                     });
                 }
                 result = polls.join_next(), if !polls.is_empty() => {
                     polling = 0;
-                    let completed = result.expect("bulk poll task")??;
+                    let (completed, failed_jobs, poll_error) = result.expect("bulk poll task")??;
                     let progressed = !completed.is_empty();
                     for result in completed {
                         match result.status {
@@ -367,6 +373,12 @@ impl Engine {
                         (poll_delay * 2).min(Duration::from_secs(5))
                     };
                     next_poll = Instant::now() + poll_delay;
+                    if let Some(error) = poll_error {
+                        eprintln!(
+                            "nllint: could not poll {failed_jobs} lint results ({error:#}); retrying in {:.1}s",
+                            poll_delay.as_secs_f64(),
+                        );
+                    }
                 }
             }
         }
@@ -524,7 +536,8 @@ async fn submit_file(
                 &requested,
                 &context.sync.version,
             )
-            .await?;
+            .await
+            .with_context(|| format!("lint submission failed for {display_path}"))?;
         (Some(submission.result), submission.new_rule_ids)
     };
     let ignored_lines = source
