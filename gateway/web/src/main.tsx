@@ -18,7 +18,7 @@ import { AgentRequestResults, useAgentRequest } from "./agentic";
 import { LabelerSettings } from "./labeler-settings";
 import { Keys, ModelSettings } from "./settings";
 import { TraceFilters, traceSearchQuery } from "./trace-filters";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { createRoot } from "react-dom/client";
 import { useQueryStates } from "nuqs";
@@ -418,10 +418,22 @@ function Workspace({
 	}>();
 	const [error, setError] = useState("");
 	const [busy, setBusy] = useState(false);
+	const [annotationBusy, setAnnotationBusy] = useState(false);
+	// Only a fetch started after the write can release the annotation controls.
+	const annotationRefresh = useRef<{ traceId: string } | undefined>(undefined);
 	const [reload, setReload] = useState(0);
 	const [reloadingTraces, setReloadingTraces] = useState(false);
 	const [fallbackTrace, setFallbackTrace] = useState<Trace>();
 	const refresh = useCallback(() => setReload((value) => value + 1), []);
+	const finishAnnotationRefresh = useCallback(
+		(request: { traceId: string } | undefined) => {
+			if (request && annotationRefresh.current === request) {
+				annotationRefresh.current = undefined;
+				setAnnotationBusy(false);
+			}
+		},
+		[],
+	);
 	const close = useCallback(() => {
 		void setQuery(closedReview);
 	}, [setQuery]);
@@ -490,6 +502,7 @@ function Workspace({
 		if (section !== "traces") return;
 		let mounted = true;
 		let timer: number;
+		const annotation = annotationRefresh.current;
 		function fetchData() {
 			api
 				.json(
@@ -502,6 +515,11 @@ function Workspace({
 					if (!mounted) return;
 					setTracePage({ ...next, path: traceRequest });
 					if (
+						annotation?.traceId !== selectedTrace ||
+						next.traces.some((trace) => trace.id === selectedTrace)
+					)
+						finishAnnotationRefresh(annotation);
+					if (
 						next.traces.some((trace) =>
 							trace.cells.some(
 								(cell) => !["ready", "failed"].includes(cell.stage),
@@ -512,7 +530,10 @@ function Workspace({
 					}
 				})
 				.catch((error) => {
-					if (mounted) setError(error.message);
+					if (mounted) {
+						setError(error.message);
+						finishAnnotationRefresh(annotation);
+					}
 				})
 				.finally(() => {
 					if (mounted) setReloadingTraces(false);
@@ -523,30 +544,43 @@ function Workspace({
 			mounted = false;
 			clearTimeout(timer);
 		};
-	}, [api, reload, section, traceRequest]);
+	}, [
+		api,
+		finishAnnotationRefresh,
+		reload,
+		section,
+		selectedTrace,
+		traceRequest,
+	]);
 
 	function changeMode(next: ReviewMode) {
 		void setQuery({ mode: next });
 	}
 
-	function saveRange(cell: Cell, range: Bounds, decision: Label) {
-		setBusy(true);
+	async function saveAnnotation(write: () => Promise<Response>) {
+		if (annotationBusy || !selectedTrace) return;
+		setAnnotationBusy(true);
 		setError("");
-		api
-			.range(cell.pair_id, range.start, range.end, decision)
-			.then(refresh)
-			.catch((error) => setError(error.message))
-			.finally(() => setBusy(false));
+		try {
+			await write();
+			annotationRefresh.current = { traceId: selectedTrace };
+			refresh();
+		} catch (error) {
+			setError((error as Error).message);
+			setAnnotationBusy(false);
+		}
+	}
+
+	function saveRange(cell: Cell, range: Bounds, decision: Label) {
+		void saveAnnotation(() =>
+			api.range(cell.pair_id, range.start, range.end, decision),
+		);
 	}
 
 	function saveFile(cell: Cell, decision: Label, rejectAll = false) {
-		setBusy(true);
-		setError("");
-		api
-			.file(cell.pair_id, cell.run_id, decision, rejectAll)
-			.then(refresh)
-			.catch((error) => setError(error.message))
-			.finally(() => setBusy(false));
+		void saveAnnotation(() =>
+			api.file(cell.pair_id, cell.run_id, decision, rejectAll),
+		);
 	}
 
 	function createProject(event: FormEvent) {
@@ -574,21 +608,35 @@ function Workspace({
 	useEffect(() => {
 		if (section !== "traces" || !selectedTrace || visibleTrace) return;
 		let active = true;
+		const annotation = annotationRefresh.current;
 		api
 			.json(
 				`/traces?${new URLSearchParams({ trace_id: selectedTrace })}`,
 				tracesSchema,
 			)
 			.then((result) => {
-				if (active) setFallbackTrace(result.traces[0]);
+				if (active) {
+					setFallbackTrace(result.traces[0]);
+					finishAnnotationRefresh(annotation);
+				}
 			})
 			.catch((error) => {
-				if (active) setError(error.message);
+				if (active) {
+					setError(error.message);
+					finishAnnotationRefresh(annotation);
+				}
 			});
 		return () => {
 			active = false;
 		};
-	}, [api, reload, section, selectedTrace, visibleTrace]);
+	}, [
+		api,
+		finishAnnotationRefresh,
+		reload,
+		section,
+		selectedTrace,
+		visibleTrace,
+	]);
 
 	const agentStatus = useAgentRequest(
 		api,
@@ -1336,7 +1384,7 @@ function Workspace({
 						refresh={refresh}
 						saveFile={saveFile}
 						saveRange={saveRange}
-						busy={busy}
+						busy={annotationBusy}
 						language={language ?? languageForPath(active.file_path)}
 						onLanguage={(syntax) => void setQuery({ syntax })}
 						onMode={changeMode}
