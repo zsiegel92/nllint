@@ -1187,6 +1187,9 @@ td
 	gap: 0.5rem;
 }
 .range-focus-navigation button {
+	display: inline-flex;
+	align-items: center;
+	gap: 0.1rem;
 	padding: 0.2rem 0.45rem;
 }
 

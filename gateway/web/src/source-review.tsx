@@ -1,5 +1,4 @@
 import { AgentTrajectoryButton } from "./agent-trajectory";
-import { agentRanges } from "./agentic";
 import {
 	useCallback,
 	useEffect,
@@ -15,6 +14,8 @@ import type { Language } from "./code";
 import { attribution, label, probability, rangeText } from "./api";
 import type { Identity, Cell, Label, Range } from "./api";
 import { rangeParam } from "./navigation";
+import { orderedRanges } from "./range-navigation";
+import type { Direction, RangeNavigation, RangeStep } from "./range-navigation";
 
 export type Bounds = Pick<Range, "start" | "end">;
 export type SaveRange = (cell: Cell, range: Bounds, decision: Label) => void;
@@ -100,25 +101,18 @@ type Marker = {
 type Hover = { key: string; offset: number; above: boolean };
 
 function layout(cells: Cell[], lineCount: number) {
-	const markers = cells
-		.flatMap((cell, index) =>
-			[...cell.ranges, ...agentRanges(cell)].map((range) => ({
-				cell,
-				range,
-				color: range.agent
-					? "var(--agent)"
-					: `hsl(${(index * 137.508 + 217) % 360} 61% 42%)`,
-				key: `${cell.run_id}:${rangeParam(range)}`,
-				lane: 0,
-			})),
-		)
-		.filter((marker) => marker.range.start <= lineCount)
-		.sort(
-			(a, b) =>
-				a.range.start - b.range.start ||
-				a.range.end - b.range.end ||
-				a.cell.run_id - b.cell.run_id,
-		);
+	const cellIndexes = new Map(cells.map((cell, index) => [cell.run_id, index]));
+	const markers = orderedRanges(cells)
+		.filter(({ range }) => range.start <= lineCount)
+		.map(({ cell, range }) => ({
+			cell,
+			range,
+			color: range.agent
+				? "var(--agent)"
+				: `hsl(${((cellIndexes.get(cell.run_id) ?? 0) * 137.508 + 217) % 360} 61% 42%)`,
+			key: `${cell.run_id}:${rangeParam(range)}`,
+			lane: 0,
+		}));
 	const ends: number[] = [];
 	for (const marker of markers) {
 		const free = ends.findIndex((end) => end < marker.range.start);
@@ -288,6 +282,35 @@ export function ReviewDecisions({
 	);
 }
 
+function RangeStepButton({
+	step,
+	direction,
+	busy,
+}: {
+	step: RangeStep;
+	direction: Direction;
+	busy: boolean;
+}) {
+	const previous = direction === -1;
+	const Arrow = previous ? ArrowLeft : ArrowRight;
+	const label = `${previous ? "Previous" : "Next"} ${step.scope}`;
+	const count = { range: 1, file: 2, page: 3 }[step.scope];
+	return (
+		<button
+			type="button"
+			aria-label={label}
+			title={label}
+			disabled={busy || !step.go}
+			onClick={step.go}
+		>
+			{Array.from({ length: count }, (_, index) => (
+				// biome-ignore lint/suspicious/noArrayIndexKey: The icons are identical and stateless.
+				<Arrow key={index} size={14} aria-hidden="true" />
+			))}
+		</button>
+	);
+}
+
 export function SourceReview({
 	title,
 	sourceText,
@@ -295,6 +318,8 @@ export function SourceReview({
 	focus,
 	region,
 	onFocus,
+	navigateRanges,
+	navigationPending = false,
 	language,
 	onLanguage,
 	save,
@@ -311,6 +336,8 @@ export function SourceReview({
 	focus?: string;
 	region?: Bounds;
 	onFocus?: (range: Range) => void;
+	navigateRanges?: (cell: Cell, range: Range) => RangeNavigation;
+	navigationPending?: boolean;
 	language: Language;
 	onLanguage: (language: Language) => void;
 	save?: SaveRange;
@@ -348,7 +375,7 @@ export function SourceReview({
 			: (markers.find(
 					({ range }) => range.model_decision === true || range.agent,
 				) ?? markers[0]);
-	const focusIndex = focused ? markers.indexOf(focused) : -1;
+	const navigation = focused && navigateRanges?.(focused.cell, focused.range);
 	const hovered =
 		!adding && hover
 			? markers.find((marker) => marker.key === hover.key)
@@ -400,11 +427,6 @@ export function SourceReview({
 	}, [scrollToRegion, scrollAtRegionOnOpen, collapsed]);
 
 	useEffect(() => () => window.clearTimeout(dismiss.current), []);
-
-	function step(direction: number) {
-		const next = markers[focusIndex + direction];
-		if (next && onFocus) onFocus(next.range);
-	}
 
 	function show(marker: Marker, target: HTMLElement, pointerY?: number) {
 		window.clearTimeout(dismiss.current);
@@ -488,7 +510,8 @@ export function SourceReview({
 							Math.abs(dx) > Math.abs(event.clientY - start.y) * 1.5
 						) {
 							if (onDecisionSwipe) onDecisionSwipe(dx > 0);
-							else step(dx > 0 ? -1 : 1);
+							else if (!navigationPending)
+								(dx > 0 ? navigation?.previous : navigation?.next)?.go?.();
 						}
 					}}
 				>
@@ -515,27 +538,24 @@ export function SourceReview({
 							save={(decision) => edit(focused.cell, focused.range, decision)}
 						/>
 					)}
-					{onFocus && markers.length > 1 && (
-						<div className="range-focus-navigation">
-							<button
-								type="button"
-								aria-label="Previous range"
-								disabled={focusIndex <= 0}
-								onClick={() => step(-1)}
-							>
-								<ArrowLeft size={14} />
-							</button>
+					{navigation && (
+						<div
+							className="range-focus-navigation"
+							aria-busy={navigationPending}
+						>
+							<RangeStepButton
+								step={navigation.previous}
+								direction={-1}
+								busy={navigationPending || busy}
+							/>
 							<small>
-								{focusIndex + 1} of {markers.length}
+								{navigation.position} of {navigation.total}
 							</small>
-							<button
-								type="button"
-								aria-label="Next range"
-								disabled={focusIndex + 1 === markers.length}
-								onClick={() => step(1)}
-							>
-								<ArrowRight size={14} />
-							</button>
+							<RangeStepButton
+								step={navigation.next}
+								direction={1}
+								busy={navigationPending || busy}
+							/>
 						</div>
 					)}
 					{focused && edit && (

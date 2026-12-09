@@ -13,6 +13,8 @@ import { CodeBlock, languageForPath, RuleDefinition } from "./code";
 import type { Language } from "./code";
 import { Disclosure } from "./disclosure";
 import { findRangesPath, rangeParam } from "./navigation";
+import { matchingReviewCells } from "./range-navigation";
+import type { RangeNavigation } from "./range-navigation";
 import { ReviewStages } from "./stage-selector";
 import { TraceSelectionToggle } from "./trace-selection";
 import { TooltipButton } from "./tooltip-button";
@@ -230,17 +232,10 @@ export function Matrix({
 	selectedRules: string[];
 }) {
 	const visibleTraces = traces
-		.map((trace) => {
-			const matching = new Set(trace.matching_run_ids);
-			return {
-				...trace,
-				cells: trace.cells.filter(
-					(cell) =>
-						matching.has(cell.run_id) &&
-						(!agentOnly || cell.agentic_labels.length > 0),
-				),
-			};
-		})
+		.map((trace) => ({
+			...trace,
+			cells: matchingReviewCells(trace, agentOnly),
+		}))
 		.filter((trace) => trace.cells.length > 0);
 	if (!visibleTraces.length)
 		return (
@@ -786,6 +781,8 @@ export function ReviewPanel({
 	onMode,
 	selectedRange,
 	onRange,
+	navigateRanges,
+	navigationPending,
 	onAllRules,
 }: {
 	api: Api;
@@ -802,6 +799,8 @@ export function ReviewPanel({
 	onMode: (mode: ReviewMode) => void;
 	selectedRange: string | null;
 	onRange: (range: Range) => void;
+	navigateRanges: (cell: Cell, range: Range) => RangeNavigation;
+	navigationPending: boolean;
 	onAllRules: () => void;
 }) {
 	const [traceSource, setTraceSource] = useState<string>();
@@ -874,6 +873,8 @@ export function ReviewPanel({
 						mode === "ranges" && cell ? (selectedRange ?? undefined) : undefined
 					}
 					onFocus={cell && mode === "ranges" ? onRange : undefined}
+					navigateRanges={mode === "ranges" ? navigateRanges : undefined}
+					navigationPending={navigationPending}
 					save={saveRange}
 					canEdit={mode === "ranges"}
 					busy={busy}

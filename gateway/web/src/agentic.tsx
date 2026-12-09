@@ -1,3 +1,4 @@
+import { agentRanges } from "./range-navigation";
 import { AgentTrajectoryButton } from "./agent-trajectory";
 import { agentRequestSchema } from "./api-schemas";
 import { useEffect, useState } from "react";
@@ -5,28 +6,6 @@ import { FilePenLine } from "lucide-react";
 import { Link } from "react-router";
 import { label, probability, rangeText, sourceName } from "./api";
 import type { AgentRequest, AgentRequestItem, Api, Cell, Range } from "./api";
-
-export function agentRanges(cell: Cell): Range[] {
-	return cell.agentic_labels.flatMap((agent) =>
-		agent.ranges.map((bounds) => {
-			const reviewed = cell.ranges.find(
-				(range) => range.start === bounds.start && range.end === bounds.end,
-			);
-			return {
-				...bounds,
-				candidate: false,
-				model_decision: null,
-				confidence: null,
-				annotation: reviewed?.annotation ?? null,
-				labeler_identity: reviewed?.labeler_identity ?? null,
-				agent: {
-					id: agent.labeler_id,
-					name: agent.labeler_identity.name ?? "Agent labeler",
-				},
-			};
-		}),
-	);
-}
 
 export function AgentResults({
 	cell,

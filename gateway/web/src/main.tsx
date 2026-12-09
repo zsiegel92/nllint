@@ -56,6 +56,12 @@ import type {
 import type { Section } from "./navigation";
 import { isLanguage, languageForPath } from "./code";
 import { Matrix, ReviewPanel } from "./review";
+import {
+	findFileRange,
+	findRangePage,
+	rangePosition,
+} from "./range-navigation";
+import type { Direction, RangeNavigation, RangeStep } from "./range-navigation";
 import { TableStages } from "./stage-selector";
 import { TooltipProvider } from "./tooltip-button";
 import { traceSelectionLimit } from "./trace-selection";
@@ -763,6 +769,87 @@ function Workspace({
 	const current = active?.cells.find((cell) => cell.run_id === query.run);
 	const language =
 		query.syntax && isLanguage(query.syntax) ? query.syntax : undefined;
+	const rangePageScope = JSON.stringify([
+		traceRequest,
+		section,
+		mode,
+		selectedTrace,
+		query.run,
+		query.range,
+		agentOnly,
+		browsingRequest,
+	]);
+	const [rangePageMove, setRangePageMove] = useState<{
+		scope: string;
+		direction: Direction;
+	}>();
+	const rangePagePending = rangePageMove?.scope === rangePageScope;
+
+	useEffect(() => {
+		if (!rangePageMove) return;
+		if (rangePageMove.scope !== rangePageScope) {
+			setRangePageMove(undefined);
+			return;
+		}
+		let active = true;
+		const { direction } = rangePageMove;
+
+		async function findPage() {
+			const request = JSON.parse(traceRequest);
+			const next = await findRangePage(
+				page,
+				direction,
+				agentOnly,
+				async (nextPage) => {
+					const payload = { ...request, offset: nextPage * pageSize };
+					const result = await api.json(
+						"/traces/search",
+						tracePageSchema,
+						"POST",
+						payload,
+					);
+					if (active) return { ...result, path: JSON.stringify(payload) };
+				},
+			);
+			if (!active) return;
+			if (next) {
+				const { target } = next;
+				setTracePage(next.result);
+				await setQuery({
+					page: next.page,
+					reviewTrace: target.trace.id,
+					run: target.cell.run_id,
+					range: rangeParam(target.range),
+					syntax: null,
+				});
+				return;
+			}
+			setError(
+				direction === 1
+					? "No ranges on later pages."
+					: "No ranges on earlier pages.",
+			);
+		}
+
+		void findPage()
+			.catch((error: Error) => {
+				if (active) setError(error.message);
+			})
+			.finally(() => {
+				if (active) setRangePageMove(undefined);
+			});
+		return () => {
+			active = false;
+		};
+	}, [
+		agentOnly,
+		api,
+		page,
+		rangePageMove,
+		rangePageScope,
+		setQuery,
+		traceRequest,
+	]);
 	const open = (
 		trace: Trace,
 		cell: Cell | undefined,
@@ -777,6 +864,50 @@ function Workspace({
 			syntax: selectedTrace === trace.id ? query.syntax : null,
 		});
 	};
+
+	function navigateRanges(
+		trace: Trace,
+		cell: Cell,
+		range: Range,
+	): RangeNavigation {
+		const { ranges, index } = rangePosition(trace, cell, range, agentOnly);
+		function step(direction: Direction): RangeStep {
+			const nearby = ranges[index + direction];
+			if (nearby)
+				return {
+					scope: "range",
+					go: () => open(trace, nearby.cell, "ranges", nearby.range),
+				};
+			const file = browsingRequest
+				? undefined
+				: findFileRange(traces, direction, agentOnly, trace.id);
+			if (file)
+				return {
+					scope: "file",
+					go: () => open(file.trace, file.cell, "ranges", file.range),
+				};
+			const canPaginate =
+				!traceId &&
+				!browsingRequest &&
+				data &&
+				(direction === -1 ? page > 0 : data.more);
+			return {
+				scope: "page",
+				go: canPaginate
+					? () => {
+							setError("");
+							setRangePageMove({ scope: rangePageScope, direction });
+						}
+					: undefined,
+			};
+		}
+		return {
+			previous: step(-1),
+			next: step(1),
+			position: index + 1,
+			total: ranges.length,
+		};
+	}
 	return (
 		<>
 			<header className="topbar">
@@ -1390,6 +1521,10 @@ function Workspace({
 						onMode={changeMode}
 						selectedRange={query.range}
 						onRange={(range) => void setQuery({ range: rangeParam(range) })}
+						navigateRanges={(cell, range) =>
+							navigateRanges(active, cell, range)
+						}
+						navigationPending={rangePagePending}
 						onAllRules={() => open(active, undefined, mode)}
 					/>
 				)}
