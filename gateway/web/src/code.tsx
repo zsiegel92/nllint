@@ -1,5 +1,5 @@
 import { useMemo, useRef, useState } from "react";
-import type { ReactNode } from "react";
+import type { ComponentProps, ReactNode } from "react";
 import { Pencil } from "lucide-react";
 import { createLowlight } from "lowlight";
 import bash from "highlight.js/lib/languages/bash";
@@ -89,16 +89,12 @@ export function languageForPath(path: string): Language {
 		: "markdown";
 }
 
-export function SourceHeader({
-	filename,
+function SyntaxEditor({
 	language,
 	onLanguage,
-	children,
 }: {
-	filename: string;
 	language: Language;
 	onLanguage: (language: Language) => void;
-	children?: ReactNode;
 }) {
 	const [editing, setEditing] = useState(false);
 	const trigger = useRef<HTMLButtonElement>(null);
@@ -107,47 +103,86 @@ export function SourceHeader({
 		requestAnimationFrame(() => trigger.current?.focus());
 	}
 	return (
-		<div className="source-tools">
-			<h3>{filename}</h3>
-			<div className="source-header-actions">
-				{children}
-				{editing ? (
-					<select
-						// biome-ignore lint/a11y/noAutofocus: Focus moves to this control after the user opens the editor.
-						autoFocus
-						aria-label="Syntax language"
-						value={language}
-						onBlur={() => setEditing(false)}
-						onKeyDown={(event) => {
-							if (event.key === "Escape") {
-								event.stopPropagation();
-								closeEditor();
-							}
-						}}
-						onChange={(event) => {
-							if (isLanguage(event.target.value))
-								onLanguage(event.target.value);
+		<div className="syntax-tools">
+			{editing ? (
+				<select
+					// biome-ignore lint/a11y/noAutofocus: Focus moves to this control after the user opens the editor.
+					autoFocus
+					aria-label="Syntax language"
+					value={language}
+					onBlur={() => setEditing(false)}
+					onKeyDown={(event) => {
+						if (event.key === "Escape") {
+							event.stopPropagation();
 							closeEditor();
-						}}
-					>
-						{Object.entries(labels).map(([value, title]) => (
-							<option key={value} value={value}>
-								{title}
-							</option>
-						))}
-					</select>
-				) : (
-					<button
-						ref={trigger}
-						type="button"
-						className="syntax-edit"
-						aria-label={`Change syntax language, currently ${labels[language]}`}
-						onClick={() => setEditing(true)}
-					>
-						{labels[language]} <Pencil size={13} aria-hidden="true" />
-					</button>
-				)}
+						}
+					}}
+					onChange={(event) => {
+						if (isLanguage(event.target.value)) onLanguage(event.target.value);
+						closeEditor();
+					}}
+				>
+					{Object.entries(labels).map(([value, title]) => (
+						<option key={value} value={value}>
+							{title}
+						</option>
+					))}
+				</select>
+			) : (
+				<button
+					ref={trigger}
+					type="button"
+					className="syntax-edit"
+					aria-label={`Change syntax language, currently ${labels[language]}`}
+					onClick={() => setEditing(true)}
+				>
+					{labels[language]} <Pencil size={13} aria-hidden="true" />
+				</button>
+			)}
+		</div>
+	);
+}
+
+export function HighlightedSource({
+	language,
+	onLanguage,
+	lines,
+	firstLine,
+	lastLine,
+	renderLine,
+	viewport,
+	children,
+}: {
+	language: Language;
+	onLanguage: (language: Language) => void;
+	lines: HighlightedLine[];
+	firstLine: number;
+	lastLine: number;
+	renderLine: (line: number, code: ReactNode) => ReactNode;
+	viewport: ComponentProps<"div">;
+	children?: ReactNode;
+}) {
+	return (
+		<div className="highlighted-source">
+			<div {...viewport}>
+				<div className="source-sheet">
+					<div className="source-code">
+						{lines
+							.slice(firstLine - 1, lastLine)
+							.map((tokens, index) =>
+								renderLine(
+									firstLine + index,
+									<code className="syntax-code">
+										{tokens.length ? <CodeTokens line={tokens} /> : " "}
+									</code>,
+								),
+							)}
+					</div>
+					{children}
+				</div>
+				{lines.length === 0 && <p className="muted">This file is empty.</p>}
 			</div>
+			<SyntaxEditor language={language} onLanguage={onLanguage} />
 		</div>
 	);
 }

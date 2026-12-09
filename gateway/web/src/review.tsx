@@ -727,17 +727,6 @@ function RuleCard({
 						<small>File-level check</small>
 						<FileVerdict cell={cell} />
 					</span>
-					<AnnotationVerdict
-						identity={cell.labeler_identity}
-						decision={cell.file_label}
-					/>
-					{canAnnotate && (
-						<LabelButtons
-							active={cell.file_label}
-							disabled={busy}
-							save={(decision) => saveFile(cell, decision)}
-						/>
-					)}
 				</div>
 				<ToggleGroup.Root
 					className="rule-detail-pills"
@@ -753,6 +742,18 @@ function RuleCard({
 					))}
 				</ToggleGroup.Root>
 			</div>
+			{canAnnotate && (
+				<LabelButtons
+					active={cell.file_label}
+					disabled={busy}
+					save={(decision) => saveFile(cell, decision)}
+				/>
+			)}
+			<AnnotationVerdict
+				identity={cell.labeler_identity}
+				decision={cell.file_label}
+				reserveSpace={canAnnotate}
+			/>
 			{canAnnotate && <FileFollowup cell={cell} save={saveFile} busy={busy} />}
 			<AgentResults cell={cell} />
 			{tab && (
@@ -831,7 +832,7 @@ export function ReviewPanel({
 
 	return (
 		<aside className="review-panel" aria-label="Review">
-			<div className="panel-heading">
+			<div className="panel-heading review-title">
 				<div>
 					<small>{trace.project}</small>
 					<h2>{trace.file_path}</h2>
@@ -839,7 +840,7 @@ export function ReviewPanel({
 				</div>
 				<button
 					type="button"
-					className="close"
+					className="review-close"
 					aria-label="Close review"
 					onClick={close}
 				>

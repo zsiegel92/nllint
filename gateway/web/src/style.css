@@ -367,7 +367,13 @@ thead th {
 .panel-heading small {
 	overflow-wrap: anywhere;
 }
-.close {
+.review-title {
+	padding-inline-end: 2.25rem;
+}
+.review-close {
+	position: absolute;
+	top: 0.45rem;
+	right: 0.45rem;
 	font-size: 1.2rem;
 	line-height: 1.1;
 	padding: 0.3rem 0.5rem;
@@ -714,13 +720,22 @@ thead th {
 	display: flex;
 	align-items: center;
 }
-.source-header-actions {
-	display: flex;
-	align-items: center;
-	gap: 0.4rem;
-	margin-left: auto;
+.highlighted-source {
+	position: relative;
 }
-.source-header-actions select,
+.syntax-tools {
+	position: absolute;
+	z-index: 2;
+	top: 0.3rem;
+	right: 0.75rem;
+}
+@media (hover: hover) {
+	.highlighted-source:not(:hover, :focus-within) .syntax-tools {
+		opacity: 0;
+		pointer-events: none;
+	}
+}
+.syntax-tools select,
 .syntax-edit {
 	padding: 0.2rem 0.4rem;
 	font-size: 0.82rem;
@@ -729,7 +744,6 @@ thead th {
 	display: inline-flex;
 	align-items: center;
 	gap: 0.3rem;
-	border-color: transparent;
 	color: var(--muted);
 }
 .code-block {
@@ -1604,6 +1618,13 @@ td
 }
 .annotation-verdict > span {
 	overflow-wrap: anywhere;
+}
+.label-buttons button[data-unavailable="true"],
+.annotation-verdict[data-unavailable="true"] {
+	visibility: hidden;
+}
+.review-rule > .label-buttons {
+	margin-block: 0.35rem;
 }
 .stage-range > .annotation-verdict {
 	margin-top: 0.3rem;

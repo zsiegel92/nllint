@@ -220,8 +220,7 @@ export class NLLintManager implements vscode.Disposable {
 						| "remainingChecks"
 						| "waiting"
 						| "submitting"
-						| "gatewayPending"
-						| "polling",
+						| "gatewayPending",
 				) => progress.reduce((total, state) => total + state[key], 0);
 				const files = sum("remainingFiles");
 				const checks = sum("remainingChecks");
@@ -229,7 +228,7 @@ export class NLLintManager implements vscode.Disposable {
 				this.status.tooltip = [
 					"Each check applies one rule to one file.",
 					`Client: ${sum("waiting")} waiting, ${sum("submitting")} preparing or sending`,
-					`Gateway: ${sum("gatewayPending")} pending, ${sum("polling")} in current poll round`,
+					`Gateway: polling for ${sum("gatewayPending")} results`,
 					...(progress.length < running.length
 						? ["Some active projects have yet to report counts."]
 						: []),

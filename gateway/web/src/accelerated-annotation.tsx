@@ -325,7 +325,7 @@ function AnnotationQueue({
 				ref={actions}
 				tabIndex={-1}
 				role="group"
-				aria-label="Annotate or skip"
+				aria-label="Save an annotation or skip"
 				onKeyDown={(event) => {
 					if (
 						event.altKey ||
@@ -349,10 +349,20 @@ function AnnotationQueue({
 					aria-keyshortcuts="ArrowLeft"
 					onClick={() => void save(false)}
 				>
-					← No violation
+					Mark as no violation
 				</button>
 				<button
 					type="button"
+					className="primary"
+					disabled={busy || !run}
+					aria-keyshortcuts="ArrowRight"
+					onClick={() => void save(true)}
+				>
+					Mark as violation
+				</button>
+				<button
+					type="button"
+					className="quiet"
 					disabled={busy || !candidate}
 					onClick={() => {
 						if (!candidate) return;
@@ -362,16 +372,7 @@ function AnnotationQueue({
 						);
 					}}
 				>
-					Skip
-				</button>
-				<button
-					type="button"
-					className="primary"
-					disabled={busy || !run}
-					aria-keyshortcuts="ArrowRight"
-					onClick={() => void save(true)}
-				>
-					Violates →
+					Skip candidate
 				</button>
 			</div>
 		</section>

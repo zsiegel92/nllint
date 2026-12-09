@@ -269,17 +269,23 @@ async fn run_once(
             last_sent = Some(progress);
         }
         let now = tokio::time::Instant::now();
-        if now >= next_log && last_logged != Some(progress) {
-            last_logged = Some(progress);
+        let displayed = (
+            progress.completed,
+            progress.total,
+            progress.waiting,
+            progress.submitting,
+            progress.gateway_pending,
+        );
+        if now >= next_log && last_logged != Some(displayed) {
+            last_logged = Some(displayed);
             next_log = now + Duration::from_secs(5);
             eprintln!(
-                "Check {sequence} · {}/{} files checked · client: {} waiting, {} preparing/sending · gateway: {} pending, {} in poll round",
+                "Check {sequence} · {}/{} files checked · client: {} waiting, {} preparing/sending · gateway: polling for {} results",
                 progress.completed,
                 progress.total,
                 progress.waiting,
                 progress.submitting,
                 progress.gateway_pending,
-                progress.polling,
             );
         }
         Ok(())
