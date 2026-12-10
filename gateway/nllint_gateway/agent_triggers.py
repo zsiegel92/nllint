@@ -1,65 +1,33 @@
 """Ranked, tenant-scoped escalation policies for hosted review."""
 
 from hashlib import sha256
-from typing import Annotated
 
 from fastapi import APIRouter, HTTPException, Query, Request
-from pydantic import Field, TypeAdapter
+from pydantic import TypeAdapter
 
 from . import agent_queue, agentic
 from .contracts import LineRange, Strict
 from .db import Connection
-from .services import Principal, ReviewServices, principal_for, request_db, services_for
+from .services import Principal, ReviewServices, principal_for, services_for
+from .trigger_policy import STORED_TRIGGERS, AgentTrigger, Trigger, ordered_triggers
 
 router = APIRouter()
-RulePath = Annotated[str, Field(min_length=1)]
-
-
-class Trigger(Strict):
-    enabled: bool = False
-    threshold: float = Field(default=0, ge=0, le=1, allow_inf_nan=False)
-    all_except: bool = False
-    rules: list[RulePath] = Field(default_factory=list[RulePath])
-
-    def applies(self, path: str) -> bool:
-        return self.enabled and ((path in self.rules) != self.all_except)
-
-    def overlaps(self, other: "Trigger") -> bool:
-        if self.all_except and other.all_except:
-            return True
-        included, second = (other, self) if self.all_except else (self, other)
-        return any(second.applies(path) for path in included.rules)
-
-
-class Triggers(Strict):
-    file: Trigger = Field(default_factory=Trigger)
-    instance: Trigger = Field(default_factory=Trigger)
-
-
-class RankedAgent(Triggers):
-    labeler_id: int = Field(ge=1)
 
 
 class TriggerPlan(Strict):
     revision: str
-    agents: list[RankedAgent]
+    triggers: list[AgentTrigger]
 
 
 async def read_plan(conn: Connection, *, lock: bool = False) -> TriggerPlan:
     rows = await conn.fetch(
         """SELECT id,triggers::text FROM agentic_labelers WHERE deleted_at IS NULL
-           ORDER BY trigger_rank NULLS LAST,id"""
+           ORDER BY id"""
         + (" FOR UPDATE" if lock else "")
     )
-    agents = [
-        RankedAgent(
-            labeler_id=row["id"],
-            **Triggers.model_validate_json(row["triggers"]).model_dump(),
-        )
-        for row in rows
-    ]
-    revision = sha256(TypeAdapter(list[RankedAgent]).dump_json(agents)).hexdigest()
-    return TriggerPlan(revision=revision, agents=agents)
+    triggers = ordered_triggers(rows)
+    revision = sha256(TypeAdapter(list[AgentTrigger]).dump_json(triggers)).hexdigest()
+    return TriggerPlan(revision=revision, triggers=triggers)
 
 
 async def get_plan(actor: Principal, services: ReviewServices):
@@ -72,46 +40,42 @@ async def get_triggers(request: Request):
     return await get_plan(principal_for(request), services_for(request.app))
 
 
-def validate_order(agents: list[RankedAgent]) -> None:
-    for kind in ("file", "instance"):
-        earlier: list[Trigger] = []
-        for agent in agents:
-            trigger = agent.file if kind == "file" else agent.instance
-            if not trigger.enabled:
-                continue
-            if any(
-                t.threshold >= trigger.threshold and t.overlaps(trigger)
-                for t in earlier
-            ):
-                raise HTTPException(
-                    422,
-                    f"Higher-ranked agents need a lower {kind} threshold wherever enabled rule scopes overlap.",
-                )
-            earlier.append(trigger)
-
-
 async def replace_plan(plan: TriggerPlan, actor: Principal, services: ReviewServices):
     async with services.db.tenant(actor.user_id) as conn:
-        # Serialize reorders before taking row locks in the current rank order.
         _ = await conn.execute(
             "SELECT pg_advisory_xact_lock(hashtextextended($1, 160310))",
             str(actor.user_id),
         )
         current = await read_plan(conn, lock=True)
-        if current.revision != plan.revision or sorted(
-            a.labeler_id for a in current.agents
-        ) != sorted(a.labeler_id for a in plan.agents):
+        if current.revision != plan.revision:
             raise HTTPException(
                 409, "Agent settings changed. Reload the trigger plan before saving."
             )
-        validate_order(plan.agents)
-        await conn.executemany(
-            "UPDATE agentic_labelers SET trigger_rank=$2,triggers=$3::jsonb WHERE id=$1",
-            [
-                (a.labeler_id, i, a.model_dump_json(exclude={"labeler_id"}))
-                for i, a in enumerate(plan.agents)
-            ],
-        )
+        by_agent: dict[int, list[Trigger]] = {}
+        for i, trigger in enumerate(plan.triggers):
+            if any(
+                other.kind == trigger.kind
+                and other.threshold == trigger.threshold
+                and other.labeler_id != trigger.labeler_id
+                and other.overlaps(trigger)
+                for other in plan.triggers[:i]
+            ):
+                raise HTTPException(
+                    422,
+                    f"Choose different {trigger.kind} thresholds for agents with overlapping rule scopes.",
+                )
+            by_agent.setdefault(trigger.labeler_id, []).append(trigger)
+        # Include agents whose last trigger was removed.
+        for trigger in current.triggers:
+            _ = by_agent.setdefault(trigger.labeler_id, [])
+        for agent_id, policy in by_agent.items():
+            updated = await conn.execute(
+                "UPDATE agentic_labelers SET triggers=$2::jsonb WHERE id=$1 AND deleted_at IS NULL",
+                agent_id,
+                STORED_TRIGGERS.dump_json(policy).decode(),
+            )
+            if updated == "UPDATE 0":
+                raise HTTPException(422, f"Unknown hosted agent {agent_id}.")
         return await read_plan(conn)
 
 
@@ -122,7 +86,15 @@ async def put_triggers(body: TriggerPlan, request: Request):
 
 @router.get("/agent-triggers/rules")
 async def rule_paths(request: Request, search: str = Query("", max_length=200)):
-    async with request_db(request, readonly=True) as conn:
+    return await find_rule_paths(
+        principal_for(request), services_for(request.app), search
+    )
+
+
+async def find_rule_paths(
+    actor: Principal, services: ReviewServices, search: str
+) -> list[str]:
+    async with services.db.tenant(actor.user_id, readonly=True) as conn:
         rows = await conn.fetch(
             """SELECT DISTINCT rule_path FROM file_rules WHERE strpos(lower(rule_path),lower($1))>0
                ORDER BY rule_path LIMIT 100""",
@@ -131,14 +103,15 @@ async def rule_paths(request: Request, search: str = Query("", max_length=200)):
     return [row["rule_path"] for row in rows]
 
 
-async def schedule_trigger(conn: Connection, run_id: int):
+async def schedule_trigger(
+    conn: Connection, run_id: int, *, awaiting_candidates: bool = False
+):
     # advance() holds the run lock. A reopened run keeps its original automatic request.
     agents = await conn.fetch(
         """SELECT id,triggers::text FROM agentic_labelers
-           WHERE deleted_at IS NULL AND (triggers @> '{"file":{"enabled":true}}'
-             OR triggers @> '{"instance":{"enabled":true}}')
+           WHERE deleted_at IS NULL AND triggers <> '[]'::jsonb
            AND NOT EXISTS (SELECT 1 FROM agent_requests WHERE trigger_run_id=$1)
-           ORDER BY trigger_rank NULLS LAST,id""",
+           ORDER BY id FOR SHARE""",
         run_id,
     )
     if not agents:
@@ -152,27 +125,44 @@ async def schedule_trigger(conn: Connection, run_id: int):
     if not questions:
         return
     run = questions[0]
-    for row in agents:
-        policy = Triggers.model_validate_json(row["triggers"])
-        candidates = None
-        if not (
-            policy.file.applies(run["rule_path"])
-            and any(
-                q["stage"] == "file" and q["confidence"] < policy.file.threshold
-                for q in questions
-            )
+    applicable = [
+        t
+        for t in ordered_triggers(agents)
+        if t.threshold > 0 and t.applies(run["rule_path"])
+    ]
+    file_score = next(
+        (q["confidence"] for q in questions if q["stage"] == "file"), None
+    )
+    file_agents = {
+        t.labeler_id
+        for t in applicable
+        if t.kind == "file" and file_score is not None and file_score < t.threshold
+    }
+    instances = [q for q in questions if q["stage"] == "adjudication"]
+    for trigger in applicable:
+        if trigger.kind == "file" and (
+            file_score is None or file_score >= trigger.threshold
         ):
-            if not policy.instance.applies(run["rule_path"]):
+            continue
+        candidates = None
+        if trigger.kind == "instance":
+            if awaiting_candidates:
+                # This trigger could still take precedence over later file triggers.
+                return
+            if not any(q["confidence"] < trigger.threshold for q in instances):
                 continue
-            candidates = [
-                LineRange(start=q["start_line"], end=q["end_line"])
-                for q in questions
-                if q["stage"] == "adjudication"
-                and q["confidence"] < policy.instance.threshold
-            ]
-            if not candidates:
-                continue
-        labeler = await agentic.get_labeler(conn, row["id"])
+            if trigger.labeler_id not in file_agents:
+                threshold = max(
+                    t.threshold
+                    for t in applicable
+                    if t.kind == "instance" and t.labeler_id == trigger.labeler_id
+                )
+                candidates = [
+                    LineRange(start=q["start_line"], end=q["end_line"])
+                    for q in instances
+                    if q["confidence"] < threshold
+                ]
+        labeler = await agentic.get_labeler(conn, trigger.labeler_id)
         _ = await agent_queue.enqueue(
             conn,
             labeler.model_copy(update={"harness_version": agentic.HARNESS_VERSION}),

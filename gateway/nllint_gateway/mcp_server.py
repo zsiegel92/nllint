@@ -230,15 +230,23 @@ def make_mcp(services: review.ReviewServices):
 
     @mcp.tool()
     async def list_agent_triggers(ctx: McpContext) -> agent_triggers.TriggerPlan:
-        """Read automatic file and instance review triggers, most intelligent agent first."""
+        """Read the saved trigger plan and revision, lowest confidence threshold first. Use list_labelers for agent IDs."""
         return await agent_triggers.get_plan(principal(ctx), services)
+
+    @mcp.tool()
+    async def search_trigger_rules(
+        ctx: McpContext, search: Annotated[str, Field(max_length=200)] = ""
+    ) -> list[str]:
+        """Find rule paths for automatic triggers by substring. Returns up to 100 paths."""
+        return await agent_triggers.find_rule_paths(principal(ctx), services, search)
 
     @mcp.tool()
     async def configure_agent_triggers(
         plan: agent_triggers.TriggerPlan, ctx: McpContext
     ) -> agent_triggers.TriggerPlan:
-        """Replace the ordered plan using its current revision. Rules are exact rule paths.
-        Enabled overlapping scopes need strictly increasing thresholds down the list."""
+        """Save the complete trigger list with its current revision. Add, edit, or remove entries.
+        Use labeler_id from list_labelers and exact paths from search_trigger_rules. The lowest
+        matching threshold wins. Omit a trigger to delete it. A stale revision requires a fresh read."""
         return await agent_triggers.replace_plan(plan, principal(ctx), services)
 
     @mcp.tool()

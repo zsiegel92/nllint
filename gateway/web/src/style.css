@@ -1706,7 +1706,7 @@ td
 .agent-sample input[type="number"] {
 	width: 5rem;
 }
-.sample-choices {
+.radio-choices {
 	display: flex;
 	flex-wrap: wrap;
 	align-items: center;
@@ -1717,34 +1717,39 @@ td
 	margin: 0;
 	padding: 0;
 }
-.sample-choices legend {
+.radio-choices legend {
 	margin-bottom: 0.25rem;
 	padding: 0;
 	color: var(--muted);
 	font-size: 0.84rem;
 	font-weight: 650;
 }
-:is(.sample-choices > label, .sample-limit) {
+:is(.radio-choices > label, .sample-limit) {
 	padding: 0.35rem 0.45rem;
 	border: 1px solid var(--line);
 	border-radius: 6px;
 	background: var(--panel);
 }
-.sample-choices label {
+.radio-choices > label {
+	display: inline-flex;
+	align-items: center;
+	gap: 0.4rem;
+}
+.radio-choices label {
 	cursor: pointer;
 }
-:is(.sample-choices > label, .sample-limit):has(input[type="radio"]:checked) {
+:is(.radio-choices > label, .sample-limit):has(input[type="radio"]:checked) {
 	border-color: var(--brand);
 	background: var(--surface-blue);
 	color: var(--brand);
 }
-:is(.sample-choices > label, .sample-limit):has(
+:is(.radio-choices > label, .sample-limit):has(
 	input[type="radio"]:focus-visible
 ) {
 	outline: 2px solid var(--brand);
 	outline-offset: 2px;
 }
-.sample-choices input[type="radio"] {
+.radio-choices input[type="radio"] {
 	margin: 0;
 }
 .sample-limit {
@@ -2064,7 +2069,6 @@ td
 	min-width: 0;
 }
 .trigger-toolbar,
-.trigger-fields,
 .trigger-tabs,
 .trigger-page li > header {
 	display: flex;
@@ -2121,11 +2125,46 @@ td
 .trigger-page h2 {
 	margin: 0;
 }
-.trigger-fields {
-	margin: 1rem 0;
+.confidence-threshold {
+	display: flex;
+	align-items: center;
+	flex-wrap: wrap;
+	gap: 0.5rem;
+	margin: 0.85rem 0;
+	color: var(--muted);
 }
-.trigger-fields input[type="number"] {
+.confidence-threshold label,
+.confidence-threshold > span {
+	font-size: 0.9rem;
+	font-weight: 650;
+}
+.confidence-threshold input,
+.threshold-value {
+	font-size: 1.3rem;
+	font-weight: 700;
+	font-variant-numeric: tabular-nums;
+}
+.confidence-threshold input {
 	width: 8rem;
+}
+.threshold-value,
+.threshold-info {
+	display: inline-flex;
+	align-items: center;
+	gap: 0.5rem;
+	color: var(--brand);
+}
+.threshold-value {
+	background: var(--surface-blue);
+}
+.threshold-info {
+	padding: 0.35rem;
+}
+.threshold-help {
+	white-space: normal;
+}
+.threshold-help p {
+	margin: 0.45rem 0 0;
 }
 .trigger-scope {
 	border-left: 0.3rem solid #348459;
@@ -2147,6 +2186,6 @@ td
 	background: #f2d1ce;
 	color: #662d2a;
 }
-.trigger-scope .select-column {
+.trigger-scope .select-table {
 	margin-top: 0.6rem;
 }

@@ -10,6 +10,8 @@ export function useReviewRun(api: Api, runId: number | undefined) {
 			api.json(`/runs/${runId}`, runSchema, "GET", undefined, signal),
 		enabled: runId !== undefined,
 		staleTime: 30_000,
+		refetchInterval: (query) =>
+			query.state.data?.automatic_review?.status === "pending" ? 2500 : false,
 	});
 
 	return { run: data, error: error?.message };

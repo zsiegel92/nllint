@@ -23,6 +23,7 @@ from .auth import Principal, operator
 from .contracts import BotIdentity, LineRange, Strict, source_lines
 from .db import Connection
 from .services import ReviewServices, principal_for, services_for
+from .trigger_policy import ordered_triggers
 
 router = APIRouter(prefix="/api", dependencies=[Depends(operator)])
 HARNESS_VERSION = "4"
@@ -73,13 +74,17 @@ class Labeling(Strict):
     labeler_id: int = Field(ge=1)
 
 
-class AgentOutput(Strict):
+class ReviewOutput(Strict):
     confidence: float | None = Field(
         default=None,
         ge=0,
         le=1,
         description="Estimated probability that the verdict and ranges are correct.",
     )
+    ranges: list[LineRange]
+
+
+class AgentOutput(ReviewOutput):
     ranges: list[LineRange] = Field(max_length=200)
 
 
@@ -132,14 +137,15 @@ async def labelers(request: Request):
 
 async def list_labelers(principal: Principal, services: ReviewServices):
     async with services.db.tenant(principal.user_id, readonly=True) as conn:
-        return [
-            dict(row)
-            for row in await conn.fetch(
-                """SELECT id,name,model,max_tool_calls,instructions,configured_via,reasoning_effort,built_in
-                FROM agentic_labelers WHERE deleted_at IS NULL
-                ORDER BY trigger_rank NULLS LAST,id"""
-            )
-        ]
+        rows = await conn.fetch(
+            """SELECT id,name,model,max_tool_calls,instructions,configured_via,reasoning_effort,built_in,triggers::text
+            FROM agentic_labelers WHERE deleted_at IS NULL ORDER BY id"""
+        )
+        ranks = dict.fromkeys(t.labeler_id for t in ordered_triggers(rows))
+        agents = {row["id"]: dict(row) for row in rows}
+        for agent in agents.values():
+            del agent["triggers"]
+        return [agents[id_] for id_ in dict.fromkeys([*ranks, *agents])]
 
 
 @router.post("/agentic-labelers", status_code=201)
@@ -469,17 +475,17 @@ async def run_agent(
     )
     instrumentation = services.providers.agent_instrumentation
 
-    def adjudicate(decisions: list[bool]) -> AgentOutput:
+    def adjudicate(decisions: list[bool]) -> ReviewOutput:
         """Give one yes/no violation decision for each candidate, in input order."""
         if candidates is None or len(decisions) != len(candidates):
             raise ModelRetry("Return one boolean per supplied candidate, in order.")
-        return AgentOutput(
+        return ReviewOutput(
             ranges=[
                 r for r, accepted in zip(candidates, decisions, strict=True) if accepted
             ]
         )
 
-    agent: Agent[None, AgentOutput] = Agent(
+    agent: Agent[None, ReviewOutput] = Agent(
         model,
         name="hosted-reviewer",
         capabilities=[Instrumentation(settings=instrumentation)]
@@ -545,7 +551,7 @@ async def run_agent(
     lines = source_lines(target["source"])
 
     @agent.output_validator
-    def validate_ranges(output: AgentOutput):
+    def validate_ranges(output: ReviewOutput):
         if candidates is not None:
             return output
         output.ranges.sort(key=lambda region: (region.start, region.end))

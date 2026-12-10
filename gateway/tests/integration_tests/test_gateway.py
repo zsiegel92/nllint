@@ -1460,6 +1460,7 @@ class GatewayTest(unittest.TestCase):
                 self.assertEqual(status["counts"]["completed"], 2)
 
             self.check_accelerated_annotation(client, key, replacement["id"], mcp_tool)
+            self.check_agent_triggers(client, key, mcp_tool)
             self.login(client, other)
             other_labelers = self.json(client.get("/api/agentic-labelers"))
             self.assertEqual(len(other_labelers), 1)
@@ -1557,6 +1558,207 @@ class GatewayTest(unittest.TestCase):
                 project_id,
             )
             asyncio.run(self.assert_rls(user, other, project_id))
+
+    def check_agent_triggers(self, client, key, mcp_tool):
+        plan = mcp_tool("list_agent_triggers", {})
+        self.assertEqual(plan, self.json(client.get("/v1/agent-triggers", headers=key)))
+        self.assertEqual(plan["triggers"], [])
+        labelers = self.json(client.get("/v1/agentic-labelers", headers=key))
+        smart, fallback = [labeler["id"] for labeler in reversed(labelers)][:2]
+        scope = {
+            "all_except": True,
+            "rules": ["rules/excluded.md"],
+            "kind": "file",
+            "threshold": 0.5,
+        }
+        broad = {**scope, "labeler_id": fallback}
+        narrow = {**scope, "labeler_id": smart}
+        plan["triggers"] = [broad, narrow]
+        self.assertEqual(
+            client.put("/api/agent-triggers", headers=UI, json=plan).status_code, 422
+        )
+        narrow["all_except"] = False
+        disjoint = self.json(client.put("/api/agent-triggers", headers=UI, json=plan))
+        plan["revision"] = disjoint["revision"]
+        narrow.update(all_except=True, threshold=1e-6)
+        plan["triggers"].extend(
+            [
+                {
+                    "kind": "instance",
+                    "labeler_id": smart,
+                    "threshold": 1e-6,
+                    "all_except": False,
+                    "rules": ["rules/instance.md", "rules/both.md"],
+                },
+                {
+                    "kind": "file",
+                    "labeler_id": smart,
+                    "threshold": 0.3,
+                    "all_except": False,
+                    "rules": ["rules/second-file.md"],
+                },
+                {
+                    "kind": "instance",
+                    "labeler_id": smart,
+                    "threshold": 0.2,
+                    "all_except": False,
+                    "rules": ["rules/instance.md", "rules/second-instance.md"],
+                },
+            ]
+        )
+        saved = mcp_tool("configure_agent_triggers", {"plan": plan})
+        self.assertEqual(
+            saved["triggers"],
+            sorted(plan["triggers"], key=lambda t: (t["threshold"], t["kind"])),
+        )
+        self.assertEqual(saved, self.json(client.get("/api/agent-triggers")))
+        self.assertEqual(
+            mcp_tool("search_trigger_rules", {"search": "rules/"})["result"],
+            self.json(client.get("/api/agent-triggers/rules?search=rules/")),
+        )
+        listed = self.json(client.get("/api/agentic-labelers"))
+        self.assertEqual([a["id"] for a in listed[:2]], [smart, fallback])
+        self.assertEqual(
+            client.put("/v1/agent-triggers", headers=key, json=plan).status_code, 409
+        )
+
+        async def decisions(_, batch, state, instructions, route, *, trace, audit=None):
+            if trace.stage == "file-candidates":
+                scores = {
+                    "rules/equal.md": 0.5,
+                    "rules/fallback.md": 1e-6,
+                    "rules/instance.md": 1e-6,
+                    "rules/second-file.md": 0.2,
+                    "rules/second-instance.md": 0.9,
+                }
+                return {
+                    k: Decision(
+                        path
+                        in {
+                            "rules/instance.md",
+                            "rules/both.md",
+                            "rules/second-instance.md",
+                        },
+                        scores.get(path, 0),
+                        route.model,
+                    )
+                    for k, path in trace.rules.items()
+                }
+            return {
+                k: Decision(False, 1e-9 if k == "2" else 0.1, route.model)
+                for k in instructions
+            }
+
+        def model(_, info):
+            output = info.output_tools[0]
+            if "decisions" in output.parameters_json_schema.get("properties", {}):
+                self.assertTrue(info.function_tools)
+                args = {"decisions": [True, False]}
+            else:
+                args = {"ranges": []}
+            return ModelResponse(parts=[ToolCallPart(output.name, args)])
+
+        names = [
+            "instance",
+            "fallback",
+            "extreme",
+            "excluded",
+            "equal",
+            "both",
+            "second-file",
+            "second-instance",
+        ]
+        with (
+            patch.object(Providers, "decisions", decisions),
+            patch(
+                "nllint_gateway.agentic.OpenRouterModel",
+                return_value=FunctionModel(model),
+            ),
+        ):
+            data = {
+                "project": "trigger-tests",
+                "path": "sample.py",
+                "source": "a\nb\nc\nd\ne",
+                "rules": [{"id": n, "path": f"rules/{n}.md", "text": n} for n in names],
+            }
+            submission = self.submit(client, key, data)
+            runs = self.wait(client, key, submission)
+            for r in runs:
+                url = f"/v1/runs/{r.run_id}"
+                automatic = self.json(client.get(url, headers=key))["automatic_review"]
+                if r.rule_id in ("excluded", "equal"):
+                    self.assertIsNone(automatic)
+                    continue
+                request = self.wait_for_request(client, key, automatic["request_id"])
+                self.assertEqual(request["items"][0]["status"], "completed", request)
+                self.assertEqual(
+                    request["labeler_id"],
+                    fallback if r.rule_id == "fallback" else smart,
+                )
+                evidence = self.json(client.get(url, headers=key))
+                self.assertEqual(
+                    automatic["kind"],
+                    "instance"
+                    if r.rule_id in {"instance", "second-instance"}
+                    else "file",
+                )
+                if r.rule_id in {"instance", "second-instance"}:
+                    self.assertEqual(
+                        evidence["automatic_review"]["decisions"],
+                        [
+                            {"start": 2, "end": 3, "violates": True},
+                            {"start": 5, "end": 5, "violates": False},
+                        ],
+                    )
+                    self.assertEqual(evidence["agentic_labels"], [])
+                else:
+                    self.assertEqual(
+                        evidence["agentic_labels"][0]["labeler_identity"][
+                            "invoked_via"
+                        ],
+                        "trigger",
+                    )
+            self.assertEqual(self.submit(client, key, data), submission)
+
+        # Moving the fallback threshold below a peer reorders both the plan and routing.
+        saved["triggers"][-1]["threshold"] = 1e-8
+        reordered = self.json(client.put("/v1/agent-triggers", headers=key, json=saved))
+        self.assertEqual(reordered["triggers"][0]["labeler_id"], fallback)
+        with (
+            patch.object(Providers, "decisions", decisions),
+            patch(
+                "nllint_gateway.agentic.OpenRouterModel",
+                return_value=FunctionModel(model),
+            ),
+        ):
+            moved = self.submit(
+                client,
+                key,
+                {
+                    **data,
+                    "path": "reordered.py",
+                    "source": "different",
+                    "rules": [
+                        {"id": "extreme", "path": "rules/extreme.md", "text": "extreme"}
+                    ],
+                },
+            )
+            result = self.wait(client, key, moved)[0]
+            automatic = self.json(client.get(f"/v1/runs/{result.run_id}", headers=key))[
+                "automatic_review"
+            ]
+            self.assertEqual(
+                self.wait_for_request(client, key, automatic["request_id"])[
+                    "labeler_id"
+                ],
+                fallback,
+            )
+        reordered["triggers"] = []
+        cleared = self.json(
+            client.put("/api/agent-triggers", headers=UI, json=reordered)
+        )
+        self.assertEqual(cleared["triggers"], [])
+        self.assertEqual(mcp_tool("list_agent_triggers", {}), cleared)
 
     def check_accelerated_annotation(self, client, key, labeler_id, mcp_tool):
         project = "accelerated-fixture"

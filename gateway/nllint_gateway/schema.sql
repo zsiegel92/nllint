@@ -218,8 +218,34 @@ CREATE TABLE IF NOT EXISTS agentic_labelers (
     UNIQUE (user_id,id)
 );
 
-ALTER TABLE agentic_labelers ADD COLUMN IF NOT EXISTS trigger_rank integer;
-ALTER TABLE agentic_labelers ADD COLUMN IF NOT EXISTS triggers jsonb NOT NULL DEFAULT '{}';
+ALTER TABLE agentic_labelers ADD COLUMN IF NOT EXISTS triggers jsonb NOT NULL DEFAULT '[]';
+
+-- Convert saved per-kind settings once, preserving tenant isolation and inactive triggers.
+DO $$
+DECLARE owner_id bigint;
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM information_schema.columns
+                   WHERE table_schema='public' AND table_name='agentic_labelers' AND column_name='triggers'
+                     AND column_default='''{}''::jsonb') THEN
+        RETURN;
+    END IF;
+    FOR owner_id IN SELECT id FROM users LOOP
+        PERFORM set_config('nllint.user_id', owner_id::text, true);
+        UPDATE agentic_labelers l SET triggers=coalesce((
+            SELECT jsonb_agg((entry - 'enabled') || jsonb_build_object('kind',kind))
+            FROM jsonb_each(l.triggers) AS kinds(kind,settings)
+            CROSS JOIN LATERAL jsonb_array_elements(CASE jsonb_typeof(settings)
+                WHEN 'array' THEN settings
+                ELSE jsonb_build_array(settings) END) AS entries(entry)
+            WHERE entry->'enabled' = 'true'::jsonb
+               OR (jsonb_typeof(settings)='array' AND NOT entry ? 'enabled')
+        ), '[]'::jsonb)
+        WHERE user_id=owner_id AND jsonb_typeof(l.triggers)='object';
+    END LOOP;
+    PERFORM set_config('nllint.user_id', '', true);
+END $$;
+ALTER TABLE agentic_labelers ALTER COLUMN triggers SET DEFAULT '[]';
+ALTER TABLE agentic_labelers DROP COLUMN IF EXISTS trigger_rank;
 
 CREATE TABLE IF NOT EXISTS agentic_labels (
     user_id bigint NOT NULL DEFAULT nllint_user_id() REFERENCES users(id),

@@ -181,20 +181,14 @@ function App() {
 				<FindRanges api={api} run={matched.params.runId ?? ""} />
 			</QueryClientProvider>
 		);
+	const routeId = matched.route.id;
 	const section: Section =
-		matched.route.id === "triggers"
-			? "triggers"
-			: matched.route.id === "accelerated"
-				? "accelerated"
-				: matched.route.id === "datasets"
-					? "datasets"
-					: matched.route.id === "labelers"
-						? "labelers"
-						: matched.route.id === "keys"
-							? "keys"
-							: matched.route.id === "projects" || matched.route.id === "models"
-								? "projects"
-								: "traces";
+		routeId in sectionPaths
+			? (routeId as Section)
+			: routeId === "models"
+				? "projects"
+				: "traces";
+
 	return (
 		<QueryClientProvider client={queryClient}>
 			<Workspace
@@ -612,7 +606,9 @@ function Workspace({
 		submittingRuns !== null ||
 		Boolean(query.agentRequest && !agentStatus?.done);
 	const selectedLabeler =
-		labelers.find((item) => item.id === query.agent) ?? labelers[0];
+		labelers.find((item) => item.id === query.agent) ??
+		labelers.find((item) => item.built_in) ??
+		labelers[0];
 	const pageSelection = traces.flatMap((trace) =>
 		trace.matching_run_ids.map((run_id) => ({ trace_id: trace.id, run_id })),
 	);
@@ -1076,7 +1072,7 @@ function Workspace({
 														}}
 													>
 														<fieldset
-															className="sample-choices"
+															className="radio-choices"
 															disabled={agentBusy}
 														>
 															<legend>Run count</legend>

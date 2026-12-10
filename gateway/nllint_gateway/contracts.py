@@ -1,7 +1,14 @@
 from pathlib import PurePosixPath
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Field,
+    field_validator,
+    model_validator,
+)
 
 RangeServiceTier = Literal["flex", "fast"]
 ProjectName = Annotated[str, Field(min_length=1, max_length=200)]
@@ -41,12 +48,17 @@ def source_lines(source: str) -> list[str]:
     return lines
 
 
+RulePath = Annotated[
+    str,
+    Field(min_length=1, max_length=1024, pattern=r"^[^\x00]+$"),
+    AfterValidator(relative_path),
+]
+
+
 class Rule(Strict):
     id: str = Field(min_length=1, max_length=200)
-    path: str = Field(min_length=1, max_length=1024)
+    path: RulePath
     text: str = Field(min_length=1, max_length=60_000)
-
-    _path = field_validator("path")(relative_path)
 
 
 class LintRequest(Strict):

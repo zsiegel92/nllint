@@ -32,6 +32,10 @@ Use this workflow when the task calls for calibration or a review queue. Keep it
 3. If asked to provide an independent review, get the unannotated disputes with `accelerated_annotation_candidates` and `{"query":{"request_id":123}}` or `nllint review candidates 123`. Read the saved evidence for each selected range using its pair and run IDs. Investigate and label as above. Treat the pipeline and hosted verdicts as leads. When the hosted verdict hinges on another file, use `read_agent_trajectory` with the candidate’s `hosted_trajectory_id` (or `nllint review trajectory <id>`) to see the search results and file excerpts the reviewer actually saw. If writing labels while reviewing a page, fetch again before advancing an offset because the queue shrinks.
 4. Give the user the batch's `human_review_url`. The queue prioritizes disputes where both the explicit agent and hosted reviewer disagree with the pipeline. Report any failed runs and what you actually reviewed. Use `agent_annotation_request` or `nllint review agent-request 123` for per-run results and errors.
 
+## Configure automatic hosted reviews
+
+Read `list_agent_triggers` for the current plan and revision. Use `list_labelers` for hosted agent IDs and `search_trigger_rules` for exact rule paths. Edit the requested entries and send the complete plan to `configure_agent_triggers`. Omitting an entry removes it. On a revision conflict, read the latest plan and reapply the requested changes. The gateway sorts the saved entries and selects the lowest matching threshold for each file/rule run. The corresponding shell commands are `nllint review agent-triggers` and `nllint review configure-agent-triggers` (JSON on stdin).
+
 ## Set up clients and tune rules
 
 - Install the CLI with `./install-to-path.sh`. Create a key in the gateway's **API keys** page. Set `NLLINT_GATEWAY_BASE_URL` and `NLLINT_GATEWAY_API_KEY` or use `~/.config/nllint/config.json` with `gateway_base_url` and `gateway_api_key`. The VS Code extension uses the same CLI configuration. Keep secrets out of source control.

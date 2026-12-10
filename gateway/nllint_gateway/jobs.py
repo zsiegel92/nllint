@@ -195,16 +195,19 @@ class Worker:
             if isinstance(error, HTTPStatusError):
                 error_type += f" ({error.response.status_code})"
             LOG.warning("stage=%s runs=%s failure=%s", stage, selected, error_type)
-            _ = await conn.execute(
+            updated = await conn.fetch(
                 """
                 UPDATE runs SET attempts=attempts+1,
                 stage=CASE WHEN attempts>=2 THEN 'failed' ELSE stage END,
                 available_at=clock_timestamp() + make_interval(secs => (5 * power(3, attempts))),
-                error=$2 WHERE id=ANY($1::bigint[])
+                error=$2 WHERE id=ANY($1::bigint[]) RETURNING id,stage
             """,
                 selected,
                 error_type,
             )
+            for run in updated:
+                if run["stage"] == "failed" and stage != "file":
+                    await schedule_trigger(conn, run["id"])
         return 0
 
     def audit(self, row: LintRun, stage: str, run_ids: list[int]) -> ProviderAudit:
@@ -449,7 +452,7 @@ async def advance(
         stage,
         available,
     )
-    if stage == "ready":
-        await schedule_trigger(conn, run_id)
+    if stage in {"ranges", "ready"}:
+        await schedule_trigger(conn, run_id, awaiting_candidates=stage == "ranges")
     if stage in {"ranges", "adjudication"} and available is None:
         await notify_work(conn, "lint", [(run_id,)])

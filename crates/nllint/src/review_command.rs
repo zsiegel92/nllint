@@ -135,6 +135,12 @@ pub enum ReviewCommand {
     Labelers,
     /// Create or update a hosted labeler by name.
     ConfigureLabeler(JsonBody),
+    /// Read the hosted agent trigger plan and its revision.
+    AgentTriggers,
+    /// Search for rule paths to include or exclude in a hosted agent trigger.
+    TriggerRules { search: Option<String> },
+    /// Save a hosted agent trigger plan from --body or standard input.
+    ConfigureAgentTriggers(JsonBody),
     /// Queue hosted annotations by run IDs or a sampling query.
     RequestAgent(JsonBody),
     /// Poll a hosted agent request.
@@ -354,6 +360,18 @@ pub async fn run(action: ReviewCommand, config_path: Option<PathBuf>) -> anyhow:
         ),
         ReviewCommand::Labelers => (Method::GET, "agentic-labelers".into(), None),
         ReviewCommand::ConfigureLabeler(body) => post_json("agentic-labelers", body)?,
+        ReviewCommand::AgentTriggers => (Method::GET, "agent-triggers".into(), None),
+        ReviewCommand::TriggerRules { search } => {
+            let query = url::form_urlencoded::Serializer::new(String::new())
+                .append_pair("search", search.as_deref().unwrap_or_default())
+                .finish();
+            (Method::GET, format!("agent-triggers/rules?{query}"), None)
+        }
+        ReviewCommand::ConfigureAgentTriggers(body) => (
+            Method::PUT,
+            "agent-triggers".into(),
+            Some(read_body(body.body)?),
+        ),
         ReviewCommand::RequestAgent(body) => post_json("agent-requests", body)?,
         ReviewCommand::AgentRequest {
             request_id,

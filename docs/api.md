@@ -70,6 +70,33 @@ Interactive MCP reviewers should follow relevant definitions, callers, tests, an
 - Save a dataset with `POST /v1/eval-sets` or `create_eval_set`. Each example includes a `run_id` and can include a `trace_id` to preserve the exact trace. To add runs to a saved dataset, post `{"examples": [{"trace_id": "…", "run_id": 123}]}` to `/v1/eval-sets/{set_id}/examples`. Existing members are skipped. To freeze expected answers for a dataset from one rule revision, set `annotation_source` to `"human"` or `"mcp"`. Each frozen example copies a current file annotation or a matching past file annotation by `annotation_event_id`.
 - Run lint on the same source files with the revised rule. Score the stored results with `POST /v1/eval-sets/{set_id}/score` or `score_eval_set`, passing the revised `rule_version` and the range confidence `threshold`. Scores use raw pipeline output. For datasets without frozen answers, `annotation_source` selects the current human (default) or MCP file annotations. Unlabeled examples are counted separately. Exact-range scores use examples with complete expected ranges. Check the missing, failed, and incomplete counts before comparing revisions.
 
+## Automatic agent triggers
+
+Open **Agent triggers** at `/agent-triggers` to set the confidence below which a hosted agent reviews a file or an adjudicated candidate. Each trigger has a rule scope and a threshold from 0 to 1. A score equal to the threshold skips the trigger. A threshold of 0 never matches.
+
+| Action | REST | MCP | CLI |
+| --- | --- | --- | --- |
+| Find an agent ID | `GET /v1/agentic-labelers` | `list_labelers` | `nllint review labelers` |
+| Find rule paths | `GET /v1/agent-triggers/rules?search=parser` | `search_trigger_rules` | `nllint review trigger-rules parser` |
+| Read the plan and revision | `GET /v1/agent-triggers` | `list_agent_triggers` | `nllint review agent-triggers` |
+| Save the complete plan | `PUT /v1/agent-triggers` | `configure_agent_triggers` | `nllint review configure-agent-triggers` (JSON on stdin or via `--body`) |
+
+To save, edit the returned `triggers` list and send it with the same `revision`. Omit an entry to remove it. A concurrent edit returns HTTP 409. Read the latest plan before reapplying the edit.
+
+```json
+{
+  "revision": "<revision from the read>",
+  "triggers": [
+    {"labeler_id": 1, "kind": "file", "threshold": 0.005, "all_except": false, "rules": ["rules/parser.md"]},
+    {"labeler_id": 1, "kind": "instance", "threshold": 0.02, "all_except": true, "rules": ["rules/style.md"]}
+  ]
+}
+```
+
+Saving sorts triggers by ascending threshold. Each file/rule run queues at most one automatic review. The lowest matching threshold selects the agent. Different agents can share a threshold for the same trigger kind when their rule scopes are disjoint. For equal thresholds across kinds, the file trigger takes precedence. If the chosen agent has a matching file trigger it reviews the whole file. Otherwise it adjudicates all candidates that match its instance triggers.
+
+Read `automatic_review` on the run for the request ID, status and candidate verdicts. Traces shows them under **Provider requests**. File reviews also appear in the run’s hosted labels. An explicit annotation applies a correction to diagnostics.
+
 ## Hosted review trajectories
 
 New hosted verdicts carry `labeler_identity.trajectory_id`. Accelerated candidates include `hosted_trajectory_id` for the exact hosted verdict used in the comparison, including batch results after a rerun. Use `GET /v1/agent-trajectories/{id}`, `nllint review trajectory <id>`, or `read_agent_trajectory({"trajectory_id":"…"})` to inspect ordered context calls, their arguments, and the returned file excerpts. Older verdicts have no trajectory. The browser opens the same record from the trajectory icon.

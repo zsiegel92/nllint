@@ -123,6 +123,7 @@ class AgentWorker:
             review, _ = await agentic.evaluate_run(
                 run_id, labeler, actor, self.services, candidates=job.trigger_candidates
             )
+            _ = await agentic.get_labeler(conn, labeler.id, for_update=True)
             # Candidate verdicts are partial evidence, so keep them on the request item.
             accepted = {(r.start, r.end) for r in review.ranges}
             return {
