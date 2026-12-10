@@ -12,6 +12,7 @@ from pydantic import Field
 from . import (
     agent_queue,
     agent_trajectory,
+    agent_triggers,
     agentic,
     alignment,
     annotation_workflow,
@@ -226,6 +227,19 @@ def make_mcp(services: review.ReviewServices):
     async def list_labelers(ctx: McpContext) -> list[dict[str, Any]]:
         """List saved agent labelers and their IDs for use in searches, labeling, and evaluation sets."""
         return await agentic.list_labelers(principal(ctx), services)
+
+    @mcp.tool()
+    async def list_agent_triggers(ctx: McpContext) -> agent_triggers.TriggerPlan:
+        """Read automatic file and instance review triggers, most intelligent agent first."""
+        return await agent_triggers.get_plan(principal(ctx), services)
+
+    @mcp.tool()
+    async def configure_agent_triggers(
+        plan: agent_triggers.TriggerPlan, ctx: McpContext
+    ) -> agent_triggers.TriggerPlan:
+        """Replace the ordered plan using its current revision. Rules are exact rule paths.
+        Enabled overlapping scopes need strictly increasing thresholds down the list."""
+        return await agent_triggers.replace_plan(plan, principal(ctx), services)
 
     @mcp.tool()
     async def configure_labeler(

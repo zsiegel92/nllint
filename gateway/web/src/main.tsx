@@ -31,6 +31,7 @@ import {
 import { AcceleratedAnnotation } from "./accelerated-annotation";
 import { AlignmentPanel, BuildDataset, Datasets } from "./evaluation";
 import { AgentRequestResults, useAgentRequest } from "./agentic";
+import { AgentTriggers } from "./agent-triggers";
 import { LabelerSettings } from "./labeler-settings";
 import { Keys, ModelSettings } from "./settings";
 import { TraceFilters, traceSearchQuery } from "./trace-filters";
@@ -181,17 +182,19 @@ function App() {
 			</QueryClientProvider>
 		);
 	const section: Section =
-		matched.route.id === "accelerated"
-			? "accelerated"
-			: matched.route.id === "datasets"
-				? "datasets"
-				: matched.route.id === "labelers"
-					? "labelers"
-					: matched.route.id === "keys"
-						? "keys"
-						: matched.route.id === "projects" || matched.route.id === "models"
-							? "projects"
-							: "traces";
+		matched.route.id === "triggers"
+			? "triggers"
+			: matched.route.id === "accelerated"
+				? "accelerated"
+				: matched.route.id === "datasets"
+					? "datasets"
+					: matched.route.id === "labelers"
+						? "labelers"
+						: matched.route.id === "keys"
+							? "keys"
+							: matched.route.id === "projects" || matched.route.id === "models"
+								? "projects"
+								: "traces";
 	return (
 		<QueryClientProvider client={queryClient}>
 			<Workspace
@@ -899,6 +902,12 @@ function Workspace({
 						Agent labelers
 					</Link>
 					<Link
+						to={sectionPaths.triggers}
+						aria-current={section === "triggers" ? "page" : undefined}
+					>
+						Agent triggers
+					</Link>
+					<Link
 						to={sectionPaths.datasets}
 						aria-current={section === "datasets" ? "page" : undefined}
 					>
@@ -1319,6 +1328,9 @@ function Workspace({
 								onError={setError}
 							/>
 						</>
+					)}
+					{section === "triggers" && (
+						<AgentTriggers api={api} labelers={labelers} refresh={refresh} />
 					)}
 					{section === "labelers" && (
 						<LabelerSettings

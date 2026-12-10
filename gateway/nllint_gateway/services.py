@@ -39,7 +39,7 @@ def services_for(app: FastAPI) -> ReviewServices:
     return services
 
 
-PrincipalOrigin = Literal["api", "webapp", "ide", "mcp", "cli"]
+PrincipalOrigin = Literal["api", "webapp", "ide", "mcp", "cli", "trigger"]
 
 
 @dataclass(frozen=True)

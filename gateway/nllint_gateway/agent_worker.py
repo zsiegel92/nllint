@@ -4,10 +4,11 @@ import json
 import logging
 
 from fastapi import HTTPException
+from pydantic import Json
 
 from . import agentic, alignment
 from .auth import Principal
-from .contracts import Strict
+from .contracts import LineRange, Strict
 from .db import Connection, claim_worker_slot
 from .services import PrincipalOrigin, ReviewServices
 from .trace_search import PIPELINE_DIFFERENCE
@@ -19,6 +20,7 @@ class QueuedAgentJob(Strict):
     request_id: int
     position: int
     run_id: int | None
+    trigger_candidates: Json[list[LineRange]] | None
     origin: PrincipalOrigin
     key_id: int | None
     labeler: str
@@ -42,7 +44,7 @@ class AgentWorker:
                 return False
             job = await conn.fetchrow(
                 """
-                SELECT i.request_id,i.position,i.run_id,j.origin,j.key_id,j.labeler::text,
+                SELECT i.request_id,i.position,i.run_id,j.trigger_candidates::text,j.origin,j.key_id,j.labeler::text,
                        j.optimization::text AS reviewer_prompt_job,j.reviewer_evaluation::text
                 FROM agent_request_items i JOIN agent_requests j ON j.id=i.request_id
                 WHERE i.status='pending' AND ($1::bigint IS NULL OR (i.request_id=$1 AND i.position=$2))
@@ -117,6 +119,19 @@ class AgentWorker:
                 measure_usage=True,
             )
             return result.model_dump(mode="json", exclude={"feedback"})
+        if job.trigger_candidates is not None:
+            review, _ = await agentic.evaluate_run(
+                run_id, labeler, actor, self.services, candidates=job.trigger_candidates
+            )
+            # Candidate verdicts are partial evidence, so keep them on the request item.
+            accepted = {(r.start, r.end) for r in review.ranges}
+            return {
+                "labeler_identity": review.labeler_identity.model_dump(),
+                "decisions": [
+                    {**r.model_dump(), "violates": (r.start, r.end) in accepted}
+                    for r in job.trigger_candidates
+                ],
+            }
         result, started = await agentic.evaluate_run(
             run_id,
             labeler,

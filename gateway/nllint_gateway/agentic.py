@@ -137,7 +137,7 @@ async def list_labelers(principal: Principal, services: ReviewServices):
             for row in await conn.fetch(
                 """SELECT id,name,model,max_tool_calls,instructions,configured_via,reasoning_effort,built_in
                 FROM agentic_labelers WHERE deleted_at IS NULL
-                ORDER BY built_in DESC,name,id"""
+                ORDER BY trigger_rank NULLS LAST,id"""
             )
         ]
 
@@ -285,6 +285,7 @@ async def evaluate_run(
     exclude_test_context: bool = False,
     context_before: datetime | None = None,
     measure_usage: bool = False,
+    candidates: list[LineRange] | None = None,
 ) -> tuple[AgentEvaluation, datetime]:
     async with services.db.tenant(principal.user_id, readonly=True) as conn:
         target = await conn.fetchrow(
@@ -335,6 +336,7 @@ async def evaluate_run(
                     http,
                     exclude_test_context=exclude_test_context,
                     context_before=context_before,
+                    candidates=candidates,
                 )
         failed = False
     except Exception as error:
@@ -455,6 +457,7 @@ async def run_agent(
     *,
     exclude_test_context: bool = False,
     context_before: datetime | None = None,
+    candidates: list[LineRange] | None = None,
 ):
     limit = labeler.max_tool_calls
     model = OpenRouterModel(
@@ -465,21 +468,36 @@ async def run_agent(
         ),
     )
     instrumentation = services.providers.agent_instrumentation
-    agent = Agent(
+
+    def adjudicate(decisions: list[bool]) -> AgentOutput:
+        """Give one yes/no violation decision for each candidate, in input order."""
+        if candidates is None or len(decisions) != len(candidates):
+            raise ModelRetry("Return one boolean per supplied candidate, in order.")
+        return AgentOutput(
+            ranges=[
+                r for r, accepted in zip(candidates, decisions, strict=True) if accepted
+            ]
+        )
+
+    agent: Agent[None, AgentOutput] = Agent(
         model,
         name="hosted-reviewer",
         capabilities=[Instrumentation(settings=instrumentation)]
         if instrumentation
         else [],
-        output_type=AgentOutput,
+        output_type=AgentOutput if candidates is None else adjudicate,
         instructions=(
             "Apply the supplied lint rule and project prompt to the target file. "
-            "Return only definite violations as inclusive, one-based line ranges in that file. "
-            "Review all relevant definitions and call sites across the complete target file before finalizing. "
-            "Check each direction named by the rule, including return types and yielded values when the rule covers "
-            "data passed between functions. Consolidate duplicate symptoms onto their shared source. "
-            "Return an empty array if there are no violations. Avoid overlapping ranges. "
-            f"You have at most {limit} read-only context calls over submitted files. "
+            + (
+                "Return only definite violations as inclusive, one-based line ranges in that file. "
+                "Review all relevant definitions and call sites across the complete target file before finalizing. "
+                "Check each direction named by the rule, including return types and yielded values when the rule covers "
+                "data passed between functions. Consolidate duplicate symptoms onto their shared source. "
+                "Return an empty array if there are no violations. Avoid overlapping ranges. "
+                if candidates is None
+                else "Decide only whether each supplied candidate violates the rule. "
+            )
+            + f"You have at most {limit} read-only context calls over submitted files. "
             "When the verdict depends on an imported symbol or a helper's contract, search for its literal name "
             "or path. Prefer narrow queries for definitions and callers. Read a returned trace around the match "
             "if the excerpt is insufficient. Missing search results do not establish absence. "
@@ -528,6 +546,8 @@ async def run_agent(
 
     @agent.output_validator
     def validate_ranges(output: AgentOutput):
+        if candidates is not None:
+            return output
         output.ranges.sort(key=lambda region: (region.start, region.end))
         end = 0
         for region in output.ranges:
@@ -543,6 +563,11 @@ async def run_agent(
     return await agent.run(
         json.dumps(
             {
+                **(
+                    {"candidates": [r.model_dump() for r in candidates]}
+                    if candidates is not None
+                    else {}
+                ),
                 "path": target["file_path"],
                 "rule": target["rule"],
                 "project_prompt": target["prompt"],

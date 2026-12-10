@@ -218,6 +218,9 @@ CREATE TABLE IF NOT EXISTS agentic_labelers (
     UNIQUE (user_id,id)
 );
 
+ALTER TABLE agentic_labelers ADD COLUMN IF NOT EXISTS trigger_rank integer;
+ALTER TABLE agentic_labelers ADD COLUMN IF NOT EXISTS triggers jsonb NOT NULL DEFAULT '{}';
+
 CREATE TABLE IF NOT EXISTS agentic_labels (
     user_id bigint NOT NULL DEFAULT nllint_user_id() REFERENCES users(id),
     run_id bigint NOT NULL,
@@ -300,6 +303,10 @@ CREATE TABLE IF NOT EXISTS agent_requests (
     UNIQUE (user_id,id),
     FOREIGN KEY (user_id,labeler_id) REFERENCES agentic_labelers(user_id,id)
 );
+ALTER TABLE agent_requests ADD COLUMN IF NOT EXISTS trigger_run_id bigint REFERENCES runs(id);
+ALTER TABLE agent_requests ADD COLUMN IF NOT EXISTS trigger_candidates jsonb;
+CREATE UNIQUE INDEX IF NOT EXISTS agent_requests_by_trigger_run ON agent_requests(trigger_run_id)
+    WHERE trigger_run_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS agent_requests_by_labeler ON agent_requests (user_id,labeler_id);
 CREATE UNIQUE INDEX IF NOT EXISTS agent_requests_by_idempotency_key
     ON agent_requests (user_id,labeler_id,idempotency_key) WHERE idempotency_key IS NOT NULL;

@@ -12,7 +12,7 @@ from pydantic import Field, JsonValue, model_validator
 
 from . import agentic, alignment
 from .auth import Principal
-from .contracts import Strict
+from .contracts import LineRange, Strict
 from .db import Connection, notify_work
 from .services import ReviewServices, principal_for, services_for
 from .trace_search import TraceSearch, sample_runs
@@ -141,14 +141,16 @@ async def enqueue(
     *,
     reviewer_prompt_job: alignment.ReviewerPromptJob | None = None,
     reviewer_evaluation_json: str | None = None,
+    trigger_run_id: int | None = None,
+    trigger_candidates: list[LineRange] | None = None,
     idempotency_key: UUID | None = None,
     request_fingerprint: str | None = None,
 ) -> EnqueuedRequest:
     request_id = await conn.fetchval(
         """
         INSERT INTO agent_requests(
-            labeler_id,labeler,origin,key_id,optimization,idempotency_key,request_fingerprint,reviewer_evaluation
-        ) VALUES ($1,$2::jsonb,$3,$4,$5::jsonb,$6,$7,$8::jsonb) RETURNING id
+            labeler_id,labeler,origin,key_id,optimization,idempotency_key,request_fingerprint,reviewer_evaluation,trigger_run_id,trigger_candidates
+        ) VALUES ($1,$2::jsonb,$3,$4,$5::jsonb,$6,$7,$8::jsonb,$9,$10::jsonb) RETURNING id
         """,
         labeler.id,
         labeler.model_dump_json(),
@@ -160,6 +162,10 @@ async def enqueue(
         idempotency_key,
         request_fingerprint,
         reviewer_evaluation_json,
+        trigger_run_id,
+        json.dumps([r.model_dump() for r in trigger_candidates])
+        if trigger_candidates is not None
+        else None,
     )
     await conn.executemany(
         "INSERT INTO agent_request_items(request_id,position,run_id) VALUES ($1,$2,$3)",

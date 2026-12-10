@@ -590,6 +590,14 @@ async def run_evidence(
         )
         if source is None:
             raise HTTPException(404, "Stored source not found")
+        automatic = await conn.fetchrow(
+            """SELECT j.id AS request_id,j.labeler->>'name' AS agent,i.status,
+                      CASE WHEN j.trigger_candidates IS NULL THEN 'file' ELSE 'instance' END AS kind,
+                      i.result->>'error' AS error,(i.result->'decisions')::text AS decisions
+               FROM agent_requests j JOIN agent_request_items i ON i.request_id=j.id
+               WHERE j.trigger_run_id=$1""",
+            selected_run,
+        )
         ranges = (await review_ranges(conn, [selected_run]))[selected_run]
         labels = await agent_labels(conn, [selected_run], summary_only=span is not None)
         effective = (await result_ranges(conn, [selected_run])).get(selected_run, [])
@@ -624,6 +632,12 @@ async def run_evidence(
     return {
         **review_cell(row, labels),
         **evidence,
+        "automatic_review": {
+            **dict(automatic),
+            "decisions": json.loads(automatic["decisions"] or "[]"),
+        }
+        if automatic
+        else None,
         "ranges": ranges,
         "effective_ranges": [region.model_dump() for region in effective],
         "langfuse_url": langfuse_url,

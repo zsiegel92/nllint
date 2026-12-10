@@ -110,6 +110,16 @@ export const cellSchema = z.object({
 	ranges: z.array(rangeSchema),
 });
 export const runSchema = cellSchema.extend({
+	automatic_review: z
+		.object({
+			request_id: id,
+			agent: z.string(),
+			status: z.string(),
+			kind: z.enum(["file", "instance"]),
+			error: z.string().nullable(),
+			decisions: z.array(span.extend({ violates: z.boolean() })),
+		})
+		.nullish(),
 	file_path: z.string(),
 	source: z.string(),
 	rule: z.string(),

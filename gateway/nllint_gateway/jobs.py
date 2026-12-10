@@ -5,6 +5,7 @@ from asyncpg import Record
 from httpx import HTTPStatusError
 from pydantic import BaseModel, ConfigDict
 
+from .agent_triggers import schedule_trigger
 from .contracts import source_lines
 from .db import Connection, Database, claim_worker_slot, notify_work
 from .provider_audit import ProviderAudit
@@ -448,5 +449,7 @@ async def advance(
         stage,
         available,
     )
+    if stage == "ready":
+        await schedule_trigger(conn, run_id)
     if stage in {"ranges", "adjudication"} and available is None:
         await notify_work(conn, "lint", [(run_id,)])

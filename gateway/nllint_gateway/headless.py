@@ -8,6 +8,7 @@ from pydantic import Field
 
 from . import (
     agent_queue,
+    agent_triggers,
     agentic,
     alignment,
     annotation_workflow,
@@ -22,6 +23,8 @@ from .lint import digest
 from .services import principal_for, request_db, services_for
 
 router = APIRouter(prefix="/v1", dependencies=[Depends(client_key)])
+
+router.include_router(agent_triggers.router, tags=["Agent labelers"])
 
 router.add_api_route(
     "/projects", review.projects, methods=["GET"], tags=["Trace review"]

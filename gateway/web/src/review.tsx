@@ -584,6 +584,24 @@ function RuleDetails({
 	);
 	return (
 		<div className="rule-card-content">
+			{tab === "provider" && run?.automatic_review && (
+				<section>
+					<h3>Automatic {run.automatic_review.kind} review</h3>
+					<p>
+						{run.automatic_review.agent} · {run.automatic_review.status}{" "}
+						{run.automatic_review.error}
+					</p>
+					{run.automatic_review.decisions.length > 0 && (
+						<ul>
+							{run.automatic_review.decisions.map((d) => (
+								<li key={`${d.start}-${d.end}`}>
+									L{d.start}–{d.end} · {label(d.violates)}
+								</li>
+							))}
+						</ul>
+					)}
+				</section>
+			)}
 			{tab === "provider" && run?.langfuse_url && (
 				<a href={run.langfuse_url} target="_blank" rel="noreferrer">
 					Langfuse ↗

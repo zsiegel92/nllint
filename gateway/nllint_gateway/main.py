@@ -17,6 +17,7 @@ from starlette.types import Receive, Scope, Send
 
 from . import (
     agent_queue,
+    agent_triggers,
     agent_worker,
     agentic,
     alignment,
@@ -146,6 +147,7 @@ def create_app(dispatch: DispatchJobs | None = None) -> FastAPI:
     app.include_router(agentic.router)
     for router in (
         agent_queue.router,
+        agent_triggers.router,
         annotation_workflow.router,
         alignment.router,
         reviewer_prompt_optimization.router,

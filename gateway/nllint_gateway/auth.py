@@ -251,6 +251,7 @@ async def github_start(request: Request):
         "/pipelines",
         "/api-keys",
         "/agentic-labelers",
+        "/agent-triggers",
         "/datasets",
     } and not path.startswith(("/traces/", "/pipelines/", "/find-ranges/")):
         destination = "/"
