@@ -320,7 +320,11 @@ async def evaluate_run(
             async with (
                 asyncio.timeout(180),
                 httpx.AsyncClient(
-                    timeout=90, event_hooks={"request": [reserve]}
+                    timeout=90,
+                    event_hooks={
+                        "request": [reserve],
+                        "response": [services.backoff_agent],
+                    },
                 ) as http,
             ):
                 outcome = await run_agent(

@@ -2,6 +2,8 @@ import asyncio
 import os
 from collections import defaultdict
 from pathlib import Path
+from random import uniform
+from time import monotonic
 
 import modal
 
@@ -58,7 +60,12 @@ async def process_lint(payload: str) -> None:
         worker = Worker(
             services.db, services.providers, services.settings, services.routing
         )
-        _ = await worker.tick_for_user(slot=None, user_id=job.user_id, run_id=job.id)
+        retry_until = monotonic() + 75
+        while delay := await worker.tick(slot=None, user_id=job.user_id, run_id=job.id):
+            delay += uniform(0.01, 0.05)
+            if monotonic() + delay > retry_until:
+                break
+            await asyncio.sleep(delay)
 
 
 @app.function(image=image, secrets=secrets, max_containers=8, timeout=3900)

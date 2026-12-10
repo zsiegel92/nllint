@@ -1,5 +1,6 @@
 import json
 from contextlib import nullcontext
+from datetime import UTC, datetime, timedelta
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import Mock
 
@@ -18,9 +19,22 @@ from nllint_gateway.providers import (
     Providers,
 )
 from nllint_gateway.routing import ProviderRoute
+from nllint_gateway.upstream import parse_retry_after
 
 
 class ProviderDecisionsTest(IsolatedAsyncioTestCase):
+    def test_retry_after_accepts_seconds_and_http_dates(self):
+        self.assertEqual(
+            parse_retry_after("Sun, 06 Nov 1994 08:49:37 GMT"),
+            datetime(1994, 11, 6, 8, 49, 37, tzinfo=UTC),
+        )
+        before = datetime.now(UTC)
+        deadline = parse_retry_after("3")
+        assert deadline is not None
+        self.assertGreaterEqual(deadline, before + timedelta(seconds=3))
+        self.assertLessEqual(deadline, datetime.now(UTC) + timedelta(seconds=3))
+        self.assertIsNone(parse_retry_after("invalid"))
+
     async def test_response_must_answer_every_requested_question(self):
         provider = Providers.__new__(Providers)
         provider.observation = Mock(return_value=nullcontext())

@@ -2,14 +2,14 @@ import asyncio
 from dataclasses import dataclass
 from typing import Literal
 
+import httpx
 from fastapi import FastAPI, HTTPException, Request
 
 from .db import Database
 from .providers import Providers
 from .routing import Routing
 from .settings import Settings
-
-AGENT_REQUESTS_PER_MINUTE = 60
+from .upstream import parse_retry_after
 
 
 @dataclass(frozen=True)
@@ -20,8 +20,16 @@ class ReviewServices:
     providers: Providers
 
     async def wait_for_agent_capacity(self):
-        while delay := await self.db.reserve("agent", AGENT_REQUESTS_PER_MINUTE):
+        while delay := await self.db.reserve(
+            "ranges", self.settings.nllint_range_requests_per_minute
+        ):
             await asyncio.sleep(delay)
+
+    async def backoff_agent(self, response: httpx.Response) -> None:
+        if response.status_code == 429:
+            _ = await self.db.backoff(
+                "ranges", parse_retry_after(response.headers.get("Retry-After"))
+            )
 
 
 def services_for(app: FastAPI) -> ReviewServices:

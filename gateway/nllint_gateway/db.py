@@ -4,6 +4,7 @@ import logging
 from collections.abc import AsyncGenerator, Callable, Iterable
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
+from datetime import datetime
 from pathlib import Path
 
 import asyncpg
@@ -92,7 +93,7 @@ class Database:
     @asynccontextmanager
     async def _control(self, *, readonly: bool = False) -> AsyncGenerator[Connection]:
         async with (
-            self._pool.acquire() as connection,
+            self._pool.acquire(timeout=10) as connection,
             connection.transaction(
                 isolation="repeatable_read" if readonly else None, readonly=readonly
             ),
@@ -159,6 +160,17 @@ class Database:
                 "SELECT public.nllint_reserve_provider($1,$2)",
                 provider,
                 60 / requests_per_minute,
+                timeout=5,
+            )
+            return _DELAY.validate_python(delay, strict=True)
+
+    async def backoff(self, provider: str, retry_at: datetime | None) -> float:
+        async with self._control() as conn:
+            delay = await conn.fetchval(
+                "SELECT public.nllint_backoff_provider($1,$2)",
+                provider,
+                retry_at,
+                timeout=5,
             )
             return _DELAY.validate_python(delay, strict=True)
 

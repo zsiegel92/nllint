@@ -24,6 +24,7 @@ from .providers import (
 )
 from .routing import Routing
 from .settings import Settings
+from .upstream import parse_retry_after
 
 LOG = logging.getLogger(__name__)
 DETAILS = """
@@ -83,12 +84,16 @@ class Worker:
         if delay > 0:
             raise RateLimited(delay)
 
-    async def tick_for_user(
+    async def tick_for_user(self, slot: int, user_id: int) -> bool:
+        return await self.tick(slot, user_id) is not None
+
+    async def tick(
         self, slot: int | None, user_id: int, run_id: int | None = None
-    ) -> bool:
+    ) -> float | None:
+        """Return the retry delay, zero after processing, or None when no work was claimed."""
         async with self.db.tenant(user_id) as conn:
             if not await claim_worker_slot(conn, "lint", slot):
-                return False
+                return None
             candidates = await conn.fetch(
                 """
                 SELECT id, stage, batch_id
@@ -128,11 +133,14 @@ class Worker:
                         stage,
                     )
                 if ids:
-                    if await self.process(conn, stage, [row["id"] for row in ids]):
-                        return True
-        return False
+                    delay = await self.process(conn, stage, [row["id"] for row in ids])
+                    if delay is not None:
+                        return delay
+        return None
 
-    async def process(self, conn: Connection, stage: str, ids: list[int]):
+    async def process(
+        self, conn: Connection, stage: str, ids: list[int]
+    ) -> float | None:
         candidates = await conn.fetch(DETAILS, ids)
         rows: list[Record] = []
         claims = {}
@@ -146,7 +154,7 @@ class Worker:
             if claims[content]:
                 rows.append(row)
         if not rows:
-            return False
+            return None
         selected = [row["id"] for row in rows]
         try:
             async with conn.transaction():
@@ -157,16 +165,30 @@ class Worker:
                     await self.range_candidates(conn, runs[0])
                 else:
                     await self.adjudicate(conn, runs[0])
-        except RateLimited as limited:
-            _ = await conn.execute(
-                """
-                UPDATE runs SET available_at=clock_timestamp()+make_interval(secs => $2)
-                WHERE id=ANY($1::bigint[])
-            """,
-                selected,
-                limited.seconds,
-            )
         except Exception as error:
+            if isinstance(error, RateLimited):
+                delay = error.seconds
+            elif (
+                isinstance(error, HTTPStatusError) and error.response.status_code == 429
+            ):
+                provider = "ranges" if stage == "ranges" else "decision"
+                delay = await self.db.backoff(
+                    provider,
+                    parse_retry_after(error.response.headers.get("Retry-After")),
+                )
+                LOG.warning("Provider %s rate limited lint for %.2fs", provider, delay)
+            else:
+                delay = 0
+            if delay:
+                _ = await conn.execute(
+                    """
+                    UPDATE runs SET available_at=clock_timestamp()+make_interval(secs => $2)
+                    WHERE id=ANY($1::bigint[])
+                """,
+                    selected,
+                    delay,
+                )
+                return delay
             # Provider payloads and model inputs can contain source code.
             error_type = type(error).__name__
             if isinstance(error, HTTPStatusError):
@@ -182,7 +204,7 @@ class Worker:
                 selected,
                 error_type,
             )
-        return True
+        return 0
 
     def audit(self, row: LintRun, stage: str, run_ids: list[int]) -> ProviderAudit:
         return ProviderAudit(

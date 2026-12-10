@@ -364,6 +364,9 @@ CREATE TABLE IF NOT EXISTS provider_budget (
     provider text PRIMARY KEY CHECK (provider IN ('decision','ranges','agent')),
     next_at timestamptz NOT NULL
 );
+ALTER TABLE provider_budget
+    ADD COLUMN IF NOT EXISTS cooldown_until timestamptz NOT NULL DEFAULT '-infinity',
+    ADD COLUMN IF NOT EXISTS backoff_seconds integer NOT NULL DEFAULT 0;
 
 
 CREATE OR REPLACE FUNCTION nllint_index_key() RETURNS trigger
@@ -409,7 +412,8 @@ BEGIN
     END IF;
     INSERT INTO public.provider_budget(provider,next_at)
         VALUES (provider_name,'-infinity') ON CONFLICT DO NOTHING;
-    SELECT next_at INTO STRICT reserved FROM public.provider_budget WHERE provider=provider_name FOR UPDATE;
+    SELECT greatest(next_at,cooldown_until) INTO STRICT reserved
+    FROM public.provider_budget WHERE provider=provider_name FOR UPDATE;
     current_time_at_lock := clock_timestamp();
     IF reserved > current_time_at_lock THEN
         RETURN EXTRACT(epoch FROM reserved-current_time_at_lock);
@@ -419,11 +423,41 @@ BEGIN
     RETURN 0;
 END $$;
 
+CREATE OR REPLACE FUNCTION nllint_backoff_provider(provider_name text, retry_at timestamptz)
+RETURNS double precision
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog
+AS $$
+DECLARE
+    cooldown timestamptz;
+    backoff integer;
+    current_time_at_lock timestamptz;
+BEGIN
+    INSERT INTO public.provider_budget(provider,next_at)
+        VALUES (provider_name,'-infinity') ON CONFLICT DO NOTHING;
+    SELECT cooldown_until,backoff_seconds INTO STRICT cooldown,backoff
+    FROM public.provider_budget WHERE provider=provider_name FOR UPDATE;
+    current_time_at_lock := clock_timestamp();
+
+    -- In-flight requests can return several 429s during a single cooldown.
+    -- Count them once, but honor any later Retry-After deadline.
+    IF cooldown <= current_time_at_lock THEN
+        backoff := CASE WHEN cooldown <= current_time_at_lock - interval '1 minute'
+                        THEN 1 ELSE least(60, 2 * backoff) END;
+        cooldown := current_time_at_lock + make_interval(secs => backoff);
+    END IF;
+    cooldown := greatest(cooldown, retry_at);
+    UPDATE public.provider_budget SET cooldown_until=cooldown,backoff_seconds=backoff
+    WHERE provider=provider_name;
+    RETURN EXTRACT(epoch FROM cooldown-current_time_at_lock);
+END $$;
+
 REVOKE ALL ON FUNCTION nllint_index_key(), nllint_lookup_key(text), nllint_register_user(bigint),
-    nllint_worker_users(), nllint_reserve_provider(text,double precision) FROM PUBLIC;
+    nllint_worker_users(), nllint_reserve_provider(text,double precision),
+    nllint_backoff_provider(text,timestamptz) FROM PUBLIC;
 GRANT USAGE ON SCHEMA public TO nllint_runtime;
 GRANT EXECUTE ON FUNCTION nllint_lookup_key(text), nllint_register_user(bigint),
-    nllint_worker_users(), nllint_reserve_provider(text,double precision) TO nllint_runtime;
+    nllint_worker_users(), nllint_reserve_provider(text,double precision),
+    nllint_backoff_provider(text,timestamptz) TO nllint_runtime;
 
 DO $$
 DECLARE

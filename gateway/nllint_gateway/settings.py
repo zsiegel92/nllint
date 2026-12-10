@@ -34,9 +34,9 @@ class Settings(BaseSettings):
     nllint_cache_epoch: str = "1"
     nllint_worker_enabled: bool = True
     nllint_agent_worker_slots: int = Field(1, ge=1, le=4)
-    nllint_worker_slots: int = Field(4, ge=1, le=32)
-    nllint_decision_requests_per_minute: int = Field(120, ge=1, le=6000)
-    nllint_range_requests_per_minute: int = Field(60, ge=1, le=6000)
+    nllint_worker_slots: int = Field(12, ge=1, le=32)
+    nllint_decision_requests_per_minute: int = Field(240, ge=1, le=6000)
+    nllint_range_requests_per_minute: int = Field(120, ge=1, le=6000)
     nllint_annotation_delay_seconds: int = Field(60, ge=0, le=3600)
     langfuse_public_key: str = Field(min_length=1)
     langfuse_secret_key: SecretStr = Field(min_length=1)

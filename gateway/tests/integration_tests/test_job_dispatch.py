@@ -1,7 +1,9 @@
 """Post-commit dispatch must never publish rolled-back work."""
 
+import asyncio
 import os
 import unittest
+from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock
 
 from pydantic import ValidationError
@@ -24,6 +26,32 @@ class JobPayloadTest(unittest.TestCase):
 
 @unittest.skipUnless(os.getenv("NLLINT_TEST_DATABASE_URL"), "needs disposable Postgres")
 class JobDispatchTest(unittest.IsolatedAsyncioTestCase):
+    async def test_provider_backoff_is_shared_and_grows_after_retry(self):
+        url = os.environ["NLLINT_TEST_DATABASE_URL"]
+        first = await Database.connect(url)
+        self.addAsyncCleanup(first.close)
+        second = await Database.connect(url)
+        self.addAsyncCleanup(second.close)
+
+        delays = await asyncio.wait_for(
+            asyncio.gather(
+                first.backoff("ranges", None), second.backoff("ranges", None)
+            ),
+            timeout=5,
+        )
+        for delay in delays:
+            self.assertLessEqual(delay, 1)
+        self.assertGreater(await second.reserve("ranges", 6000), 0)
+        self.assertLess(await second.reserve("decision", 6000), 0.5)
+
+        await asyncio.sleep(max(delays) + 0.05)
+        self.assertEqual(await second.reserve("ranges", 6000), 0)
+        self.assertEqual(await second.backoff("ranges", None), 2)
+        self.assertGreater(
+            await first.backoff("ranges", datetime.now(UTC) + timedelta(seconds=3)), 2
+        )
+        self.assertGreater(await second.reserve("ranges", 6000), 2)
+
     async def test_dispatch_after_commit_only(self):
         db = await Database.connect(os.environ["NLLINT_TEST_DATABASE_URL"])
         self.addAsyncCleanup(db.close)

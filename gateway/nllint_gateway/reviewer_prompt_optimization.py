@@ -81,10 +81,14 @@ async def propose_reviewer_instructions(
     model: str,
     services: ReviewServices,
 ) -> str:
-    await services.wait_for_agent_capacity()
-
     try:
-        async with httpx.AsyncClient(timeout=90) as http:
+        async with (
+            asyncio.timeout(180),
+            httpx.AsyncClient(
+                timeout=90, event_hooks={"response": [services.backoff_agent]}
+            ) as http,
+        ):
+            await services.wait_for_agent_capacity()
             response = await http.post(
                 "https://openrouter.ai/api/v1/chat/completions",
                 headers={
@@ -129,6 +133,7 @@ async def propose_reviewer_instructions(
             return candidate
     except (
         httpx.HTTPError,
+        TimeoutError,
         AttributeError,
         ValueError,
         IndexError,
