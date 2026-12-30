@@ -19,7 +19,7 @@ UVICORN = $(GATEWAY_RUN) uvicorn nllint_gateway.main:app --host $(API_HOST) --po
 VITE = pnpm --dir gateway/web run dev -- --host 127.0.0.1 --port $(WEB_PORT) --strictPort
 
 .PHONY: web-icons help dev api-dev web-dev serve web-install web-build modal-serve deploy worker
-.PHONY: db-migrate db-check daemon-start daemon-stop daemon-restart cli-build cli-release cli-install cli-run cli-watch ide-package ide-install skill-install check test
+.PHONY: db-migrate db-migrate-remote db-check daemon-start daemon-stop daemon-restart cli-build cli-release cli-install cli-run cli-watch ide-package ide-install skill-install check test
 .PHONY: format format-check lint lint-python lint-typescript nllint offline-eval
 
 help: ## List commands and their configurable arguments
@@ -78,6 +78,9 @@ worker: ## Run a standalone local queue worker
 
 db-migrate: ## Apply the schema using DATABASE_MIGRATION_URL
 	$(GATEWAY_RUN) python -m nllint_gateway.database_command migrate
+
+db-migrate-remote: ## Apply the schema using REMOTE_DATABASE_URL
+	$(GATEWAY_RUN) sh -ec 'DATABASE_MIGRATION_URL="$${REMOTE_DATABASE_URL:?Set REMOTE_DATABASE_URL to the direct remote migration role DSN}" exec python -m nllint_gateway.database_command migrate'
 
 db-check: ## Verify DATABASE_URL and the restricted runtime role
 	$(GATEWAY_RUN) python -m nllint_gateway.database_command check
