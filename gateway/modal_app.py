@@ -56,6 +56,8 @@ async def process_lint(payload: str) -> None:
     from nllint_gateway.main import open_services
 
     job = Job.receive(payload, "lint")
+    if job.delay_seconds:
+        await asyncio.sleep(job.delay_seconds)
     async with open_services(dispatch_jobs, migrate=False) as services:
         worker = Worker(
             services.db, services.providers, services.settings, services.routing
@@ -81,7 +83,7 @@ async def process_agent(payload: str) -> None:
 
 
 @app.function(
-    image=image, secrets=secrets, schedule=modal.Period(minutes=1), max_containers=1
+    image=image, secrets=secrets, schedule=modal.Period(minutes=20), max_containers=1
 )
 async def recover_due_jobs():
     """Resubmit delayed work and recover a missed submission after database commit."""

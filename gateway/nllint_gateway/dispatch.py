@@ -12,6 +12,7 @@ class Job(BaseModel):
     kind: JobKind
     id: int = Field(gt=0)
     position: int = Field(default=0, ge=0)
+    delay_seconds: float = Field(default=0, ge=0, allow_inf_nan=False)
 
     @classmethod
     def receive(cls, payload: str, expected: JobKind) -> "Job":

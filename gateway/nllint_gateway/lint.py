@@ -206,7 +206,49 @@ async def results(
     body: LintStatusRequest, request: Request, key_id: int = Depends(client_key)
 ) -> list[LintResult]:
     async with request_db(request, readonly=True) as conn:
-        return await read_results(conn, body.ids, key_id)
+        response = await read_results(conn, body.ids, key_id)
+    if services_for(request.app).db.dispatch is not None:
+        pending = [result.id for result in response if result.status == "pending"]
+        if pending:
+            async with request_db(request) as conn:
+                await recover_polled_runs(conn, pending, key_id)
+    return response
+
+
+async def recover_polled_runs(
+    conn: Connection, trace_ids: list[str], key_id: int
+) -> None:
+    # Give the original dispatch a head start and skip runs a worker already holds.
+    rows = await conn.fetch(
+        """
+        WITH due AS (
+            SELECT r.id FROM runs r
+            JOIN file_rules f ON f.id=r.pair_id
+            WHERE r.stage IN ('file','ranges','adjudication')
+              AND r.available_at <= now() - interval '5 seconds'
+              AND (r.last_recovery_at IS NULL
+                   OR r.last_recovery_at <= now() - interval '15 seconds')
+              AND f.file_label IS DISTINCT FROM false
+              AND EXISTS (
+                  SELECT 1 FROM trace_runs tr JOIN traces t ON t.id=tr.trace_id
+                  WHERE tr.run_id=r.id AND t.id=ANY($1::text[]) AND t.key_id=$2
+              )
+            ORDER BY r.id
+            FOR UPDATE OF r SKIP LOCKED
+        ), requeued AS (
+            UPDATE runs r SET last_recovery_at=now()
+            FROM due WHERE r.id=due.id
+            RETURNING r.id, r.stage, r.batch_id
+        )
+        SELECT min(id) AS id FROM requeued
+        GROUP BY CASE WHEN stage='file' THEN batch_id END,
+                 CASE WHEN stage<>'file' THEN id END
+        """,
+        trace_ids,
+        key_id,
+    )
+    if rows:
+        await notify_work(conn, "lint", [(row["id"],) for row in rows])
 
 
 @router.get(

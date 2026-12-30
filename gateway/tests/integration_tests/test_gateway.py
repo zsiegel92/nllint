@@ -21,11 +21,13 @@ from pydantic_ai.models.function import FunctionModel
 
 from nllint_gateway.agentic import AgentEvaluation, AgentIdentity
 from nllint_gateway.contracts import LineRange
+from nllint_gateway.jobs import Worker
 from nllint_gateway.lint import ReadyLintResult, RuleResult
-from nllint_gateway.main import app
+from nllint_gateway.main import app, create_app
 from nllint_gateway.provider_requests import ProviderRequestOptions
 from nllint_gateway.providers import Decision, Providers
 from nllint_gateway.reviewer_prompt_optimization import ReviewerPromptResult
+from nllint_gateway.services import services_for
 
 UI = {"X-NLLint-UI": "1"}
 
@@ -34,6 +36,108 @@ UI = {"X-NLLint-UI": "1"}
     os.environ.get("NLLINT_TEST_DATABASE_URL"), "set NLLINT_TEST_DATABASE_URL"
 )
 class GatewayTest(unittest.TestCase):
+    def test_active_poll_recovers_missed_dispatch_and_worker_retries(self):
+        user = 50_000_000 + randbelow(1_000_000_000)
+        env = {
+            "DATABASE_URL": os.environ["NLLINT_TEST_DATABASE_URL"],
+            "NLLINT_SESSION_SECRET": "local-integration-signing-secret-123456",
+            "NLLINT_PROVIDER_ENCRYPTION_KEY": Fernet.generate_key().decode(),
+            "TYPESAFE_API_KEY": "mock",
+            "OPENROUTER_API_KEY": "mock",
+            "LANGFUSE_PUBLIC_KEY": "pk-test",
+            "LANGFUSE_SECRET_KEY": "sk-test",
+            "LANGFUSE_TRACING_ENABLED": "false",
+            "NLLINT_ANNOTATION_DELAY_SECONDS": "60",
+            "NLLINT_APP_URL": "http://127.0.0.1",
+            "GITHUB_CLIENT_ID": "test-client",
+            "GITHUB_CLIENT_SECRET": "mock",
+            "ALLOWED_GITHUB_USER_IDS": str(user),
+        }
+        dispatch = AsyncMock(side_effect=RuntimeError("submission missed"))
+        hosted = create_app(dispatch)
+        with (
+            patch.dict(os.environ, env),
+            TestClient(hosted, base_url=env["NLLINT_APP_URL"]) as client,
+        ):
+            self.login(client, user)
+            key = self.key(client)
+            trace = self.submit(
+                client,
+                key,
+                {
+                    "project": "recovery",
+                    "path": "sample.py",
+                    "source": "pass",
+                    "prompt": "",
+                    "rules": [
+                        {"id": "a", "path": "rules/a.md", "text": "Find violations"}
+                    ],
+                },
+            )
+            submitted = dispatch.await_args
+            portal = client.portal
+            assert submitted is not None and portal is not None
+            run = submitted.args[0][0]
+            dispatch.reset_mock(side_effect=True)
+            services = services_for(hosted)
+            worker = Worker(
+                services.db, services.providers, services.settings, services.routing
+            )
+
+            async def make_stale():
+                async with services.db.tenant(user) as conn:
+                    await conn.execute(
+                        "UPDATE runs SET available_at=now()-interval '6 seconds' WHERE id=$1",
+                        run.id,
+                    )
+
+            def poll():
+                return self.json(
+                    client.post("/v1/lint/results", headers=key, json={"ids": [trace]})
+                )[0]["status"]
+
+            self.assertEqual(poll(), "pending")
+            dispatch.assert_not_awaited()
+            portal.call(make_stale)
+            self.assertEqual(poll(), "pending")
+            dispatch.assert_awaited_once_with([run])
+            self.assertEqual(poll(), "pending")
+            dispatch.assert_awaited_once()
+
+            async def tick():
+                with patch.object(worker, "reserve", return_value=None):
+                    return await worker.tick(slot=None, user_id=user, run_id=run.id)
+
+            with patch.object(
+                Providers, "decisions", side_effect=RuntimeError("temporary")
+            ):
+                self.assertEqual(portal.call(tick), 5)
+                self.assertIsNone(portal.call(tick))
+            portal.call(make_stale)
+
+            async def decisions(_, batch, state, instructions, route, **kwargs):
+                return {key: Decision(False, 0.95, route.model) for key in instructions}
+
+            with patch.object(Providers, "decisions", decisions):
+                self.assertEqual(portal.call(tick), 0)
+            self.assertEqual(poll(), "ready")
+            dispatch.assert_awaited_once()
+            pair_id = self.wait(client, key, trace)[0].pair_id
+            dispatch.reset_mock()
+            self.json(
+                client.put(
+                    f"/api/pairs/{pair_id}/file", headers=UI, json={"decision": True}
+                )
+            )
+            dispatch.assert_awaited_once()
+            annotation = dispatch.await_args
+            assert annotation is not None
+            delayed = annotation.args[0][0]
+            self.assertEqual(delayed.id, run.id)
+            self.assertGreater(delayed.delay_seconds, 59)
+            self.assertEqual(poll(), "pending")
+            dispatch.assert_awaited_once()
+
     def test_review_provider_versions_and_tenant_isolation(self):
         user = 50_000_000 + randbelow(1_000_000_000)
         other = user + 1

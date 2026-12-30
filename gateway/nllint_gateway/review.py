@@ -1069,22 +1069,25 @@ async def write_file_annotation(
 
 async def schedule(conn: Connection, pair_id: int, version: str, delay: int) -> None:
     # The same row and transition serve debounced annotations and immediate review.
-    updated = await conn.fetchval(
+    updated = await conn.fetchrow(
         """
         UPDATE runs r SET stage='ranges', attempts=0,
           available_at=LEAST(
             CASE WHEN stage='ranges' THEN available_at ELSE 'infinity'::timestamptz END,
-            now()+make_interval(secs => $3)), error=NULL
+            clock_timestamp()+make_interval(secs => $3)), error=NULL
         WHERE pair_id=$1 AND version=$2 AND stage IN ('ready','ranges','failed')
         AND EXISTS (SELECT 1 FROM questions q WHERE q.run_id=r.id AND q.stage='file' AND NOT q.decision)
-        AND NOT EXISTS (SELECT 1 FROM questions q WHERE q.run_id=r.id AND q.stage='ranges') RETURNING r.id
+        AND NOT EXISTS (SELECT 1 FROM questions q WHERE q.run_id=r.id AND q.stage='ranges')
+        RETURNING r.id, greatest(0, extract(epoch FROM r.available_at-clock_timestamp()))::float8 AS delay
     """,
         pair_id,
         version,
         delay,
     )
-    if updated is not None and not delay:
-        await notify_work(conn, "lint", [(updated,)])
+    if updated is not None:
+        await notify_work(
+            conn, "lint", [(updated["id"],)], delay_seconds=updated["delay"]
+        )
 
 
 @router.post("/runs/{run_id}/find-ranges")

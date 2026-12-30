@@ -1,5 +1,5 @@
 import logging
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 
 from asyncpg import Record
 from httpx import HTTPStatusError
@@ -199,15 +199,21 @@ class Worker:
                 """
                 UPDATE runs SET attempts=attempts+1,
                 stage=CASE WHEN attempts>=2 THEN 'failed' ELSE stage END,
-                available_at=clock_timestamp() + make_interval(secs => (5 * power(3, attempts))),
-                error=$2 WHERE id=ANY($1::bigint[]) RETURNING id,stage
+                available_at=statement_timestamp() + make_interval(secs => (5 * power(3, attempts))),
+                error=$2 WHERE id=ANY($1::bigint[])
+                RETURNING id, stage,
+                    extract(epoch FROM available_at-statement_timestamp())::float8 AS delay
             """,
                 selected,
                 error_type,
             )
+            retry_delays: list[float] = []
             for run in updated:
-                if run["stage"] == "failed" and stage != "file":
+                if run["stage"] != "failed":
+                    retry_delays.append(float(run["delay"]))
+                elif stage != "file":
                     await schedule_trigger(conn, run["id"])
+            return min(retry_delays, default=0)
         return 0
 
     def audit(self, row: LintRun, stage: str, run_ids: list[int]) -> ProviderAudit:
@@ -454,5 +460,8 @@ async def advance(
     )
     if stage in {"ranges", "ready"}:
         await schedule_trigger(conn, run_id, awaiting_candidates=stage == "ranges")
-    if stage in {"ranges", "adjudication"} and available is None:
-        await notify_work(conn, "lint", [(run_id,)])
+    if stage in {"ranges", "adjudication"}:
+        delay = (
+            max(0, (available - datetime.now(UTC)).total_seconds()) if available else 0
+        )
+        await notify_work(conn, "lint", [(run_id,)], delay_seconds=delay)

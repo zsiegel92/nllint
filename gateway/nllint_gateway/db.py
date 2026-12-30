@@ -15,7 +15,7 @@ from .dispatch import DispatchJobs, Job, JobKind
 from .settings import Settings
 
 # Each tenant transaction collects its own dispatches until commit.
-_pending: ContextVar[set[tuple[JobKind, int, int]] | None] = ContextVar(
+_pending: ContextVar[dict[tuple[JobKind, int, int], float] | None] = ContextVar(
     "pending_jobs", default=None
 )
 
@@ -109,8 +109,8 @@ class Database:
         if type(user_id) is not int or user_id < 0:
             raise ValueError("An authenticated user ID is required")
         dispatch = self.dispatch
-        pending: set[tuple[JobKind, int, int]] | None = (
-            set() if dispatch is not None and not readonly else None
+        pending: dict[tuple[JobKind, int, int], float] | None = (
+            {} if dispatch is not None and not readonly else None
         )
         token = _pending.set(pending)
         try:
@@ -125,8 +125,14 @@ class Database:
             try:
                 await dispatch(
                     [
-                        Job(user_id=user_id, kind=kind, id=id_, position=pos)
-                        for kind, id_, pos in pending
+                        Job(
+                            user_id=user_id,
+                            kind=kind,
+                            id=id_,
+                            position=pos,
+                            delay_seconds=delay,
+                        )
+                        for (kind, id_, pos), delay in pending.items()
                     ]
                 )
             except Exception:
@@ -218,9 +224,13 @@ async def notify_work(
     conn: Connection,
     kind: JobKind,
     ids: Iterable[tuple[int] | tuple[int, int]],
+    *,
+    delay_seconds: float = 0,
 ) -> None:
     if (pending := _pending.get()) is not None:
-        pending.update((kind, key[0], key[1] if len(key) == 2 else 0) for key in ids)
+        for key in ids:
+            job = (kind, key[0], key[1] if len(key) == 2 else 0)
+            pending[job] = min(pending.get(job, delay_seconds), delay_seconds)
         return
     _ = await conn.execute("SELECT pg_notify('nllint_queue', '')")
 

@@ -118,6 +118,7 @@ CREATE TABLE IF NOT EXISTS runs (
     FOREIGN KEY (user_id,batch_id) REFERENCES traces(user_id,id),
     FOREIGN KEY (user_id,provider_version_id) REFERENCES provider_versions(user_id,id)
 );
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS last_recovery_at timestamptz;
 CREATE INDEX IF NOT EXISTS runs_by_content ON runs (cache_identity,id);
 CREATE INDEX IF NOT EXISTS runs_queue ON runs (user_id, available_at, id)
     WHERE stage IN ('file','ranges','adjudication');
