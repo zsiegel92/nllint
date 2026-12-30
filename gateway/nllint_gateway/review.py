@@ -27,6 +27,7 @@ from .lint import result_ranges
 from .routing import RoutingEdit
 from .services import ReviewServices, principal_for, request_db, services_for
 from .settings import Settings
+from .sql_annotation_singleton import sql
 from .trace_search import (
     ANNOTATION_FILTERS,
     FILTERS,
@@ -46,7 +47,7 @@ from .trace_search import (
 router = APIRouter(prefix="/api", dependencies=[Depends(operator)])
 
 
-CELL = f"""
+CELL: sql = f"""
     SELECT r.id AS run_id, r.batch_id, r.stage, r.error, f.id AS pair_id,
            f.file_label, f.labeler_identity::text AS labeler_identity, f.rule_path, f.file_hash, f.rule_hash, tr.rule_id,
            tr.trace_id, {RULE_VERSION_ID} AS rule_version, {SPLIT_SQL} AS split,
@@ -62,22 +63,21 @@ CELL = f"""
 @router.get("/keys")
 async def keys(request: Request):
     async with request_db(request, readonly=True) as conn:
-        return [
-            dict(row)
-            for row in await conn.fetch("""
+        select_api_keys: sql = """
             SELECT id,name,prefix,created_at,revoked_at FROM api_keys ORDER BY created_at DESC
-        """)
-        ]
+        """
+        return [dict(row) for row in await conn.fetch(select_api_keys)]
 
 
 @router.post("/keys", status_code=201)
 async def create_key(body: KeyName, request: Request):
     async with request_db(request) as conn:
         secret = mint_key()
-        row = await conn.fetchrow(
-            """
+        row_query: sql = """
             INSERT INTO api_keys(name,digest,prefix) VALUES ($1,$2,$3) RETURNING id,name,prefix,created_at
-        """,
+        """
+        row = await conn.fetchrow(
+            row_query,
             body.name,
             digest_key(secret),
             secret[:14],
@@ -89,10 +89,11 @@ async def create_key(body: KeyName, request: Request):
 @router.delete("/keys/{key_id}", status_code=204)
 async def revoke_key(key_id: int, request: Request):
     async with request_db(request) as conn:
-        _ = await conn.execute(
-            """
+        update_api_keys: sql = """
             UPDATE api_keys SET revoked_at=coalesce(revoked_at,now()) WHERE id=$1
-        """,
+        """
+        _ = await conn.execute(
+            update_api_keys,
             key_id,
         )
 
@@ -108,10 +109,7 @@ async def list_projects(
     principal: Principal, services: ReviewServices, key_id: int | None = None
 ):
     async with services.db.tenant(principal.user_id, readonly=True) as conn:
-        return [
-            dict(row)
-            for row in await conn.fetch(
-                """
+        select_projects: sql = """
             SELECT p.name,p.id,parent.name AS parent, coalesce(r.rules,0) AS rules,
                    coalesce(t.requests,0) AS requests
             FROM projects p LEFT JOIN projects parent ON p.parent_id=parent.id
@@ -124,7 +122,11 @@ async def list_projects(
                 FROM traces WHERE $1::bigint IS NULL OR key_id=$1 GROUP BY project_id
             ) t ON t.project_id=p.id
             WHERE $1::bigint IS NULL OR t.requests IS NOT NULL ORDER BY p.name
-        """,
+        """
+        return [
+            dict(row)
+            for row in await conn.fetch(
+                select_projects,
                 key_id,
             )
         ]
@@ -133,8 +135,11 @@ async def list_projects(
 @router.post("/projects", status_code=201)
 async def create_project(body: NewProject, request: Request):
     async with request_db(request) as conn:
+        project_query: sql = """
+            INSERT INTO projects(name) VALUES ($1) ON CONFLICT DO NOTHING RETURNING id,name
+        """
         project = await conn.fetchrow(
-            "INSERT INTO projects(name) VALUES ($1) ON CONFLICT DO NOTHING RETURNING id,name",
+            project_query,
             body.name,
         )
         if project is None:
@@ -145,29 +150,29 @@ async def create_project(body: NewProject, request: Request):
 @router.put("/projects/{project_id}/inheritance", status_code=204)
 async def inheritance(project_id: int, body: Inheritance, request: Request):
     async with request_db(request) as conn:
-        _ = await conn.execute("SELECT pg_advisory_xact_lock(160307, 0)")
+        pg_advisory_xact_lock_query: sql = """SELECT pg_advisory_xact_lock(160307, 0)"""
+        _ = await conn.execute(pg_advisory_xact_lock_query)
         parent_id = None
         if body.parent:
-            parent_id = await conn.fetchval(
-                "SELECT id FROM projects WHERE name=$1", body.parent
-            )
+            parent_id_query: sql = """SELECT id FROM projects WHERE name=$1"""
+            parent_id = await conn.fetchval(parent_id_query, body.parent)
             if parent_id is None:
                 raise HTTPException(404, "Parent project not found")
-            cycle = await conn.fetchval(
-                """
+            cycle_query: sql = """
                 WITH RECURSIVE ancestors AS (
                     SELECT id,parent_id FROM projects WHERE id=$1
                     UNION ALL SELECT p.id,p.parent_id FROM ancestors a JOIN projects p ON p.id=a.parent_id
                 ) SELECT EXISTS(SELECT 1 FROM ancestors WHERE id=$2)
-            """,
+            """
+            cycle = await conn.fetchval(
+                cycle_query,
                 parent_id,
                 project_id,
             )
             if cycle:
                 raise HTTPException(409, "Inheritance would create a cycle")
-        result = await conn.execute(
-            "UPDATE projects SET parent_id=$2 WHERE id=$1", project_id, parent_id
-        )
+        result_query: sql = """UPDATE projects SET parent_id=$2 WHERE id=$1"""
+        result = await conn.execute(result_query, project_id, parent_id)
         if result == "UPDATE 0":
             raise HTTPException(404, "Project not found")
 
@@ -175,9 +180,8 @@ async def inheritance(project_id: int, body: Inheritance, request: Request):
 @router.get("/projects/{project_id}/routing")
 async def provider_routing(project_id: int, request: Request):
     async with request_db(request, readonly=True) as conn:
-        project = await conn.fetchrow(
-            "SELECT routing FROM projects WHERE id=$1", project_id
-        )
+        project_query: sql = """SELECT routing FROM projects WHERE id=$1"""
+        project = await conn.fetchrow(project_query, project_id)
         if project is None:
             raise HTTPException(404, "Project not found")
     routing = services_for(request.app).routing
@@ -188,9 +192,8 @@ async def provider_routing(project_id: int, request: Request):
 async def update_routing(project_id: int, body: RoutingEdit, request: Request):
     routing = services_for(request.app).routing
     async with request_db(request) as conn:
-        project = await conn.fetchrow(
-            "SELECT routing FROM projects WHERE id=$1 FOR UPDATE", project_id
-        )
+        project_query: sql = """SELECT routing FROM projects WHERE id=$1 FOR UPDATE"""
+        project = await conn.fetchrow(project_query, project_id)
         if project is None:
             raise HTTPException(404, "Project not found")
         updated = routing.update(project["routing"], body)
@@ -198,19 +201,15 @@ async def update_routing(project_id: int, body: RoutingEdit, request: Request):
         _ = await routing.snapshot(
             conn, project_id, routing.version(effective), effective
         )
-        _ = await conn.execute(
-            "UPDATE projects SET routing=$2 WHERE id=$1", project_id, updated
-        )
+        update_projects: sql = """UPDATE projects SET routing=$2 WHERE id=$1"""
+        _ = await conn.execute(update_projects, project_id, updated)
     return routing.view(updated)
 
 
 @router.get("/history")
 async def history(project_id: int, rule: str, request: Request):
     async with request_db(request, readonly=True) as conn:
-        return [
-            dict(row)
-            for row in await conn.fetch(
-                """
+        select_projects: sql = """
             WITH RECURSIVE lineage AS (
                 SELECT id,parent_id,name FROM projects WHERE id=$1
                 UNION ALL SELECT p.id,p.parent_id,p.name FROM lineage l JOIN projects p ON p.id=l.parent_id
@@ -222,7 +221,11 @@ async def history(project_id: int, rule: str, request: Request):
             JOIN runs r ON r.pair_id=f.id JOIN traces t ON t.id=r.batch_id
             WHERE f.rule_path=$2 GROUP BY l.name,f.rule_path,f.rule_hash,x.body
             ORDER BY first_seen DESC
-        """,
+        """
+        return [
+            dict(row)
+            for row in await conn.fetch(
+                select_projects,
                 project_id,
                 rule,
             )
@@ -239,8 +242,7 @@ async def rules(
     rule_version: list[str] = Query(default=[], max_length=100),
 ):
     async with request_db(request, readonly=True) as conn:
-        rows = await conn.fetch(
-            f"""
+        rows_query: sql = f"""
             WITH versions AS (
                 SELECT DISTINCT r.id AS run_id, {RULE_VERSION_ID} AS id,
                        tr.rule_id AS name,f.rule_path AS path,f.rule_hash AS hash,p.name AS project
@@ -265,7 +267,9 @@ async def rules(
             {RANGE_COUNTS}
             GROUP BY p.id,p.name,p.path,p.hash,p.project
             ORDER BY p.id=ANY($5::text[]) DESC,p.name,p.path,p.project,p.hash
-            """,
+        """
+        rows = await conn.fetch(
+            rows_query,
             key_id,
             project,
             trace_id,
@@ -355,11 +359,12 @@ async def find_traces(
     async with services.db.tenant(principal.user_id, readonly=True) as conn:
         rows = await search_rows(conn, body)
         page = rows[:limit]
-        cells = await conn.fetch(
-            f"""
+        cells_query: sql = f"""
             {CELL} WHERE tr.trace_id=ANY($1::text[]) AND ($2::text IS NULL OR f.rule_path=$2)
             ORDER BY f.rule_path
-        """,
+        """
+        cells = await conn.fetch(
+            cells_query,
             [row.id for row in page],
             rule,
         )
@@ -372,11 +377,12 @@ async def find_traces(
             conn, [cell["run_id"] for cell in cells], summary_only=body.summary_only
         )
         with_ranges = {row["pair_id"] for row in cells if ranges.get(row["run_id"])}
-        sources = await conn.fetch(
-            """
+        sources_query: sql = """
             SELECT f.id,x.body FROM file_rules f JOIN texts x ON (x.key_id,x.hash)=(f.key_id,f.file_hash)
             WHERE f.id=ANY($1::bigint[])
-        """,
+        """
+        sources = await conn.fetch(
+            sources_query,
             list(with_ranges),
         )
         lines_by_pair = {
@@ -458,8 +464,7 @@ async def trace_source(trace_id: str, request: Request):
 
 async def read_source(trace_id: str, principal: Principal, services: ReviewServices):
     async with services.db.tenant(principal.user_id, readonly=True) as conn:
-        row = await conn.fetchrow(
-            """
+        row_query: sql = """
             SELECT t.file_path, s.body AS source
             FROM traces t
             JOIN LATERAL (
@@ -469,7 +474,9 @@ async def read_source(trace_id: str, principal: Principal, services: ReviewServi
             ) file ON true
             JOIN texts s ON (s.key_id,s.hash)=(file.key_id,file.file_hash)
             WHERE t.id=$1
-        """,
+        """
+        row = await conn.fetchrow(
+            row_query,
             trace_id,
         )
         if row is None:
@@ -491,8 +498,7 @@ class ReviewRange(TypedDict):
 async def review_ranges(
     conn: Connection, ids: Sequence[int]
 ) -> defaultdict[int, list[ReviewRange]]:
-    rows = await conn.fetch(
-        """
+    rows_query: sql = """
         SELECT r.id AS run_id, details.*
         FROM runs r CROSS JOIN LATERAL (
             SELECT coalesce(c.start_line,l.start_line) AS start,
@@ -505,7 +511,9 @@ async def review_ranges(
             AND (q.start_line,q.end_line)=(c.start_line,c.end_line)
         ) details WHERE r.id=ANY($1::bigint[])
         ORDER BY details.start,details.end
-    """,
+    """
+    rows = await conn.fetch(
+        rows_query,
         ids,
     )
     by_run: defaultdict[int, list[ReviewRange]] = defaultdict(list)
@@ -564,8 +572,7 @@ async def run_evidence(
     span: LineRange | None = None,
 ):
     async with services.db.tenant(principal.user_id, readonly=True) as conn:
-        row = await conn.fetchrow(
-            f"""
+        row_query: sql = f"""
             {CELL}
             WHERE tr.trace_id=r.batch_id
             AND r.id=coalesce($1, (
@@ -573,29 +580,33 @@ async def run_evidence(
                 ORDER BY (stage='ready') DESC, id DESC LIMIT 1
             ))
             AND ($2::bigint IS NULL OR f.id=$2)
-        """,
+        """
+        row = await conn.fetchrow(
+            row_query,
             run_id,
             pair_id,
         )
         if not row:
             raise HTTPException(404, "Run not found for the requested review target")
         selected_run: int = row["run_id"]
-        source = await conn.fetchrow(
-            """
+        source_query: sql = """
             SELECT x.body AS source,y.body AS rule,f.file_path
             FROM file_rules f JOIN texts x ON (x.key_id,x.hash)=(f.key_id,f.file_hash)
             JOIN texts y ON (y.key_id,y.hash)=(f.key_id,f.rule_hash) WHERE f.id=$1
-        """,
+        """
+        source = await conn.fetchrow(
+            source_query,
             row["pair_id"],
         )
         if source is None:
             raise HTTPException(404, "Stored source not found")
-        automatic = await conn.fetchrow(
-            """SELECT j.id AS request_id,j.labeler->>'name' AS agent,i.status,
+        automatic_query: sql = """SELECT j.id AS request_id,j.labeler->>'name' AS agent,i.status,
                       CASE WHEN j.trigger_candidates IS NULL THEN 'file' ELSE 'instance' END AS kind,
                       i.result->>'error' AS error,(i.result->'decisions')::text AS decisions
                FROM agent_requests j JOIN agent_request_items i ON i.request_id=j.id
-               WHERE j.trigger_run_id=$1""",
+               WHERE j.trigger_run_id=$1"""
+        automatic = await conn.fetchrow(
+            automatic_query,
             selected_run,
         )
         ranges = (await review_ranges(conn, [selected_run]))[selected_run]
@@ -647,18 +658,18 @@ async def run_evidence(
 @router.get("/runs/{run_id}/provider-requests")
 async def provider_requests(run_id: int, request: Request):
     async with request_db(request, readonly=True) as conn:
-        snapshot = await conn.fetchrow(
-            """
+        snapshot_query: sql = """
             SELECT v.id,v.version,v.routing FROM runs r
             JOIN provider_versions v ON v.id=r.provider_version_id
             WHERE r.id=$1
-        """,
+        """
+        snapshot = await conn.fetchrow(
+            snapshot_query,
             run_id,
         )
         if snapshot is None:
             raise HTTPException(404, "Run not found")
-        rows = await conn.fetch(
-            """
+        rows_query: sql = """
             SELECT p.id,p.provider_version_id,p.stage,p.started_at,p.question_count,
                    p.request_options, NOT (p.run_ids @> ARRAY[$1::bigint]) AS reused,
                    o.finished_at,o.http_status,o.transport_error,o.upstream_request_id,
@@ -669,7 +680,9 @@ async def provider_requests(run_id: int, request: Request):
                 SELECT provider_request_id FROM questions WHERE run_id=$1
             )
             ORDER BY p.started_at,p.id
-        """,
+        """
+        rows = await conn.fetch(
+            rows_query,
             run_id,
         )
     settings = services_for(request.app).routing.decode(snapshot["routing"])
@@ -706,21 +719,24 @@ class ReviewPair(Strict):
 
 
 async def lock_pair(conn: Connection, pair_id: int) -> ReviewPair:
-    row = await conn.fetchrow(
-        "SELECT key_id,project_id FROM file_rules WHERE id=$1", pair_id
-    )
+    row_query: sql = """SELECT key_id,project_id FROM file_rules WHERE id=$1"""
+    row = await conn.fetchrow(row_query, pair_id)
     if row is None:
         raise HTTPException(404, "File–rule pair not found")
+    lock_streams: sql = """
+        SELECT 1 FROM streams WHERE key_id=$1 AND project_id=$2 FOR UPDATE
+    """
     _ = await conn.execute(
-        "SELECT 1 FROM streams WHERE key_id=$1 AND project_id=$2 FOR UPDATE",
+        lock_streams,
         row["key_id"],
         row["project_id"],
     )
-    row = await conn.fetchrow(
-        """
+    locked_pair_query: sql = """
         SELECT id,key_id,project_id,file_hash,file_label,labeler_identity
         FROM file_rules WHERE id=$1
-        """,
+    """
+    row = await conn.fetchrow(
+        locked_pair_query,
         pair_id,
     )
     if row is None:
@@ -729,16 +745,16 @@ async def lock_pair(conn: Connection, pair_id: int) -> ReviewPair:
 
 
 async def revision(conn: Connection, pair: ReviewPair) -> None:
-    value = await conn.fetchval(
-        """
+    value_query: sql = """
         UPDATE streams SET cursor=cursor+1 WHERE key_id=$1 AND project_id=$2 RETURNING cursor
-    """,
+    """
+    value = await conn.fetchval(
+        value_query,
         pair.key_id,
         pair.project_id,
     )
-    _ = await conn.execute(
-        "UPDATE file_rules SET revision=$2 WHERE id=$1", pair.id, value
-    )
+    update_file_rules: sql = """UPDATE file_rules SET revision=$2 WHERE id=$1"""
+    _ = await conn.execute(update_file_rules, pair.id, value)
 
 
 _IDENTITY_JSON = TypeAdapter(dict[str, JsonValue] | None)
@@ -752,11 +768,12 @@ async def agent_labels(
     conn: Connection, ids: Sequence[int], *, summary_only: bool = False
 ):
     labels: defaultdict[int, list[dict[str, Any]]] = defaultdict(list)
-    for row in await conn.fetch(
-        """
+    select_agentic_labels: sql = """
         SELECT run_id,labeler_id,ranges::text,labeler_identity::text
         FROM agentic_labels WHERE run_id=ANY($1::bigint[]) ORDER BY labeler_id
-    """,
+    """
+    for row in await conn.fetch(
+        select_agentic_labels,
         ids,
     ):
         label = StoredAgentLabel.model_validate(
@@ -878,11 +895,12 @@ async def record_annotation(
                 ),
             }
         )
-    _ = await conn.execute(
-        """
+    insert_annotation_history: sql = """
         INSERT INTO annotation_history(pair_id,start_line,end_line,decision,labeler_identity)
         VALUES ($1,$2,$3,$4,$5::jsonb)
-    """,
+    """
+    _ = await conn.execute(
+        insert_annotation_history,
         pair_id,
         start,
         end,
@@ -899,11 +917,12 @@ async def annotation_history(
     offset: int = 0,
 ):
     async with services.db.tenant(principal.user_id, readonly=True) as conn:
-        rows = await conn.fetch(
-            """
+        rows_query: sql = """
             SELECT id,start_line AS start,end_line AS end,decision,labeler_identity::text,created_at
             FROM annotation_history WHERE pair_id=$1 ORDER BY id DESC LIMIT $2 OFFSET $3
-        """,
+        """
+        rows = await conn.fetch(
+            rows_query,
             pair_id,
             limit + 1,
             offset,
@@ -954,12 +973,13 @@ async def write_file_annotation(
         if kind == "BOT":
             if pair.file_label is not None:
                 protect_annotation(pair.labeler_identity)
-            if body.decision is False and await conn.fetchval(
-                """
+            select_range_annotations: sql = """
                 SELECT EXISTS (SELECT 1 FROM range_annotations
                     WHERE pair_id=$1 AND decision
                     AND labeler_identity->>'type' IS DISTINCT FROM 'BOT')
-            """,
+            """
+            if body.decision is False and await conn.fetchval(
+                select_range_annotations,
                 pair_id,
             ):
                 raise HTTPException(
@@ -970,22 +990,23 @@ async def write_file_annotation(
             raise HTTPException(
                 400, "Rejecting all ranges requires a negative file label"
             )
-        _ = await conn.execute(
-            "SELECT id FROM runs WHERE pair_id=$1 ORDER BY id FOR UPDATE", pair_id
-        )
-        project_settings = await conn.fetchval(
-            "SELECT routing FROM projects WHERE id=$1", pair.project_id
-        )
+        lock_runs: sql = """
+            SELECT id FROM runs WHERE pair_id=$1 ORDER BY id FOR UPDATE
+        """
+        _ = await conn.execute(lock_runs, pair_id)
+        project_settings_query: sql = """SELECT routing FROM projects WHERE id=$1"""
+        project_settings = await conn.fetchval(project_settings_query, pair.project_id)
         routing = services.routing
         version = routing.version(routing.effective(project_settings))
         changed = pair.file_label != body.decision or decode_identity(
             pair.labeler_identity
         ) != decode_identity(labeler)
         if changed:
-            _ = await conn.execute(
-                """
+            update_file_rules: sql = """
                 UPDATE file_rules SET file_label=$2,file_labeled_at=now(),force_requested=false,labeler_identity=$3::jsonb WHERE id=$1
-            """,
+            """
+            _ = await conn.execute(
+                update_file_rules,
                 pair_id,
                 body.decision,
                 labeler,
@@ -998,8 +1019,11 @@ async def write_file_annotation(
                     conn, pair_id, version, settings.nllint_annotation_delay_seconds
                 )
                 if body.run_id:
+                    observed_version_query: sql = """
+                        SELECT version FROM runs WHERE id=$1 AND pair_id=$2
+                    """
                     observed_version = await conn.fetchval(
-                        "SELECT version FROM runs WHERE id=$1 AND pair_id=$2",
+                        observed_version_query,
                         body.run_id,
                         pair_id,
                     )
@@ -1011,25 +1035,27 @@ async def write_file_annotation(
                             settings.nllint_annotation_delay_seconds,
                         )
             else:
-                _ = await conn.execute(
-                    """
+                update_runs: sql = """
                     UPDATE runs r SET stage='ready',attempts=0,error=NULL
                     WHERE pair_id=$1 AND stage='ranges' AND EXISTS (
                         SELECT 1 FROM questions q WHERE q.run_id=r.id AND q.stage='file' AND NOT q.decision
                     )
-                """,
+                """
+                _ = await conn.execute(
+                    update_runs,
                     pair_id,
                 )
         if body.reject_all:
-            candidates = await conn.fetch(
-                """
+            candidates_query: sql = """
                 SELECT c.start_line,c.end_line,a.labeler_identity,a.decision
                 FROM runs r JOIN range_candidates c ON c.run_id=r.id
                 LEFT JOIN range_annotations a
                   ON (a.pair_id,a.start_line,a.end_line)=(r.pair_id,c.start_line,c.end_line)
                 WHERE r.pair_id=$1
                 AND (r.id=$2::bigint OR ($2::bigint IS NULL AND r.version=$3))
-            """,
+            """
+            candidates = await conn.fetch(
+                candidates_query,
                 pair_id,
                 body.run_id,
                 version,
@@ -1047,13 +1073,14 @@ async def write_file_annotation(
                     row["labeler_identity"]
                 ) == decode_identity(range_labeler):
                     continue
-                _ = await conn.execute(
-                    """
+                insert_range_annotations: sql = """
                     INSERT INTO range_annotations(pair_id,start_line,end_line,decision,labeler_identity)
                     VALUES ($1,$2,$3,false,$4::jsonb)
                     ON CONFLICT (pair_id,start_line,end_line) DO UPDATE
                     SET decision=false,updated_at=now(),labeler_identity=EXCLUDED.labeler_identity
-                """,
+                """
+                _ = await conn.execute(
+                    insert_range_annotations,
                     pair_id,
                     start,
                     end,
@@ -1069,8 +1096,7 @@ async def write_file_annotation(
 
 async def schedule(conn: Connection, pair_id: int, version: str, delay: int) -> None:
     # The same row and transition serve debounced annotations and immediate review.
-    updated = await conn.fetchrow(
-        """
+    updated_query: sql = """
         UPDATE runs r SET stage='ranges', attempts=0,
           available_at=LEAST(
             CASE WHEN stage='ranges' THEN available_at ELSE 'infinity'::timestamptz END,
@@ -1079,7 +1105,9 @@ async def schedule(conn: Connection, pair_id: int, version: str, delay: int) -> 
         AND EXISTS (SELECT 1 FROM questions q WHERE q.run_id=r.id AND q.stage='file' AND NOT q.decision)
         AND NOT EXISTS (SELECT 1 FROM questions q WHERE q.run_id=r.id AND q.stage='ranges')
         RETURNING r.id, greatest(0, extract(epoch FROM r.available_at-clock_timestamp()))::float8 AS delay
-    """,
+    """
+    updated = await conn.fetchrow(
+        updated_query,
         pair_id,
         version,
         delay,
@@ -1093,16 +1121,19 @@ async def schedule(conn: Connection, pair_id: int, version: str, delay: int) -> 
 @router.post("/runs/{run_id}/find-ranges")
 async def find_ranges(run_id: int, request: Request):
     async with request_db(request) as conn:
-        run = await conn.fetchrow("SELECT * FROM runs WHERE id=$1", run_id)
+        run_query: sql = """SELECT * FROM runs WHERE id=$1"""
+        run = await conn.fetchrow(run_query, run_id)
         if run is None:
             raise HTTPException(404, "Run not found")
         pair = await lock_pair(conn, run["pair_id"])
         if not pair.file_label:
             raise HTTPException(409, "Label the file as violating first")
-        _ = await conn.execute("SELECT 1 FROM runs WHERE id=$1 FOR UPDATE", run_id)
-        _ = await conn.execute(
-            "UPDATE file_rules SET force_requested=true WHERE id=$1", pair.id
-        )
+        lock_runs: sql = """SELECT 1 FROM runs WHERE id=$1 FOR UPDATE"""
+        _ = await conn.execute(lock_runs, run_id)
+        update_file_rules: sql = """
+            UPDATE file_rules SET force_requested=true WHERE id=$1
+        """
+        _ = await conn.execute(update_file_rules, pair.id)
         await schedule(conn, pair.id, run["version"], 0)
         _ = await retry_run(conn, run_id)
     return {"trace_id": run["batch_id"]}
@@ -1117,14 +1148,15 @@ async def retry(run_id: int, request: Request):
 
 
 async def retry_run(conn: Connection, run_id: int) -> bool:
-    row = await conn.fetchrow(
-        """
+    row_query: sql = """
         UPDATE runs r SET stage=CASE
             WHEN EXISTS (SELECT 1 FROM questions q WHERE q.run_id=r.id AND q.stage='ranges') THEN 'adjudication'
             WHEN EXISTS (SELECT 1 FROM questions q WHERE q.run_id=r.id AND q.stage='file') THEN 'ranges'
             ELSE 'file' END, attempts=0,available_at=now(),error=NULL
         WHERE id=$1 AND stage='failed' RETURNING id
-    """,
+    """
+    row = await conn.fetchrow(
+        row_query,
         run_id,
     )
     if row is not None:
@@ -1152,8 +1184,9 @@ async def write_range_annotation(
     )
     async with services.db.tenant(principal.user_id) as conn:
         pair = await lock_pair(conn, pair_id)
+        source_query: sql = """SELECT body FROM texts WHERE (key_id,hash)=($1,$2)"""
         source = await conn.fetchval(
-            "SELECT body FROM texts WHERE (key_id,hash)=($1,$2)",
+            source_query,
             pair.key_id,
             pair.file_hash,
         )
@@ -1164,11 +1197,12 @@ async def write_range_annotation(
             or body.require_unannotated
             or body.expected_agent_decision is not None
         ):
-            existing = await conn.fetchrow(
-                """
+            existing_query: sql = """
                 SELECT decision,labeler_identity FROM range_annotations
                 WHERE (pair_id,start_line,end_line)=($1,$2,$3)
-            """,
+            """
+            existing = await conn.fetchrow(
+                existing_query,
                 pair_id,
                 body.start,
                 body.end,
@@ -1185,23 +1219,25 @@ async def write_range_annotation(
             if kind == "BOT" and existing is not None:
                 protect_annotation(existing["labeler_identity"])
         if body.decision is None:
-            result = await conn.execute(
-                """
+            result_query: sql = """
                 DELETE FROM range_annotations WHERE (pair_id,start_line,end_line)=($1,$2,$3)
-            """,
+            """
+            result = await conn.execute(
+                result_query,
                 pair_id,
                 body.start,
                 body.end,
             )
             changed = result != "DELETE 0"
         else:
-            result = await conn.execute(
-                """
+            upsert_range_annotation: sql = """
                 INSERT INTO range_annotations(pair_id,start_line,end_line,decision,labeler_identity) VALUES ($1,$2,$3,$4,$5::jsonb)
                 ON CONFLICT (pair_id,start_line,end_line) DO UPDATE SET decision=$4,updated_at=now(),labeler_identity=$5::jsonb
                 WHERE range_annotations.decision IS DISTINCT FROM $4
                    OR range_annotations.labeler_identity IS DISTINCT FROM $5::jsonb
-            """,
+            """
+            result = await conn.execute(
+                upsert_range_annotation,
                 pair_id,
                 body.start,
                 body.end,
@@ -1316,7 +1352,7 @@ async def training_records(
     include_review: bool = True,
     reviewer_origin: ReviewerOrigin | None = None,
 ) -> AsyncIterator[TrainingRecord]:
-    query = f"""
+    query: sql = f"""
         SELECT tr.trace_id,r.id AS run_id,f.id AS pair_id,r.version AS routing_version,
                r.provider_version_id,r.stage,r.error,p.name AS project,f.key_id,
                trace.created_at::text AS trace_created_at,trace.file_path,f.file_hash,
@@ -1389,11 +1425,12 @@ async def training_records(
                         or agent["labeler_id"] in agent_labeler_ids
                     ]
                 if include_history:
-                    events = await conn.fetch(
-                        """
+                    events_query: sql = """
                         SELECT start_line AS start,end_line AS end,decision,labeler_identity::text,created_at::text
                         FROM annotation_history WHERE pair_id=$1 ORDER BY id
-                        """,
+                    """
+                    events = await conn.fetch(
+                        events_query,
                         item.pair_id,
                     )
                     history: list[TrainingAnnotationEvent] = []
@@ -1489,7 +1526,7 @@ async def export(
     rule_version: list[str] = Query(default=[], max_length=100),
     include_agentic: bool = False,
 ):
-    query = f"""
+    query: sql = f"""
         SELECT f.id AS pair_id,p.name AS project,f.key_id,f.file_path,f.rule_path,f.file_label,f.labeler_identity::text,
                s.body AS source,t.body AS rule,q.body AS prompt,f.file_hash,f.rule_hash
         FROM file_rules f JOIN projects p ON p.id=f.project_id
@@ -1521,11 +1558,12 @@ async def export(
                             + "\n"
                         )
                     continue
-                region_rows = await conn.fetch(
-                    """
+                region_rows_query: sql = """
                     SELECT start_line AS start,end_line AS end,decision AS violates,labeler_identity::text
                     FROM range_annotations WHERE pair_id=$1 ORDER BY start_line,end_line
-                """,
+                """
+                region_rows = await conn.fetch(
+                    region_rows_query,
                     pair_id,
                 )
                 regions: list[dict[str, Any]] = [

@@ -7,6 +7,7 @@ from pydantic import BaseModel, JsonValue, field_validator
 
 from .db import Database
 from .provider_requests import ProviderRequestOptions
+from .sql_annotation_singleton import sql
 
 
 class AuditedResponse(BaseModel):
@@ -54,11 +55,12 @@ class ProviderAudit:
         # Commit independently so a rejected result, retry, or failed run write
         # cannot erase a provider attempt that may already have incurred usage.
         async with self.db.tenant(self.user_id) as conn:
-            self.request_id = await conn.fetchval(
-                """
+            insert_provider_requests: sql = """
                 INSERT INTO provider_requests(provider_version_id,trace_id,stage,run_ids,question_count,request_options)
                 VALUES ($1,$2,$3,$4,$5,$6::jsonb) RETURNING id
-                """,
+            """
+            self.request_id = await conn.fetchval(
+                insert_provider_requests,
                 self.provider_version_id,
                 self.trace_id,
                 self.stage,
@@ -92,13 +94,14 @@ class ProviderAudit:
             response.headers.get("x-request-id") if response is not None else None
         )
         async with self.db.tenant(self.user_id) as conn:
-            _ = await conn.execute(
-                """
+            insert_provider_request_results: sql = """
                 INSERT INTO provider_request_results(
                     request_id,http_status,transport_error,upstream_request_id,
                     resolved_model,resolved_service_tier,usage
                 ) VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb)
-                """,
+            """
+            _ = await conn.execute(
+                insert_provider_request_results,
                 self.request_id,
                 response.status_code if response is not None else None,
                 transport_error,

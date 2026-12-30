@@ -11,6 +11,7 @@ from .auth import Principal
 from .contracts import LineRange, Strict
 from .db import Connection, claim_worker_slot
 from .services import PrincipalOrigin, ReviewServices
+from .sql_annotation_singleton import sql
 from .trace_search import PIPELINE_DIFFERENCE
 
 LOG = logging.getLogger(__name__)
@@ -42,14 +43,15 @@ class AgentWorker:
         async with self.services.db.tenant(user_id) as conn:
             if not await claim_worker_slot(conn, "agent", slot):
                 return False
-            job = await conn.fetchrow(
-                """
+            job_query: sql = """
                 SELECT i.request_id,i.position,i.run_id,j.trigger_candidates::text,j.origin,j.key_id,j.labeler::text,
                        j.optimization::text AS reviewer_prompt_job,j.reviewer_evaluation::text
                 FROM agent_request_items i JOIN agent_requests j ON j.id=i.request_id
                 WHERE i.status='pending' AND ($1::bigint IS NULL OR (i.request_id=$1 AND i.position=$2))
                 ORDER BY i.request_id,i.position LIMIT 1 FOR UPDATE OF i SKIP LOCKED
-            """,
+            """
+            job = await conn.fetchrow(
+                job_query,
                 request_id,
                 position,
             )
@@ -71,9 +73,10 @@ class AgentWorker:
                     type(error).__name__,
                 )
                 status, result = "failed", {"error": "Hosted agent job failed"}
+            update_agent_request_items: sql = """UPDATE agent_request_items SET status=$3,result=$4::jsonb
+                WHERE request_id=$1 AND position=$2"""
             _ = await conn.execute(
-                """UPDATE agent_request_items SET status=$3,result=$4::jsonb
-                WHERE request_id=$1 AND position=$2""",
+                update_agent_request_items,
                 job["request_id"],
                 job["position"],
                 status,
@@ -140,15 +143,16 @@ class AgentWorker:
             self.services,
         )
         result = await agentic.save_label(conn, run_id, result, started)
-        pipeline = await conn.fetchrow(
-            f"""
+        pipeline_query: sql = f"""
             SELECT r.batch_id,p.name AS project,
                    CASE WHEN r.stage='ready' THEN {PIPELINE_DIFFERENCE} END AS pipeline_disagrees
             FROM runs r JOIN file_rules f ON f.id=r.pair_id JOIN projects p ON p.id=f.project_id
             JOIN (SELECT $2::jsonb AS ranges) a ON TRUE
             LEFT JOIN questions q ON q.run_id=r.id AND q.stage='file'
             WHERE r.id=$1
-            """,
+        """
+        pipeline = await conn.fetchrow(
+            pipeline_query,
             run_id,
             json.dumps(result["ranges"]),
         )

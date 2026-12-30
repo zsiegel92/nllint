@@ -15,6 +15,7 @@ from pydantic_ai.messages import (
 
 from .contracts import Strict
 from .services import Principal, ReviewServices
+from .sql_annotation_singleton import sql
 
 TrajectoryId = Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")]
 ToolName = Literal["search_code", "read_file"]
@@ -80,12 +81,13 @@ async def save_trajectory(
 ) -> None:
     events = context_events(messages)
     async with services.db.tenant(principal.user_id) as conn:
-        _ = await conn.execute(
-            """
+        insert_agent_trajectories: sql = """
             INSERT INTO agent_trajectories
                 (id,run_id,labeler_name,started_at,failed,langfuse_trace_id,events)
             VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb)
-            """,
+        """
+        _ = await conn.execute(
+            insert_agent_trajectories,
             trajectory_id,
             run_id,
             labeler_name,
@@ -100,14 +102,15 @@ async def read_trajectory(
     trajectory_id: TrajectoryId, principal: Principal, services: ReviewServices
 ):
     async with services.db.tenant(principal.user_id, readonly=True) as conn:
-        row = await conn.fetchrow(
-            """
+        row_query: sql = """
             SELECT t.id,t.run_id,f.file_path,t.labeler_name,t.started_at,t.failed,
                    t.langfuse_trace_id,t.events::text
             FROM agent_trajectories t JOIN runs r ON r.id=t.run_id
             JOIN file_rules f ON f.id=r.pair_id
             WHERE t.id=$1
-            """,
+        """
+        row = await conn.fetchrow(
+            row_query,
             trajectory_id,
         )
     if row is None:

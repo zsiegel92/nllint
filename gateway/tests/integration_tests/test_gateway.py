@@ -28,6 +28,7 @@ from nllint_gateway.provider_requests import ProviderRequestOptions
 from nllint_gateway.providers import Decision, Providers
 from nllint_gateway.reviewer_prompt_optimization import ReviewerPromptResult
 from nllint_gateway.services import services_for
+from nllint_gateway.sql_annotation_singleton import sql
 
 UI = {"X-NLLint-UI": "1"}
 
@@ -86,8 +87,11 @@ class GatewayTest(unittest.TestCase):
 
             async def make_stale():
                 async with services.db.tenant(user) as conn:
+                    update_runs: sql = """
+                        UPDATE runs SET available_at=now()-interval '6 seconds' WHERE id=$1
+                    """
                     await conn.execute(
-                        "UPDATE runs SET available_at=now()-interval '6 seconds' WHERE id=$1",
+                        update_runs,
                         run.id,
                     )
 
@@ -2408,31 +2412,27 @@ class GatewayTest(unittest.TestCase):
         db = await Database.open(Settings.from_env())
         try:
             async with db.tenant(user, readonly=True) as conn:
+                select_projects: sql = """SELECT id FROM projects WHERE id=$1"""
                 self.assertEqual(
-                    await conn.fetchval(
-                        "SELECT id FROM projects WHERE id=$1", project_id
-                    ),
+                    await conn.fetchval(select_projects, project_id),
                     project_id,
                 )
             async with db.tenant(other, readonly=True) as conn:
-                self.assertIsNone(
-                    await conn.fetchval(
-                        "SELECT id FROM projects WHERE id=$1", project_id
-                    )
-                )
+                self.assertIsNone(await conn.fetchval(select_projects, project_id))
             with self.assertRaises(asyncpg.InsufficientPrivilegeError):
                 async with db.tenant(other) as conn:
+                    insert_projects: sql = """
+                        INSERT INTO projects(user_id,name) VALUES ($1,'wrong owner')
+                    """
                     await conn.execute(
-                        "INSERT INTO projects(user_id,name) VALUES ($1,'wrong owner')",
+                        insert_projects,
                         user,
                     )
             async with db._control() as conn:
-                self.assertEqual(
-                    await conn.fetchval("SELECT count(*) FROM projects"), 0
-                )
-                self.assertEqual(
-                    await conn.fetchval("SELECT current_user"), "nllint_runtime"
-                )
+                count_projects: sql = """SELECT count(*) FROM projects"""
+                self.assertEqual(await conn.fetchval(count_projects), 0)
+                query: sql = """SELECT current_user"""
+                self.assertEqual(await conn.fetchval(query), "nllint_runtime")
         finally:
             await db.close()
 

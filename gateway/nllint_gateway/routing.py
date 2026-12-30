@@ -10,6 +10,7 @@ from .contracts import RangeServiceTier, Strict
 from .db import Connection
 from .provider_requests import ProviderRequestModel
 from .settings import Settings
+from .sql_annotation_singleton import sql
 
 
 class ProviderRoute(ProviderRequestModel):
@@ -147,14 +148,17 @@ class Routing:
     async def snapshot(
         self, conn: Connection, project_id: int, version: str, routes: ProviderRoutes
     ) -> int:
-        query = "SELECT id FROM provider_versions WHERE project_id=$1 AND version=$2"
+        query: sql = """
+            SELECT id FROM provider_versions WHERE project_id=$1 AND version=$2
+        """
         version_id = await conn.fetchval(query, project_id, version)
         if version_id is None:
-            _ = await conn.execute(
-                """
+            insert_provider_versions: sql = """
                 INSERT INTO provider_versions(project_id,version,routing) VALUES ($1,$2,$3)
                 ON CONFLICT DO NOTHING
-                """,
+            """
+            _ = await conn.execute(
+                insert_provider_versions,
                 project_id,
                 version,
                 self.encode(routes),

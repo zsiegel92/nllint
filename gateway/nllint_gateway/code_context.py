@@ -8,6 +8,7 @@ from pydantic import Field, StringConstraints, model_validator
 
 from .contracts import Strict, source_lines
 from .db import Connection
+from .sql_annotation_singleton import sql
 from .trace_search import SPLIT_SQL
 
 Term = Annotated[
@@ -65,7 +66,7 @@ def excerpt(row: Record, *, start: int, count: int) -> CodeExcerpt:
     }
 
 
-SCOPED_FILES = f"""
+SCOPED_FILES: sql = f"""
     FROM traces t JOIN projects p ON p.id=t.project_id
     JOIN trace_runs tr ON tr.trace_id=t.id JOIN runs r ON r.id=tr.run_id
     JOIN file_rules f ON f.id=r.pair_id
@@ -85,8 +86,7 @@ async def search_code(
     exclude_test: bool,
 ):
     terms = list(dict.fromkeys(term.lower() for term in query.terms))
-    rows = await conn.fetch(
-        f"""
+    rows_query: sql = f"""
         WITH files AS (
             SELECT DISTINCT ON (t.file_path) t.id,t.file_path,t.created_at,left(s.body,250000) AS body
             {SCOPED_FILES}
@@ -106,7 +106,9 @@ async def search_code(
                 CASE WHEN $7::boolean THEN cardinality($6::text[]) ELSE 1 END
         )
         SELECT * FROM matches ORDER BY coverage DESC,created_at DESC,file_path LIMIT $8
-        """,
+    """
+    rows = await conn.fetch(
+        rows_query,
         key_id,
         project,
         before,
@@ -139,11 +141,12 @@ async def read_code(
     start_line: int,
     exclude_test: bool,
 ):
-    row = await conn.fetchrow(
-        f"""
+    row_query: sql = f"""
         SELECT t.id,t.file_path,s.body {SCOPED_FILES} AND t.id=$5
         ORDER BY r.id LIMIT 1
-        """,
+    """
+    row = await conn.fetchrow(
+        row_query,
         key_id,
         project,
         before,

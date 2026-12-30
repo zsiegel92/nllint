@@ -23,6 +23,7 @@ from .auth import Principal, operator
 from .contracts import BotIdentity, LineRange, Strict, source_lines
 from .db import Connection
 from .services import ReviewServices, principal_for, services_for
+from .sql_annotation_singleton import sql
 from .trigger_policy import ordered_triggers
 
 router = APIRouter(prefix="/api", dependencies=[Depends(operator)])
@@ -54,12 +55,13 @@ class LabelerSnapshot(Labeler):
 async def get_labeler(
     conn: Connection, labeler_id: int | None, *, for_update: bool = False
 ):
-    lock = "FOR UPDATE" if for_update else ""
-    row = await conn.fetchrow(
-        f"""SELECT id,name,model,max_tool_calls,instructions,configured_via,reasoning_effort
+    lock_clause: sql = """FOR UPDATE"""
+    row_query: sql = f"""SELECT id,name,model,max_tool_calls,instructions,configured_via,reasoning_effort
             FROM agentic_labelers WHERE deleted_at IS NULL
               AND (id=$1 OR ($1 IS NULL AND built_in))
-            ORDER BY id LIMIT 1 {lock}""",
+            ORDER BY id LIMIT 1 {lock_clause if for_update else ""}"""
+    row = await conn.fetchrow(
+        row_query,
         labeler_id,
     )
     if row is None:
@@ -137,10 +139,9 @@ async def labelers(request: Request):
 
 async def list_labelers(principal: Principal, services: ReviewServices):
     async with services.db.tenant(principal.user_id, readonly=True) as conn:
-        rows = await conn.fetch(
-            """SELECT id,name,model,max_tool_calls,instructions,configured_via,reasoning_effort,built_in,triggers::text
+        rows_query: sql = """SELECT id,name,model,max_tool_calls,instructions,configured_via,reasoning_effort,built_in,triggers::text
             FROM agentic_labelers WHERE deleted_at IS NULL ORDER BY id"""
-        )
+        rows = await conn.fetch(rows_query)
         ranks = dict.fromkeys(t.labeler_id for t in ordered_triggers(rows))
         agents = {row["id"]: dict(row) for row in rows}
         for agent in agents.values():
@@ -163,8 +164,7 @@ async def configure_labeler(
     create_only: bool = False,
 ):
     async with services.db.tenant(principal.user_id) as conn:
-        row = await conn.fetchrow(
-            """
+        row_query: sql = """
             INSERT INTO agentic_labelers(name,model,max_tool_calls,instructions,configured_via,reasoning_effort)
             VALUES ($1,$2,$3,$4,$5,$6)
             ON CONFLICT (user_id,name,built_in) WHERE deleted_at IS NULL DO UPDATE
@@ -173,7 +173,9 @@ async def configure_labeler(
                 reasoning_effort=EXCLUDED.reasoning_effort
             WHERE NOT $7::boolean
             RETURNING id,name,model,max_tool_calls,instructions,configured_via,reasoning_effort,built_in
-        """,
+        """
+        row = await conn.fetchrow(
+            row_query,
             body.name,
             body.model,
             body.max_tool_calls,
@@ -193,13 +195,14 @@ async def update_labeler(labeler_id: int, body: Labeler, request: Request):
     services = services_for(request.app)
     try:
         async with services.db.tenant(principal.user_id) as conn:
-            row = await conn.fetchrow(
-                """
+            row_query: sql = """
                 UPDATE agentic_labelers
                 SET name=$2,model=$3,max_tool_calls=$4,instructions=$5,configured_via=$6,reasoning_effort=$7
                 WHERE id=$1 AND NOT built_in AND deleted_at IS NULL
                 RETURNING id,name,model,max_tool_calls,instructions,configured_via,reasoning_effort,built_in
-                """,
+            """
+            row = await conn.fetchrow(
+                row_query,
                 labeler_id,
                 body.name,
                 body.model,
@@ -221,22 +224,23 @@ async def delete_labeler(labeler_id: int, request: Request):
     services = services_for(request.app)
     async with services.db.tenant(principal.user_id) as conn:
         # Keep the labeler ID for request history and prevent further annotation writes.
-        deleted = await conn.fetchval(
-            """
+        deleted_query: sql = """
             UPDATE agentic_labelers SET deleted_at=coalesce(deleted_at,now())
             WHERE id=$1 AND NOT built_in RETURNING id
-            """,
+        """
+        deleted = await conn.fetchval(
+            deleted_query,
             labeler_id,
         )
         if deleted is None:
             raise HTTPException(404, "Editable labeler not found.")
-        _ = await conn.execute(
-            "DELETE FROM agentic_labels WHERE labeler_id=$1", labeler_id
-        )
+        delete_agentic_labels: sql = """
+            DELETE FROM agentic_labels WHERE labeler_id=$1
+        """
+        _ = await conn.execute(delete_agentic_labels, labeler_id)
         # Workers lock the request item before saving. An in-flight worker checks
         # the deletion marker before it can write an annotation or its result.
-        _ = await conn.execute(
-            """
+        select_agent_request_items: sql = """
             WITH items AS (
                 SELECT i.request_id,i.position
                 FROM agent_request_items i JOIN agent_requests j ON j.id=i.request_id
@@ -247,7 +251,9 @@ async def delete_labeler(labeler_id: int, request: Request):
             UPDATE agent_request_items i
             SET result=NULL,status=CASE WHEN i.status='pending' THEN 'cancelled' ELSE i.status END
             FROM items WHERE (i.request_id,i.position)=(items.request_id,items.position)
-            """,
+        """
+        _ = await conn.execute(
+            select_agent_request_items,
             labeler_id,
         )
 
@@ -294,8 +300,7 @@ async def evaluate_run(
     candidates: list[LineRange] | None = None,
 ) -> tuple[AgentEvaluation, datetime]:
     async with services.db.tenant(principal.user_id, readonly=True) as conn:
-        target = await conn.fetchrow(
-            """
+        target_query: sql = """
             SELECT f.key_id,p.name AS project,f.file_path,s.body AS source,
                    t.body AS rule, prompt.body AS prompt, now() AS started_at
             FROM runs r JOIN file_rules f ON f.id=r.pair_id
@@ -304,7 +309,9 @@ async def evaluate_run(
             JOIN texts t ON (t.key_id,t.hash)=(f.key_id,f.rule_hash)
             JOIN texts prompt ON (prompt.key_id,prompt.hash)=(f.key_id,f.prompt_hash)
             WHERE r.id=$1
-        """,
+        """
+        target = await conn.fetchrow(
+            target_query,
             run_id,
         )
     if target is None:
@@ -405,13 +412,15 @@ async def save_label(
     conn: Connection, run_id: int, result: AgentEvaluation, started_at: datetime
 ):
     """Return the authoritative label, including when a newer evaluation won the write."""
+    select_agentic_labelers: sql = """
+        SELECT true FROM agentic_labelers WHERE id=$1 AND deleted_at IS NULL FOR SHARE
+    """
     if not await conn.fetchval(
-        "SELECT true FROM agentic_labelers WHERE id=$1 AND deleted_at IS NULL FOR SHARE",
+        select_agentic_labelers,
         result.labeler_id,
     ):
         raise HTTPException(404, "Agentic labeler not found")
-    saved = await conn.fetchval(
-        """
+    saved_query: sql = """
         INSERT INTO agentic_labels(run_id,labeler_id,ranges,labeler_identity,updated_at)
         VALUES ($1,$2,$3::jsonb,$4::jsonb,$5)
         ON CONFLICT (run_id,labeler_id) DO UPDATE
@@ -419,7 +428,9 @@ async def save_label(
             updated_at=EXCLUDED.updated_at
         WHERE agentic_labels.updated_at <= EXCLUDED.updated_at
         RETURNING true
-        """,
+    """
+    saved = await conn.fetchval(
+        saved_query,
         run_id,
         result.labeler_id,
         json.dumps([region.model_dump() for region in result.ranges]),
@@ -431,9 +442,10 @@ async def save_label(
             **result.model_dump(exclude={"feedback", "usage"}),
             "violates": result.violates,
         }
+    row_query: sql = """SELECT ranges::text,labeler_identity::text
+        FROM agentic_labels WHERE run_id=$1 AND labeler_id=$2"""
     row = await conn.fetchrow(
-        """SELECT ranges::text,labeler_identity::text
-        FROM agentic_labels WHERE run_id=$1 AND labeler_id=$2""",
+        row_query,
         run_id,
         result.labeler_id,
     )

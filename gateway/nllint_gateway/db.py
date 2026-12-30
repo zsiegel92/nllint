@@ -13,6 +13,7 @@ from pydantic import TypeAdapter
 from .contracts import Strict
 from .dispatch import DispatchJobs, Job, JobKind
 from .settings import Settings
+from .sql_annotation_singleton import sql
 
 # Each tenant transaction collects its own dispatches until commit.
 _pending: ContextVar[dict[tuple[JobKind, int, int], float] | None] = ContextVar(
@@ -38,7 +39,10 @@ async def migrate(url: str) -> None:
     connection = await asyncpg.connect(url)
     try:
         async with connection.transaction():
-            _ = await connection.execute("SELECT pg_advisory_xact_lock(160304, 0)")
+            pg_advisory_xact_lock_query: sql = """
+                SELECT pg_advisory_xact_lock(160304, 0)
+            """
+            _ = await connection.execute(pg_advisory_xact_lock_query)
             _ = await connection.execute(
                 Path(__file__).with_name("schema.sql").read_text()
             )
@@ -77,10 +81,12 @@ class Database:
         db = cls(pool, dispatch)
         try:
             async with db._control() as conn:
-                await conn.fetchval("SELECT public.nllint_user_id()")
-                privileged = await conn.fetchval("""
+                nllint_user_id_query: sql = """SELECT public.nllint_user_id()"""
+                await conn.fetchval(nllint_user_id_query)
+                privileged_query: sql = """
                     SELECT rolsuper OR rolbypassrls FROM pg_roles WHERE rolname=current_user
-                """)
+                """
+                privileged = await conn.fetchval(privileged_query)
                 if _BOOLEAN.validate_python(privileged, strict=True):
                     raise RuntimeError(
                         "The nllint_runtime role must be subject to row-level security"
@@ -98,8 +104,10 @@ class Database:
                 isolation="repeatable_read" if readonly else None, readonly=readonly
             ),
         ):
-            _ = await connection.execute("SET LOCAL ROLE nllint_runtime")
-            _ = await connection.execute("SET LOCAL search_path=pg_catalog,public")
+            set_role: sql = """SET LOCAL ROLE nllint_runtime"""
+            _ = await connection.execute(set_role)
+            set_search_path: sql = """SET LOCAL search_path=pg_catalog,public"""
+            _ = await connection.execute(set_search_path)
             yield connection
 
     @asynccontextmanager
@@ -115,9 +123,10 @@ class Database:
         token = _pending.set(pending)
         try:
             async with self._control(readonly=readonly) as connection:
-                _ = await connection.execute(
-                    "SELECT set_config('nllint.user_id',$1,true)", str(user_id)
-                )
+                set_config_query: sql = """
+                    SELECT set_config('nllint.user_id',$1,true)
+                """
+                _ = await connection.execute(set_config_query, str(user_id))
                 yield connection
         finally:
             _pending.reset(token)
@@ -142,28 +151,34 @@ class Database:
 
     async def lookup_key(self, digest: str) -> ApiKeyOwner | None:
         async with self._control() as conn:
-            row = await conn.fetchrow(
-                "SELECT user_id,key_id FROM public.nllint_lookup_key($1)", digest
-            )
+            row_query: sql = """
+                SELECT user_id,key_id FROM public.nllint_lookup_key($1)
+            """
+            row = await conn.fetchrow(row_query, digest)
             if row is None:
                 return None
             return ApiKeyOwner.model_validate(dict(row), strict=True)
 
     async def register(self, user_id: int) -> None:
         async with self._control() as conn:
-            _ = await conn.execute("SELECT public.nllint_register_user($1)", user_id)
+            nllint_register_user_query: sql = """
+                SELECT public.nllint_register_user($1)
+            """
+            _ = await conn.execute(nllint_register_user_query, user_id)
 
     async def worker_users(self) -> list[int]:
         async with self._control() as conn:
-            ids = await conn.fetch("SELECT public.nllint_worker_users() AS user_id")
+            ids_query: sql = """SELECT public.nllint_worker_users() AS user_id"""
+            ids = await conn.fetch(ids_query)
             return _USER_IDS.validate_python(
                 [row["user_id"] for row in ids], strict=True
             )
 
     async def reserve(self, provider: str, requests_per_minute: int) -> float:
         async with self._control() as conn:
+            delay_query: sql = """SELECT public.nllint_reserve_provider($1,$2)"""
             delay = await conn.fetchval(
-                "SELECT public.nllint_reserve_provider($1,$2)",
+                delay_query,
                 provider,
                 60 / requests_per_minute,
                 timeout=5,
@@ -172,8 +187,9 @@ class Database:
 
     async def backoff(self, provider: str, retry_at: datetime | None) -> float:
         async with self._control() as conn:
+            delay_query: sql = """SELECT public.nllint_backoff_provider($1,$2)"""
             delay = await conn.fetchval(
-                "SELECT public.nllint_backoff_provider($1,$2)",
+                delay_query,
                 provider,
                 retry_at,
                 timeout=5,
@@ -194,7 +210,8 @@ class Database:
 
     async def health(self) -> None:
         async with self._control() as conn:
-            await conn.fetchval("SELECT 1")
+            query: sql = """SELECT 1"""
+            await conn.fetchval(query)
 
     async def close(self) -> None:
         await self._pool.close()
@@ -212,8 +229,9 @@ async def claim_worker_slot(
     """Local processes share numbered slots. Modal grants capacity before invocation."""
     if slot is None:
         return True
+    acquired_query: sql = """SELECT pg_try_advisory_xact_lock($1::int, $2::int)"""
     acquired = await conn.fetchval(
-        "SELECT pg_try_advisory_xact_lock($1::int, $2::int)",
+        acquired_query,
         _SLOT_NAMESPACE[kind],
         slot,
     )
@@ -232,7 +250,8 @@ async def notify_work(
             job = (kind, key[0], key[1] if len(key) == 2 else 0)
             pending[job] = min(pending.get(job, delay_seconds), delay_seconds)
         return
-    _ = await conn.execute("SELECT pg_notify('nllint_queue', '')")
+    pg_notify_query: sql = """SELECT pg_notify('nllint_queue', '')"""
+    _ = await conn.execute(pg_notify_query)
 
 
 def identity(pair: asyncpg.Record) -> list[str]:

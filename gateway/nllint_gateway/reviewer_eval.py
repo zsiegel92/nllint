@@ -10,6 +10,7 @@ from . import agent_queue, agentic
 from .contracts import LineRange, Strict
 from .evaluation import EvalReference, binary_outcome, metrics
 from .services import Principal, ReviewServices, principal_for, services_for
+from .sql_annotation_singleton import sql
 from .trace_search import SPLIT_SQL, EvalSplit
 
 router = APIRouter(tags=["Hosted reviewer evaluation"])
@@ -37,16 +38,16 @@ async def start_eval(
 ):
     body = body or ReviewerEval()
     async with services.db.tenant(actor.user_id) as conn:
-        cutoff = await conn.fetchval(
-            "SELECT created_at FROM eval_sets WHERE id=$1", set_id
-        )
+        cutoff_query: sql = """SELECT created_at FROM eval_sets WHERE id=$1"""
+        cutoff = await conn.fetchval(cutoff_query, set_id)
         if cutoff is None:
             raise HTTPException(404, "Dataset not found")
-        rows = await conn.fetch(
-            f"""SELECT e.run_id,e.reference ? 'violates' AS frozen,r.stage
+        rows_query: sql = f"""SELECT e.run_id,e.reference ? 'violates' AS frozen,r.stage
                 FROM eval_examples e JOIN runs r ON r.id=e.run_id JOIN file_rules f ON f.id=r.pair_id
                 WHERE e.set_id=$1 AND ($2::text IS NULL OR ({SPLIT_SQL})=$2)
-                ORDER BY e.run_id LIMIT 51""",
+                ORDER BY e.run_id LIMIT 51"""
+        rows = await conn.fetch(
+            rows_query,
             set_id,
             body.split,
         )
@@ -141,20 +142,24 @@ async def eval_report(
     split: EvalSplit | None = None,
 ):
     async with services.db.tenant(actor.user_id, readonly=True) as conn:
+        request_query: sql = """
+            SELECT reviewer_evaluation::text,labeler::text FROM agent_requests WHERE id=$1 AND reviewer_evaluation IS NOT NULL
+        """
         request = await conn.fetchrow(
-            "SELECT reviewer_evaluation::text,labeler::text FROM agent_requests WHERE id=$1 AND reviewer_evaluation IS NOT NULL",
+            request_query,
             request_id,
         )
         if request is None:
             raise HTTPException(404, "Hosted reviewer evaluation not found")
         job = ReviewerEvalJob.model_validate_json(request["reviewer_evaluation"])
-        rows = await conn.fetch(
-            f"""SELECT i.run_id,i.status,i.result::text,e.reference::text,({SPLIT_SQL}) AS split
+        rows_query: sql = f"""SELECT i.run_id,i.status,i.result::text,e.reference::text,({SPLIT_SQL}) AS split
                 FROM agent_request_items i JOIN eval_examples e ON e.set_id=$2 AND e.run_id=i.run_id
                 JOIN runs r ON r.id=i.run_id JOIN file_rules f ON f.id=r.pair_id
                 WHERE i.request_id=$1 AND e.reference ? 'violates'
                     AND ($3::text IS NULL OR ({SPLIT_SQL})=$3)
-                ORDER BY i.position""",
+                ORDER BY i.position"""
+        rows = await conn.fetch(
+            rows_query,
             request_id,
             job.set_id,
             split,

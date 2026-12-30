@@ -21,6 +21,7 @@ from .auth import client_key
 from .contracts import RangeAnnotation, Strict
 from .lint import digest
 from .services import principal_for, request_db, services_for
+from .sql_annotation_singleton import sql
 
 router = APIRouter(prefix="/v1", dependencies=[Depends(client_key)])
 
@@ -219,8 +220,11 @@ async def editor_range(
     key_id: int = Depends(client_key),
 ):
     async with request_db(request, readonly=True) as conn:
+        file_hash_query: sql = """
+            SELECT file_hash FROM file_rules WHERE id=$1 AND key_id=$2
+        """
         file_hash = await conn.fetchval(
-            "SELECT file_hash FROM file_rules WHERE id=$1 AND key_id=$2",
+            file_hash_query,
             pair_id,
             key_id,
         )

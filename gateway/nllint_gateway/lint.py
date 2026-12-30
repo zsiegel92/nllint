@@ -12,6 +12,7 @@ from .auth import client_key
 from .contracts import LineRange, LintRequest, ProjectName, Strict
 from .db import Connection, identity, notify_work
 from .services import request_db, services_for
+from .sql_annotation_singleton import sql
 
 router = APIRouter(prefix="/v1", tags=["Lint clients"])
 
@@ -68,17 +69,19 @@ async def lint(body: LintRequest, request: Request, key_id: int = Depends(client
     )
     new_rule_ids: list[str] = []
     async with request_db(request) as conn:
-        project = await conn.fetchrow(
-            "SELECT id,routing FROM projects WHERE name=$1 FOR SHARE", body.project
-        )
+        project_query: sql = """
+            SELECT id,routing FROM projects WHERE name=$1 FOR SHARE
+        """
+        project = await conn.fetchrow(project_query, body.project)
         if project is None:
+            insert_projects: sql = """
+                INSERT INTO projects(name) VALUES ($1) ON CONFLICT DO NOTHING
+            """
             _ = await conn.execute(
-                "INSERT INTO projects(name) VALUES ($1) ON CONFLICT DO NOTHING",
+                insert_projects,
                 body.project,
             )
-            project = await conn.fetchrow(
-                "SELECT id,routing FROM projects WHERE name=$1 FOR SHARE", body.project
-            )
+            project = await conn.fetchrow(project_query, body.project)
         assert project is not None  # Project was selected or created above.
         project_id = project["id"]
         routes = routing.effective(project["routing"])
@@ -96,25 +99,28 @@ async def lint(body: LintRequest, request: Request, key_id: int = Depends(client
                 ]
             )
         )[:32]
-        _ = await conn.execute(
-            """
+        insert_streams: sql = """
             INSERT INTO streams(key_id, project_id) VALUES ($1,$2) ON CONFLICT DO NOTHING
-        """,
-            key_id,
-            project_id,
-        )
+        """
         _ = await conn.execute(
-            """
-            SELECT 1 FROM streams WHERE key_id=$1 AND project_id=$2 FOR UPDATE
-        """,
+            insert_streams,
             key_id,
             project_id,
         )
-        created = await conn.fetchval(
-            """
+        lock_streams: sql = """
+            SELECT 1 FROM streams WHERE key_id=$1 AND project_id=$2 FOR UPDATE
+        """
+        _ = await conn.execute(
+            lock_streams,
+            key_id,
+            project_id,
+        )
+        created_query: sql = """
             INSERT INTO traces(id,key_id,project_id,file_path,version) VALUES ($1,$2,$3,$4,$5)
             ON CONFLICT DO NOTHING RETURNING id
-        """,
+        """
+        created = await conn.fetchval(
+            created_query,
             trace_id,
             key_id,
             project_id,
@@ -125,10 +131,11 @@ async def lint(body: LintRequest, request: Request, key_id: int = Depends(client
             provider_id = await routing.snapshot(conn, project_id, version, routes)
             texts = {source_hash: body.source, prompt_hash: body.prompt}
             texts.update({rule_hash: text for _, _, rule_hash, text in rules})
-            await conn.executemany(
-                """
+            insert_texts: sql = """
                 INSERT INTO texts(key_id,hash,body) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING
-            """,
+            """
+            await conn.executemany(
+                insert_texts,
                 [
                     (key_id, hash_value, text)
                     for hash_value, text in sorted(texts.items())
@@ -145,29 +152,32 @@ async def lint(body: LintRequest, request: Request, key_id: int = Depends(client
                     rule_hash,
                     prompt_hash,
                 )
-                pair_id = await conn.fetchval(
-                    """
+                pair_id_query: sql = """
                     INSERT INTO file_rules(key_id, project_id, file_path, rule_path, file_hash, rule_hash, prompt_hash)
                     VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT DO NOTHING RETURNING id
-                """,
+                """
+                pair_id = await conn.fetchval(
+                    pair_id_query,
                     *args,
                 )
                 if pair_id is None:
-                    pair_id = await conn.fetchval(
-                        """
+                    existing_pair_query: sql = """
                         SELECT id FROM file_rules WHERE (key_id,project_id,file_path,rule_path,file_hash,rule_hash,prompt_hash)
                         =($1,$2,$3,$4,$5,$6,$7)
-                    """,
+                    """
+                    pair_id = await conn.fetchval(
+                        existing_pair_query,
                         *args,
                     )
                 cache_identity = digest(
                     json.dumps([key_id, source_hash, rule_hash, prompt_hash, version])
                 )
-                run_id = await conn.fetchval(
-                    """
+                run_id_query: sql = """
                     INSERT INTO runs(pair_id,version,batch_id,cache_identity,provider_version_id) VALUES ($1,$2,$3,$4,$5)
                     ON CONFLICT DO NOTHING RETURNING id
-                """,
+                """
+                run_id = await conn.fetchval(
+                    run_id_query,
                     pair_id,
                     version,
                     trace_id,
@@ -175,18 +185,22 @@ async def lint(body: LintRequest, request: Request, key_id: int = Depends(client
                     provider_id,
                 )
                 if run_id is None:
+                    existing_run_query: sql = """
+                        SELECT id FROM runs WHERE pair_id=$1 AND version=$2
+                    """
                     run_id = await conn.fetchval(
-                        "SELECT id FROM runs WHERE pair_id=$1 AND version=$2",
+                        existing_run_query,
                         pair_id,
                         version,
                     )
                 else:
                     batch_run_id = run_id
                     new_rule_ids.append(rule_id)
-                _ = await conn.execute(
-                    """
+                insert_trace_runs: sql = """
                     INSERT INTO trace_runs(trace_id,run_id,rule_id) VALUES ($1,$2,$3)
-                """,
+                """
+                _ = await conn.execute(
+                    insert_trace_runs,
                     trace_id,
                     run_id,
                     rule_id,
@@ -219,8 +233,7 @@ async def recover_polled_runs(
     conn: Connection, trace_ids: list[str], key_id: int
 ) -> None:
     # Give the original dispatch a head start and skip runs a worker already holds.
-    rows = await conn.fetch(
-        """
+    rows_query: sql = """
         WITH due AS (
             SELECT r.id FROM runs r
             JOIN file_rules f ON f.id=r.pair_id
@@ -243,7 +256,9 @@ async def recover_polled_runs(
         SELECT min(id) AS id FROM requeued
         GROUP BY CASE WHEN stage='file' THEN batch_id END,
                  CASE WHEN stage<>'file' THEN id END
-        """,
+    """
+    rows = await conn.fetch(
+        rows_query,
         trace_ids,
         key_id,
     )
@@ -274,8 +289,7 @@ async def read_results(
     conn: Connection, trace_ids: list[str], key_id: int
 ) -> list[LintResult]:
     trace_ids = list(dict.fromkeys(trace_ids))
-    rows = await conn.fetch(
-        """
+    rows_query: sql = """
         SELECT t.id AS trace_id,tr.rule_id,r.id,r.stage,r.pair_id,t.version,f.file_label,
                EXISTS (
                    SELECT 1 FROM questions q JOIN provider_requests p ON p.id=q.provider_request_id
@@ -285,7 +299,9 @@ async def read_results(
         JOIN trace_runs tr ON tr.trace_id=t.id JOIN runs r ON r.id=tr.run_id
         JOIN file_rules f ON f.id=r.pair_id
         WHERE t.id=ANY($1::text[]) AND t.key_id=$2 ORDER BY tr.rule_id
-        """,
+    """
+    rows = await conn.fetch(
+        rows_query,
         trace_ids,
         key_id,
     )
@@ -342,8 +358,7 @@ async def read_results(
 async def result_ranges(
     conn: Connection, run_ids: list[int]
 ) -> dict[int, list[LintFinding]]:
-    ranges = await conn.fetch(
-        """
+    ranges_query: sql = """
         SELECT r.id AS run_id, labels.start, labels.end, labels.confidence
         FROM runs r JOIN file_rules f ON f.id=r.pair_id
         CROSS JOIN LATERAL (
@@ -361,7 +376,9 @@ async def result_ranges(
         ) labels
         WHERE r.id=ANY($1::bigint[])
         ORDER BY labels.start, labels.end
-    """,
+    """
+    ranges = await conn.fetch(
+        ranges_query,
         run_ids,
     )
     by_run: dict[int, list[LintFinding]] = {}
@@ -383,21 +400,23 @@ async def sync(
 ):
     routing = services_for(request.app).routing
     async with request_db(request, readonly=True) as conn:
-        row = await conn.fetchrow(
-            """
+        row_query: sql = """
             SELECT s.cursor, p.id AS project_id,p.routing FROM projects p
             LEFT JOIN streams s ON s.project_id=p.id AND s.key_id=$1
             WHERE p.name=$2
-        """,
+        """
+        row = await conn.fetchrow(
+            row_query,
             key_id,
             project,
         )
         current = (row["cursor"] or 0) if row else 0
+        rows_query: sql = """
+            SELECT * FROM file_rules WHERE key_id=$1 AND project_id=$2 AND revision>$3 ORDER BY revision
+        """
         rows = (
             await conn.fetch(
-                """
-            SELECT * FROM file_rules WHERE key_id=$1 AND project_id=$2 AND revision>$3 ORDER BY revision
-        """,
+                rows_query,
                 key_id,
                 row["project_id"],
                 cursor if cursor <= current else 0,

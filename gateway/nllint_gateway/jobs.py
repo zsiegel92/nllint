@@ -25,10 +25,11 @@ from .providers import (
 )
 from .routing import Routing
 from .settings import Settings
+from .sql_annotation_singleton import sql
 from .upstream import parse_retry_after
 
 LOG = logging.getLogger(__name__)
-DETAILS = """
+DETAILS: sql = """
     SELECT r.id,r.pair_id,r.user_id,r.provider_version_id,r.batch_id,r.cache_identity,
            f.file_path,f.rule_path,f.file_label,f.file_labeled_at,f.force_requested,
            v.routing AS provider_routing,s.body AS source,q.body AS rule,p.body AS prompt
@@ -95,13 +96,14 @@ class Worker:
         async with self.db.tenant(user_id) as conn:
             if not await claim_worker_slot(conn, "lint", slot):
                 return None
-            candidates = await conn.fetch(
-                """
+            candidates_query: sql = """
                 SELECT id, stage, batch_id
                 FROM runs WHERE stage IN ('file','ranges','adjudication')
                 AND available_at <= now() AND ($1::bigint IS NULL OR id=$1)
                 ORDER BY available_at, id LIMIT 24
-            """,
+            """
+            candidates = await conn.fetch(
+                candidates_query,
                 run_id,
             )
             attempted: set[str] = set()
@@ -112,24 +114,29 @@ class Worker:
                     if batch in attempted:
                         continue
                     attempted.add(batch)
+                    pg_try_advisory_xact_lock_query: sql = """
+                        SELECT pg_try_advisory_xact_lock(hashtextextended($1, 160306))
+                    """
                     if not await conn.fetchval(
-                        "SELECT pg_try_advisory_xact_lock(hashtextextended($1, 160306))",
+                        pg_try_advisory_xact_lock_query,
                         batch,
                     ):
                         continue
-                    ids = await conn.fetch(
-                        """
+                    ids_query: sql = """
                         SELECT id FROM runs WHERE batch_id=$1 AND stage='file'
                         AND available_at <= now() ORDER BY id FOR UPDATE SKIP LOCKED
-                    """,
+                    """
+                    ids = await conn.fetch(
+                        ids_query,
                         batch,
                     )
                 else:
-                    ids = await conn.fetch(
-                        """
+                    stage_run_ids_query: sql = """
                         SELECT id FROM runs WHERE id=$1 AND stage=$2
                         AND available_at <= now() FOR UPDATE SKIP LOCKED
-                    """,
+                    """
+                    ids = await conn.fetch(
+                        stage_run_ids_query,
                         candidate["id"],
                         stage,
                     )
@@ -148,8 +155,11 @@ class Worker:
         for row in candidates:
             content = row["cache_identity"]
             if content not in claims:
+                pg_try_advisory_xact_lock_query: sql = """
+                    SELECT pg_try_advisory_xact_lock(hashtextextended($1, 160308))
+                """
                 claims[content] = await conn.fetchval(
-                    "SELECT pg_try_advisory_xact_lock(hashtextextended($1, 160308))",
+                    pg_try_advisory_xact_lock_query,
                     f"{stage}:{content}",
                 )
             if claims[content]:
@@ -181,11 +191,12 @@ class Worker:
             else:
                 delay = 0
             if delay:
-                _ = await conn.execute(
-                    """
+                update_runs: sql = """
                     UPDATE runs SET available_at=clock_timestamp()+make_interval(secs => $2)
                     WHERE id=ANY($1::bigint[])
-                """,
+                """
+                _ = await conn.execute(
+                    update_runs,
                     selected,
                     delay,
                 )
@@ -195,15 +206,16 @@ class Worker:
             if isinstance(error, HTTPStatusError):
                 error_type += f" ({error.response.status_code})"
             LOG.warning("stage=%s runs=%s failure=%s", stage, selected, error_type)
-            updated = await conn.fetch(
-                """
+            updated_query: sql = """
                 UPDATE runs SET attempts=attempts+1,
                 stage=CASE WHEN attempts>=2 THEN 'failed' ELSE stage END,
                 available_at=statement_timestamp() + make_interval(secs => (5 * power(3, attempts))),
                 error=$2 WHERE id=ANY($1::bigint[])
                 RETURNING id, stage,
                     extract(epoch FROM available_at-statement_timestamp())::float8 AS delay
-            """,
+            """
+            updated = await conn.fetch(
+                updated_query,
                 selected,
                 error_type,
             )
@@ -234,11 +246,12 @@ class Worker:
         answers: dict[str, Decision] = {}
         request_ids: dict[str, int | None] = {}
         for content, group in groups.items():
-            cached = await conn.fetchrow(
-                """
+            cached_query: sql = """
                 SELECT q.decision,q.confidence,q.model,q.provider_request_id FROM runs r JOIN questions q ON q.run_id=r.id
                 WHERE r.cache_identity=$1 AND q.stage='file' ORDER BY r.id LIMIT 1
-            """,
+            """
+            cached = await conn.fetchrow(
+                cached_query,
                 content,
             )
             if cached:
@@ -290,11 +303,12 @@ class Worker:
         self, conn: Connection, row: LintRun, answer: Decision, request_id: int | None
     ):
         run_id = row.id
-        _ = await conn.execute(
-            """
+        insert_questions: sql = """
             INSERT INTO questions(run_id, stage, decision, confidence, model, provider_request_id)
             VALUES ($1,'file',$2,$3,$4,$5)
-        """,
+        """
+        _ = await conn.execute(
+            insert_questions,
             run_id,
             answer.violates,
             answer.confidence,
@@ -315,26 +329,29 @@ class Worker:
         await advance(conn, run_id, stage, available)
 
     async def range_candidates(self, conn: Connection, row: LintRun):
-        original = await conn.fetchval(
-            "SELECT decision FROM questions WHERE run_id=$1 AND stage='file'", row.id
-        )
+        original_query: sql = """
+            SELECT decision FROM questions WHERE run_id=$1 AND stage='file'
+        """
+        original = await conn.fetchval(original_query, row.id)
         if not original and not row.file_label:
             await advance(conn, row.id, "ready")
             return
-        cached = await conn.fetchrow(
-            """
+        cached_query: sql = """
             SELECT q.run_id,q.model,q.provider_request_id FROM runs r JOIN questions q ON q.run_id=r.id
             WHERE r.cache_identity=$1 AND q.stage='ranges' ORDER BY r.id LIMIT 1
-        """,
+        """
+        cached = await conn.fetchrow(
+            cached_query,
             row.cache_identity,
         )
         if cached:
             model = cached["model"]
             request_id = cached["provider_request_id"]
-            entries = await conn.fetch(
-                """
+            entries_query: sql = """
                 SELECT start_line,end_line FROM range_candidates WHERE run_id=$1
-            """,
+            """
+            entries = await conn.fetch(
+                entries_query,
                 cached["run_id"],
             )
             bounds = [(entry["start_line"], entry["end_line"]) for entry in entries]
@@ -355,16 +372,20 @@ class Worker:
             )
             request_id = audit.request_id
             bounds = [(region.start, region.end) for region in ranges]
+        insert_questions: sql = """
+            INSERT INTO questions(run_id, stage, model, provider_request_id) VALUES ($1,'ranges',$2,$3)
+        """
         _ = await conn.execute(
-            "INSERT INTO questions(run_id, stage, model, provider_request_id) VALUES ($1,'ranges',$2,$3)",
+            insert_questions,
             row.id,
             model,
             request_id,
         )
-        await conn.executemany(
-            """
+        insert_range_candidates: sql = """
             INSERT INTO range_candidates(run_id, start_line, end_line) VALUES ($1,$2,$3)
-        """,
+        """
+        await conn.executemany(
+            insert_range_candidates,
             [(row.id, start, end) for start, end in bounds],
         )
         await advance(conn, row.id, "adjudication" if bounds else "ready")
@@ -372,8 +393,7 @@ class Worker:
     async def adjudicate(self, conn: Connection, row: LintRun):
         source = row.source
         lines = source_lines(source)
-        _ = await conn.execute(
-            """
+        insert_questions: sql = """
             INSERT INTO questions(run_id,stage,start_line,end_line,decision,confidence,model,provider_request_id)
             SELECT DISTINCT ON (q.start_line,q.end_line)
                 $1::bigint,'adjudication',q.start_line,q.end_line,q.decision,q.confidence,q.model,q.provider_request_id
@@ -381,18 +401,21 @@ class Worker:
             JOIN range_candidates c ON c.run_id=$1 AND (c.start_line,c.end_line)=(q.start_line,q.end_line)
             WHERE r.cache_identity=$2 AND r.id<>$1
             ORDER BY q.start_line,q.end_line,r.id ON CONFLICT DO NOTHING
-        """,
+        """
+        _ = await conn.execute(
+            insert_questions,
             row.id,
             row.cache_identity,
         )
-        ranges = await conn.fetch(
-            """
+        ranges_query: sql = """
             SELECT c.start_line,c.end_line FROM range_candidates c WHERE c.run_id=$1
             AND NOT EXISTS (
                 SELECT 1 FROM questions q WHERE q.run_id=c.run_id AND q.stage='adjudication'
                 AND (q.start_line,q.end_line)=(c.start_line,c.end_line)
             ) ORDER BY c.start_line LIMIT 41
-        """,
+        """
+        ranges = await conn.fetch(
+            ranges_query,
             row.id,
         )
         snippets = {
@@ -427,11 +450,12 @@ class Worker:
                 ),
                 audit=audit,
             )
-            await conn.executemany(
-                """
+            insert_adjudicated_questions: sql = """
                 INSERT INTO questions(run_id,stage,start_line,end_line,decision,confidence,model,provider_request_id)
                 VALUES ($1,'adjudication',$2,$3,$4,$5,$6,$7)
-            """,
+            """
+            await conn.executemany(
+                insert_adjudicated_questions,
                 [
                     (
                         row.id,
@@ -449,11 +473,12 @@ class Worker:
 async def advance(
     conn: Connection, run_id: int, stage: str, available: datetime | None = None
 ) -> None:
-    _ = await conn.execute(
-        """
+    update_runs: sql = """
         UPDATE runs SET stage=$2, attempts=0, error=NULL, available_at=coalesce($3::timestamptz, now())
         WHERE id=$1
-    """,
+    """
+    _ = await conn.execute(
+        update_runs,
         run_id,
         stage,
         available,

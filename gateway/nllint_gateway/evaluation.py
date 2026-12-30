@@ -14,6 +14,7 @@ from .contracts import LineRange, Strict
 from .db import Connection
 from .review import TraceSelection, check_reviewer, decode_identity, training_records
 from .services import ReviewServices, principal_for, services_for
+from .sql_annotation_singleton import sql
 from .trace_search import PIPELINE_POSITIVE_RANGE, RULE_VERSION_ID
 
 router = APIRouter(prefix="/api", dependencies=[Depends(operator)])
@@ -116,15 +117,16 @@ class DatasetMember(Strict):
 async def resolve_member(
     conn: Connection, example: Reference | TraceSelection
 ) -> DatasetMember:
-    row = await conn.fetchrow(
-        f"""
+    row_query: sql = f"""
         SELECT tr.trace_id,f.id AS pair_id,f.file_label,f.labeler_identity::text,
                f.key_id,f.file_hash,f.file_path,f.rule_path,f.prompt_hash,r.version AS routing_version,
                {RULE_VERSION_ID} AS rule_version
         FROM runs r JOIN file_rules f ON f.id=r.pair_id
         JOIN trace_runs tr ON tr.run_id=r.id AND tr.trace_id=coalesce($2::text,r.batch_id)
         WHERE r.id=$1
-    """,
+    """
+    row = await conn.fetchrow(
+        row_query,
         example.run_id,
         example.trace_id,
     )
@@ -140,11 +142,12 @@ async def freeze_reference(
     if source == "best":
         return await freeze_best(conn, example, row)
     if example.annotation_event_id is not None:
-        event = await conn.fetchrow(
-            """
+        event_query: sql = """
             SELECT decision,labeler_identity::text FROM annotation_history
             WHERE id=$1 AND pair_id=$2 AND start_line IS NULL AND decision IS NOT NULL
-        """,
+        """
+        event = await conn.fetchrow(
+            event_query,
             example.annotation_event_id,
             row.pair_id,
         )
@@ -181,9 +184,10 @@ async def freeze_best(
         )
     identity = decode_identity(row.labeler_identity)
     expected = row.file_label if reference_identity(identity) else None
+    ranges_query: sql = """SELECT start_line AS start,end_line AS end,decision,labeler_identity::text
+           FROM range_annotations WHERE pair_id=$1 ORDER BY start_line,end_line"""
     ranges = await conn.fetch(
-        """SELECT start_line AS start,end_line AS end,decision,labeler_identity::text
-           FROM range_annotations WHERE pair_id=$1 ORDER BY start_line,end_line""",
+        ranges_query,
         row.pair_id,
     )
     judged: list[JudgedRange] = []
@@ -206,11 +210,12 @@ async def freeze_best(
         raise HTTPException(
             422, f"Run {example.run_id} has no current human or MCP judgments"
         )
-    pipeline = await conn.fetch(
-        f"""SELECT j.start_line AS start,j.end_line AS end FROM runs r
+    pipeline_query: sql = f"""SELECT j.start_line AS start,j.end_line AS end FROM runs r
             JOIN questions q ON q.run_id=r.id AND q.stage='file'
             JOIN questions j ON {PIPELINE_POSITIVE_RANGE}
-            WHERE r.id=$1 AND r.stage='ready' ORDER BY j.start_line,j.end_line""",
+            WHERE r.id=$1 AND r.stage='ready' ORDER BY j.start_line,j.end_line"""
+    pipeline = await conn.fetch(
+        pipeline_query,
         example.run_id,
     )
     return FrozenVerdict(
@@ -250,11 +255,12 @@ async def create_set(body: NewEvalSet, principal: Principal, services: ReviewSer
             422, "Choose an annotation source to freeze a past file decision"
         )
     async with services.db.tenant(principal.user_id) as conn:
-        row = await conn.fetchrow(
-            """
+        row_query: sql = """
             INSERT INTO eval_sets(name) VALUES ($1) ON CONFLICT DO NOTHING
             RETURNING id,name,created_at
-        """,
+        """
+        row = await conn.fetchrow(
+            row_query,
             body.name,
         )
         if row is None:
@@ -292,8 +298,11 @@ async def create_set(body: NewEvalSet, principal: Principal, services: ReviewSer
             targets = {(ref.key_id, ref.file_path) for ref in members.values()}
             if len(targets) != len(members):
                 raise HTTPException(422, "Choose one reference per file and API key")
+        insert_eval_examples: sql = """
+            INSERT INTO eval_examples(set_id,trace_id,run_id,reference) VALUES ($1,$2,$3,$4::jsonb)
+        """
         await conn.executemany(
-            "INSERT INTO eval_examples(set_id,trace_id,run_id,reference) VALUES ($1,$2,$3,$4::jsonb)",
+            insert_eval_examples,
             [
                 (
                     row["id"],
@@ -313,7 +322,7 @@ async def create_set(body: NewEvalSet, principal: Principal, services: ReviewSer
     }
 
 
-DATASET_SUMMARY = """
+DATASET_SUMMARY: sql = """
     SELECT s.id,s.name,s.created_at,count(e.run_id) AS examples,
            CASE WHEN count(DISTINCT e.reference->>'rule_version')=1
                 THEN min(e.reference->>'rule_version') END AS baseline_rule_version,
@@ -325,7 +334,8 @@ DATASET_SUMMARY = """
 
 async def list_sets(principal: Principal, services: ReviewServices):
     async with services.db.tenant(principal.user_id, readonly=True) as conn:
-        rows = await conn.fetch(DATASET_SUMMARY + " GROUP BY s.id ORDER BY s.id DESC")
+        datasets_query: sql = f"""{DATASET_SUMMARY} GROUP BY s.id ORDER BY s.id DESC"""
+        rows = await conn.fetch(datasets_query)
     return [dict(row) for row in rows]
 
 
@@ -336,9 +346,10 @@ async def append_examples(
     services: ReviewServices,
 ):
     async with services.db.tenant(principal.user_id) as conn:
-        if not await conn.fetchval(
-            "SELECT EXISTS (SELECT 1 FROM eval_sets WHERE id=$1)", set_id
-        ):
+        select_eval_sets: sql = """
+            SELECT EXISTS (SELECT 1 FROM eval_sets WHERE id=$1)
+        """
+        if not await conn.fetchval(select_eval_sets, set_id):
             raise HTTPException(404, "Dataset not found")
 
         members: list[dict[str, JsonValue]] = []
@@ -352,8 +363,7 @@ async def append_examples(
                     ),
                 }
             )
-        added = await conn.fetchval(
-            """
+        added_query: sql = """
             WITH inserted AS (
                 INSERT INTO eval_examples(set_id,trace_id,run_id,reference)
                 SELECT $1,m.trace_id,m.run_id,m.reference
@@ -362,13 +372,14 @@ async def append_examples(
                 ON CONFLICT DO NOTHING RETURNING 1
             )
             SELECT count(*) FROM inserted
-            """,
+        """
+        added = await conn.fetchval(
+            added_query,
             set_id,
             json.dumps(members),
         )
-        dataset = await conn.fetchrow(
-            DATASET_SUMMARY + " WHERE s.id=$1 GROUP BY s.id", set_id
-        )
+        dataset_query: sql = f"""{DATASET_SUMMARY} WHERE s.id=$1 GROUP BY s.id"""
+        dataset = await conn.fetchrow(dataset_query, set_id)
     assert dataset is not None
     return {**dict(dataset), "added": added}
 
@@ -390,8 +401,7 @@ async def score_set(
     set_id: int, query: Evaluation, principal: Principal, services: ReviewServices
 ):
     async with services.db.tenant(principal.user_id, readonly=True) as conn:
-        rows = await conn.fetch(
-            f"""
+        rows_query: sql = f"""
             SELECT e.run_id AS reference_run_id,e.reference::text,
                    e.trace_id AS reference_trace_id,
                    base.file_label AS current_label,base.labeler_identity::text AS current_identity,
@@ -420,7 +430,9 @@ async def score_set(
             ) candidate ON true
             LEFT JOIN questions gate ON gate.run_id=candidate.id AND gate.stage='file'
             WHERE e.set_id=$1 ORDER BY e.run_id,e.trace_id
-        """,
+        """
+        rows = await conn.fetch(
+            rows_query,
             set_id,
             query.rule_version,
             query.routing_version,
@@ -543,20 +555,20 @@ async def get_examples(
     set_id: int, principal: Principal, services: ReviewServices, offset: int, limit: int
 ):
     async with services.db.tenant(principal.user_id, readonly=True) as conn:
-        info = await conn.fetchrow(
-            "SELECT id,name,created_at FROM eval_sets WHERE id=$1", set_id
-        )
+        info_query: sql = """SELECT id,name,created_at FROM eval_sets WHERE id=$1"""
+        info = await conn.fetchrow(info_query, set_id)
         if info is None:
             raise HTTPException(404, "Evaluation set not found")
-        rows = await conn.fetch(
-            """
+        rows_query: sql = """
             SELECT e.run_id,e.reference::text,t.id AS trace_id,tr.rule_id,p.name AS project
             FROM eval_examples e
             JOIN trace_runs tr ON (tr.trace_id,tr.run_id)=(e.trace_id,e.run_id)
             JOIN traces t ON t.id=tr.trace_id
             JOIN projects p ON p.id=t.project_id
             WHERE e.set_id=$1 ORDER BY e.run_id,t.id OFFSET $2 LIMIT $3
-        """,
+        """
+        rows = await conn.fetch(
+            rows_query,
             set_id,
             offset,
             limit + 1,
@@ -573,8 +585,7 @@ async def get_examples(
 
 async def dataset_records(set_id: int, principal: Principal, services: ReviewServices):
     async with services.db.tenant(principal.user_id, readonly=True) as conn:
-        async for row in conn.cursor(
-            """
+        select_eval_examples: sql = """
             SELECT e.run_id,tr.trace_id,tr.rule_id,e.reference::text,p.name AS project,s.body AS source,t.body AS rule,
                    prompt.body AS prompt
             FROM eval_examples e JOIN runs r ON r.id=e.run_id
@@ -584,7 +595,9 @@ async def dataset_records(set_id: int, principal: Principal, services: ReviewSer
             JOIN texts t ON (t.key_id,t.hash)=(f.key_id,f.rule_hash)
             JOIN texts prompt ON (prompt.key_id,prompt.hash)=(f.key_id,f.prompt_hash)
             WHERE e.set_id=$1 ORDER BY e.run_id,tr.trace_id
-        """,
+        """
+        async for row in conn.cursor(
+            select_eval_examples,
             set_id,
             prefetch=8,
         ):
@@ -628,13 +641,14 @@ async def export_set(
     principal = principal_for(request)
     services = services_for(request.app)
     async with services.db.tenant(principal.user_id, readonly=True) as conn:
-        members = await conn.fetch(
-            """
+        members_query: sql = """
             SELECT e.trace_id,e.run_id,
                    e.reference ? 'violates' AS frozen
             FROM eval_examples e
             WHERE e.set_id=$1
-            """,
+        """
+        members = await conn.fetch(
+            members_query,
             set_id,
         )
         if not members:

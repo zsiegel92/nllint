@@ -9,6 +9,7 @@ from pydantic import Field, TypeAdapter
 
 from .contracts import Strict
 from .db import Connection
+from .sql_annotation_singleton import sql
 
 FILE_POSITIVE_POINTS = 1
 RANGE_POSITIVE_POINTS = 2
@@ -16,18 +17,18 @@ ADJUDICATED_POSITIVE_POINTS = 3
 
 # Source text is already content-addressed. Scope each version to the supplied
 # rule ID and path in its project, independent of the API key that submitted it.
-RULE_VERSION_ID = """
+RULE_VERSION_ID: sql = """
 encode(sha256(convert_to(
     jsonb_build_array(f.project_id, tr.rule_id, f.rule_path, f.rule_hash)::text, 'UTF8'
 )), 'hex')
 """
 # Split on source content so copies, resubmissions and different rules on the
 # same source always land together. The first digest byte is uniform.
-SPLIT_SQL = """CASE
+SPLIT_SQL: sql = """CASE
     WHEN get_byte(decode(f.file_hash,'hex'),0) < 154 THEN 'train'
     WHEN get_byte(decode(f.file_hash,'hex'),0) < 205 THEN 'validation'
     ELSE 'test' END"""
-RANGE_COUNTS = """
+RANGE_COUNTS: sql = """
 CROSS JOIN LATERAL (
     SELECT
         (SELECT count(*) FROM range_candidates c WHERE c.run_id=r.id) AS range_positives,
@@ -43,52 +44,71 @@ class SearchSort:
     order_by: str
 
 
+TRACE_ORDER_ACTIVE: sql = """
+    scored.review_priority DESC NULLS LAST, scored.confidence_min ASC NULLS LAST, t.created_at DESC, t.id
+"""
+TRACE_ORDER_RELEVANCE: sql = """scored.score DESC, t.created_at DESC, t.id"""
+TRACE_ORDER_DISAGREEMENT: sql = """
+    scored.disagreements DESC, scored.confidence_max DESC NULLS LAST, t.created_at DESC, t.id
+"""
+TRACE_ORDER_NEWEST: sql = """t.created_at DESC, t.id"""
+TRACE_ORDER_CONFIDENCE_ASC: sql = """
+    scored.confidence_min ASC NULLS LAST, t.created_at DESC, t.id
+"""
+TRACE_ORDER_CONFIDENCE_DESC: sql = """
+    scored.confidence_max DESC NULLS LAST, t.created_at DESC, t.id
+"""
+TRACE_ORDER_PATH: sql = """t.file_path, t.created_at DESC, t.id"""
+
+
 TRACE_SORTS = {
     "active": SearchSort(
         "Review priority",
-        "scored.review_priority DESC NULLS LAST, scored.confidence_min ASC NULLS LAST, t.created_at DESC, t.id",
+        TRACE_ORDER_ACTIVE,
     ),
-    "relevance": SearchSort("Relevance", "scored.score DESC, t.created_at DESC, t.id"),
+    "relevance": SearchSort("Relevance", TRACE_ORDER_RELEVANCE),
     "disagreement": SearchSort(
         "Most disagreeing rules",
-        "scored.disagreements DESC, scored.confidence_max DESC NULLS LAST, t.created_at DESC, t.id",
+        TRACE_ORDER_DISAGREEMENT,
     ),
-    "newest": SearchSort("Newest", "t.created_at DESC, t.id"),
+    "newest": SearchSort("Newest", TRACE_ORDER_NEWEST),
     "confidence-asc": SearchSort(
         "Lowest file-check confidence",
-        "scored.confidence_min ASC NULLS LAST, t.created_at DESC, t.id",
+        TRACE_ORDER_CONFIDENCE_ASC,
     ),
     "confidence-desc": SearchSort(
         "Highest file-check confidence",
-        "scored.confidence_max DESC NULLS LAST, t.created_at DESC, t.id",
+        TRACE_ORDER_CONFIDENCE_DESC,
     ),
-    "path": SearchSort("File path", "t.file_path, t.created_at DESC, t.id"),
+    "path": SearchSort("File path", TRACE_ORDER_PATH),
 }
 
 
 def reviewer_matches(identity: str) -> str:
-    return f"""(options.reviewer_origin IS NULL OR
+    expression: sql = f"""(options.reviewer_origin IS NULL OR
         (options.reviewer_origin='human' AND {identity}->>'type'='HUMAN') OR
         (options.reviewer_origin='unattributed' AND {identity} IS NULL) OR
         {identity}->>'origin'=options.reviewer_origin)"""
+    return expression
 
 
 def labeler_config_matches(snapshot: str) -> str:
-    return f"""(
+    expression: sql = f"""(
         {snapshot}->>'model'=l.model
         AND coalesce({snapshot}->>'instructions','')=l.instructions
         AND ({snapshot}->>'max_tool_calls')::int=l.max_tool_calls
         AND ({snapshot}->>'reasoning_effort') IS NOT DISTINCT FROM l.reasoning_effort
     )"""
+    return expression
 
 
-HOSTED_CONFIG_MATCH = labeler_config_matches("a.labeler_identity")
+HOSTED_CONFIG_MATCH: sql = labeler_config_matches("a.labeler_identity")
 
-PIPELINE_POSITIVE_RANGE = (
-    "j.run_id=r.id AND j.stage='adjudication' AND j.decision AND q.decision"
-)
+PIPELINE_POSITIVE_RANGE: sql = """
+    j.run_id=r.id AND j.stage='adjudication' AND j.decision AND q.decision
+"""
 
-PIPELINE_DIFFERENCE = f"""(
+PIPELINE_DIFFERENCE: sql = f"""(
         (jsonb_array_length(a.ranges)>0) IS DISTINCT FROM q.decision
         OR ARRAY(SELECT format('%s:%s', value->>'start',value->>'end')
                  FROM jsonb_array_elements(a.ranges) ORDER BY 1) <>
@@ -97,7 +117,7 @@ PIPELINE_DIFFERENCE = f"""(
     )
 """
 
-AGENT_PIPELINE_DIFFERENCE = f"""
+AGENT_PIPELINE_DIFFERENCE: sql = f"""
     (options.agent_id IS NULL OR a.labeler_id=options.agent_id) AND {PIPELINE_DIFFERENCE}
 """
 
@@ -112,7 +132,7 @@ def review_priority():
     explicit_agent = " OR ".join(
         has_conflict(f"'{origin}'") for origin in ("mcp", "cli", "api")
     )
-    return f"""CASE
+    expression: sql = f"""CASE
         WHEN {has_conflict("'human'")} OR {has_conflict("'unattributed'")} THEN 4
         WHEN {explicit_agent} THEN 3 + 0.9 * greatest(
             CASE WHEN f.labeler_identity->>'type'='BOT'
@@ -127,19 +147,21 @@ def review_priority():
         WHEN ({FILTERS["agent-agent-disagreements"].predicate}) THEN 2
         WHEN q.confidence IS NOT NULL THEN 1 - q.confidence
         ELSE 0 END"""
+    return expression
 
 
 def has_annotation(identity_predicate: str) -> str:
-    return f"""(
+    expression: sql = f"""(
         (f.file_label IS NOT NULL AND coalesce(({identity_predicate.format(identity="f.labeler_identity")}), false))
         OR EXISTS (SELECT 1 FROM range_annotations a WHERE a.pair_id=f.id
             AND ({identity_predicate.format(identity="a.labeler_identity")}))
     )"""
+    return expression
 
 
-HAS_HUMAN = has_annotation("{identity}->>'type'='HUMAN'")
-HAS_MCP = has_annotation("{identity}->>'origin'='mcp'")
-HAS_HOSTED = "EXISTS (SELECT 1 FROM agentic_labels a WHERE a.run_id=r.id)"
+HAS_HUMAN: sql = has_annotation("{identity}->>'type'='HUMAN'")
+HAS_MCP: sql = has_annotation("{identity}->>'origin'='mcp'")
+HAS_HOSTED: sql = """EXISTS (SELECT 1 FROM agentic_labels a WHERE a.run_id=r.id)"""
 
 
 @dataclass(frozen=True)
@@ -150,8 +172,55 @@ class IssueFilter:
     preferred_sort: str = "relevance"
 
 
+ALL_FILTER: sql = """TRUE"""
+FILE_RANGE_POSITIVES_FILTER: sql = """q.decision AND EXISTS (
+        SELECT 1 FROM range_candidates c WHERE c.run_id=r.id)"""
+ADJUDICATED_POSITIVES_FILTER: sql = """EXISTS (
+        SELECT 1 FROM questions a WHERE a.run_id=r.id AND a.stage='adjudication' AND a.decision)"""
+NO_RANGES_FILTER: sql = """q.decision AND r.stage='ready'
+        AND NOT EXISTS (SELECT 1 FROM range_candidates c WHERE c.run_id=r.id)"""
+ALL_REJECTED_FILTER: sql = """q.decision AND r.stage='ready'
+        AND EXISTS (SELECT 1 FROM range_candidates c WHERE c.run_id=r.id)
+        AND NOT EXISTS (SELECT 1 FROM questions a WHERE a.run_id=r.id AND a.stage='adjudication' AND a.decision)"""
+DISAGREEMENTS_FILTER: sql = f"""(q.decision IS NOT NULL AND f.file_label <> q.decision
+        AND {reviewer_matches("f.labeler_identity")}) OR EXISTS (
+        SELECT 1 FROM range_annotations a LEFT JOIN questions j
+        ON j.run_id=r.id AND j.stage='adjudication' AND j.start_line=a.start_line AND j.end_line=a.end_line
+        WHERE a.pair_id=f.id AND {reviewer_matches("a.labeler_identity")} AND (a.decision <> j.decision OR (a.decision AND j.run_id IS NULL)))"""
+REJECTED_CANDIDATES_FILTER: sql = """EXISTS (SELECT 1 FROM questions a
+        WHERE a.run_id=r.id AND a.stage='adjudication' AND NOT a.decision)"""
+UNREVIEWED_FILTER: sql = """(f.file_label IS NULL AND q.decision IS NOT NULL) OR EXISTS (
+        SELECT 1 FROM questions a WHERE a.run_id=r.id AND a.stage='adjudication' AND NOT EXISTS (
+            SELECT 1 FROM range_annotations l WHERE l.pair_id=f.id
+            AND (l.start_line,l.end_line)=(a.start_line,a.end_line)))"""
+FAILED_FILTER: sql = """r.stage='failed'"""
+LOW_CONFIDENCE_FILTER: sql = """q.confidence <= 0.65"""
+AGENT_DISAGREEMENTS_FILTER: sql = f"""r.stage='ready' AND EXISTS (
+        SELECT 1 FROM agentic_labels a WHERE a.run_id=r.id AND ({AGENT_PIPELINE_DIFFERENCE})
+    )"""
+AGENT_REVIEW_DISAGREEMENTS_FILTER: sql = f"""EXISTS (
+        SELECT 1 FROM agentic_labels a WHERE a.run_id=r.id
+        AND (options.agent_id IS NULL OR a.labeler_id=options.agent_id) AND (
+            (f.file_label IS NOT NULL AND f.file_label <> (jsonb_array_length(a.ranges)>0)
+             AND {reviewer_matches("f.labeler_identity")})
+            OR EXISTS (SELECT 1 FROM range_annotations l WHERE l.pair_id=f.id
+                AND {reviewer_matches("l.labeler_identity")} AND l.decision <> (a.ranges @> jsonb_build_array(
+                    jsonb_build_object('start',l.start_line,'end',l.end_line))))
+        ))"""
+AGENT_AGENT_DISAGREEMENTS_FILTER: sql = """EXISTS (
+        SELECT 1 FROM agentic_labels a
+        JOIN agentic_labels b ON a.run_id=b.run_id AND a.labeler_id<>b.labeler_id
+        WHERE a.run_id=r.id AND a.ranges<>b.ranges
+        AND (options.agent_id IS NULL OR a.labeler_id=options.agent_id)
+        AND (options.peer_id IS NULL OR b.labeler_id=options.peer_id))"""
+AGENT_UNLABELED_FILTER: sql = """NOT EXISTS (SELECT 1 FROM agentic_labels a WHERE a.run_id=r.id
+        AND (options.agent_id IS NULL OR a.labeler_id=options.agent_id))"""
+MCP_WITHOUT_HUMAN_ANNOTATION_FILTER: sql = f"""{HAS_MCP} AND NOT {HAS_HUMAN}"""
+HOSTED_WITHOUT_MCP_ANNOTATION_FILTER: sql = f"""{HAS_HOSTED} AND NOT {HAS_MCP}"""
+
+
 FILTERS = {
-    "all": IssueFilter("All traces", "TRUE"),
+    "all": IssueFilter("All traces", ALL_FILTER),
     "has-human-annotation": IssueFilter(
         "Has human annotation", HAS_HUMAN, annotations=True
     ),
@@ -161,103 +230,74 @@ FILTERS = {
     "has-mcp-annotation": IssueFilter("Has MCP annotation", HAS_MCP, annotations=True),
     "file-range-positives": IssueFilter(
         "File flagged, ranges suggested",
-        """q.decision AND EXISTS (
-        SELECT 1 FROM range_candidates c WHERE c.run_id=r.id)""",
+        FILE_RANGE_POSITIVES_FILTER,
     ),
     "adjudicated-positives": IssueFilter(
         "Pipeline confirmed a range",
-        """EXISTS (
-        SELECT 1 FROM questions a WHERE a.run_id=r.id AND a.stage='adjudication' AND a.decision)""",
+        ADJUDICATED_POSITIVES_FILTER,
     ),
     "no-ranges": IssueFilter(
         "File flagged, no ranges found",
-        """q.decision AND r.stage='ready'
-        AND NOT EXISTS (SELECT 1 FROM range_candidates c WHERE c.run_id=r.id)""",
+        NO_RANGES_FILTER,
     ),
     "all-rejected": IssueFilter(
         "File flagged, all ranges rejected",
-        """q.decision AND r.stage='ready'
-        AND EXISTS (SELECT 1 FROM range_candidates c WHERE c.run_id=r.id)
-        AND NOT EXISTS (SELECT 1 FROM questions a WHERE a.run_id=r.id AND a.stage='adjudication' AND a.decision)""",
+        ALL_REJECTED_FILTER,
     ),
     "disagreements": IssueFilter(
         "Annotation disagrees with pipeline",
-        f"""(q.decision IS NOT NULL AND f.file_label <> q.decision
-        AND {reviewer_matches("f.labeler_identity")}) OR EXISTS (
-        SELECT 1 FROM range_annotations a LEFT JOIN questions j
-        ON j.run_id=r.id AND j.stage='adjudication' AND j.start_line=a.start_line AND j.end_line=a.end_line
-        WHERE a.pair_id=f.id AND {reviewer_matches("a.labeler_identity")} AND (a.decision <> j.decision OR (a.decision AND j.run_id IS NULL)))""",
+        DISAGREEMENTS_FILTER,
         annotations=True,
     ),
     "rejected-candidates": IssueFilter(
         "Rejected candidates",
-        """EXISTS (SELECT 1 FROM questions a
-        WHERE a.run_id=r.id AND a.stage='adjudication' AND NOT a.decision)""",
+        REJECTED_CANDIDATES_FILTER,
     ),
     "unreviewed": IssueFilter(
         "Decisions awaiting review",
-        """(f.file_label IS NULL AND q.decision IS NOT NULL) OR EXISTS (
-        SELECT 1 FROM questions a WHERE a.run_id=r.id AND a.stage='adjudication' AND NOT EXISTS (
-            SELECT 1 FROM range_annotations l WHERE l.pair_id=f.id
-            AND (l.start_line,l.end_line)=(a.start_line,a.end_line)))""",
+        UNREVIEWED_FILTER,
         annotations=True,
     ),
     "failed": IssueFilter(
         "Processing failed",
-        "r.stage='failed'",
+        FAILED_FILTER,
     ),
     "low-confidence": IssueFilter(
         "Low file-check confidence",
-        "q.confidence <= 0.65",
+        LOW_CONFIDENCE_FILTER,
         preferred_sort="confidence-asc",
     ),
     "agent-disagreements": IssueFilter(
         "Agent and pipeline disagree",
-        f"""r.stage='ready' AND EXISTS (
-        SELECT 1 FROM agentic_labels a WHERE a.run_id=r.id AND ({AGENT_PIPELINE_DIFFERENCE})
-    )""",
+        AGENT_DISAGREEMENTS_FILTER,
         annotations=True,
         preferred_sort="confidence-desc",
     ),
     "agent-review-disagreements": IssueFilter(
         "Agent and annotation disagree",
-        f"""EXISTS (
-        SELECT 1 FROM agentic_labels a WHERE a.run_id=r.id
-        AND (options.agent_id IS NULL OR a.labeler_id=options.agent_id) AND (
-            (f.file_label IS NOT NULL AND f.file_label <> (jsonb_array_length(a.ranges)>0)
-             AND {reviewer_matches("f.labeler_identity")})
-            OR EXISTS (SELECT 1 FROM range_annotations l WHERE l.pair_id=f.id
-                AND {reviewer_matches("l.labeler_identity")} AND l.decision <> (a.ranges @> jsonb_build_array(
-                    jsonb_build_object('start',l.start_line,'end',l.end_line))))
-        ))""",
+        AGENT_REVIEW_DISAGREEMENTS_FILTER,
         annotations=True,
         preferred_sort="disagreement",
     ),
     "agent-agent-disagreements": IssueFilter(
         "Two agents disagree",
-        """EXISTS (
-        SELECT 1 FROM agentic_labels a
-        JOIN agentic_labels b ON a.run_id=b.run_id AND a.labeler_id<>b.labeler_id
-        WHERE a.run_id=r.id AND a.ranges<>b.ranges
-        AND (options.agent_id IS NULL OR a.labeler_id=options.agent_id)
-        AND (options.peer_id IS NULL OR b.labeler_id=options.peer_id))""",
+        AGENT_AGENT_DISAGREEMENTS_FILTER,
         annotations=True,
         preferred_sort="disagreement",
     ),
     "agent-unlabeled": IssueFilter(
         "Agent result missing",
-        """NOT EXISTS (SELECT 1 FROM agentic_labels a WHERE a.run_id=r.id
-        AND (options.agent_id IS NULL OR a.labeler_id=options.agent_id))""",
+        AGENT_UNLABELED_FILTER,
         annotations=True,
     ),
     "mcp-without-human-annotation": IssueFilter(
         "MCP but no human annotation",
-        f"{HAS_MCP} AND NOT {HAS_HUMAN}",
+        MCP_WITHOUT_HUMAN_ANNOTATION_FILTER,
         annotations=True,
     ),
     "hosted-without-mcp-annotation": IssueFilter(
         "Hosted but no MCP annotation",
-        f"{HAS_HOSTED} AND NOT {HAS_MCP}",
+        HOSTED_WITHOUT_MCP_ANNOTATION_FILTER,
         annotations=True,
     ),
 }
@@ -357,23 +397,23 @@ class TraceSearch(TraceScope):
     )
 
 
-OPTIONS = """
+OPTIONS: sql = """
     WITH options AS (
         SELECT $12::bigint AS agent_id, $13::bigint AS peer_id, $14::text AS reviewer_origin
     )
 """
 
-TRACES = "traces t JOIN projects p ON p.id=t.project_id"
-RUNS = """
+TRACES: sql = """traces t JOIN projects p ON p.id=t.project_id"""
+RUNS: sql = """
     trace_runs tr JOIN runs r ON r.id=tr.run_id JOIN file_rules f ON f.id=r.pair_id
     LEFT JOIN questions q ON q.run_id=r.id AND q.stage='file'
 """
-TRACE_SCOPE = """
+TRACE_SCOPE: sql = """
     ($1::bigint IS NULL OR t.key_id=$1) AND ($2::text IS NULL OR p.name=$2)
     AND ($3::text IS NULL OR t.id=$3)
     AND ($8::text IS NULL OR strpos(lower(t.file_path),lower($8))>0)
 """
-SOURCE_SCOPE = """
+SOURCE_SCOPE: sql = """
     ($9::text IS NULL OR EXISTS (
         SELECT 1 FROM texts body WHERE (body.key_id,body.hash)=(f.key_id,f.file_hash)
         AND strpos(lower(body.body),lower($9))>0
@@ -392,10 +432,10 @@ def search_scope(
         joiner.join(f"({FILTERS[issue].predicate})" for issue in search.issues)
         or "TRUE"
     )
-    rule_match = f"{RULE_VERSION_ID}=ANY($7::text[])"
+    rule_match: sql = f"""{RULE_VERSION_ID}=ANY($7::text[])"""
     if search.positive_rule_versions_only:
         rule_match = f"q.decision AND ({rule_match})"
-    eligible = f"""($4::text IS NULL OR f.rule_path=$4) AND ({predicate})
+    eligible: sql = f"""($4::text IS NULL OR f.rule_path=$4) AND ({predicate})
         AND ($15::text IS NULL OR ({SPLIT_SQL})=$15)
         AND (cardinality($7::text[])=0 OR ({rule_match}))
         AND ($10::double precision IS NULL OR q.confidence >= $10)
@@ -438,8 +478,7 @@ async def sample_runs(
     harness_version: str,
 ) -> list[int]:
     eligible, args = search_scope(search)
-    rows = await conn.fetch(
-        f"""
+    rows_query: sql = f"""
         {OPTIONS}
         SELECT r.id
         FROM {TRACES} JOIN ({RUNS}) ON tr.trace_id=t.id
@@ -464,7 +503,9 @@ async def sample_runs(
         GROUP BY r.id,q.confidence
         ORDER BY bool_or(t.id=ANY($19::text[])) DESC,q.confidence ASC,r.id
         LIMIT $5 OFFSET $6
-        """,
+    """
+    rows = await conn.fetch(
+        rows_query,
         *args[:4],
         None if all_on_page else search.limit,
         *args[5:],
@@ -517,7 +558,7 @@ async def search_rows(
             )
         )
     )
-    sql = f"""
+    traces_query: sql = f"""
         {OPTIONS}
         SELECT t.id,t.file_path,t.created_at,t.key_id,k.name AS key_name,p.name AS project,p.id AS project_id,
                scored.score,scored.confidence_min,scored.confidence_max,scored.matching_run_ids,scored.disagreements,scored.review_priority
@@ -544,7 +585,7 @@ async def search_rows(
           AND ($16::timestamptz IS NULL OR t.created_at <= $16)
         ORDER BY {TRACE_SORTS[search.sort].order_by} LIMIT $5 OFFSET $6
         """
-    rows = await conn.fetch(sql, *args, before)
+    rows = await conn.fetch(traces_query, *args, before)
     return [TraceSearchRow.model_validate(dict(row), strict=True) for row in rows]
 
 
@@ -574,7 +615,7 @@ class AcceleratedSearch(TraceScope):
     offset: int = Field(default=0, ge=0, description="Number of candidates to skip.")
 
 
-HOSTED_RESULTS = """
+HOSTED_RESULTS: sql = """
     SELECT a.labeler_id,a.ranges,a.labeler_identity FROM agentic_labels a
     WHERE $16::bigint IS NULL AND a.run_id=r.id
     UNION ALL
@@ -582,7 +623,7 @@ HOSTED_RESULTS = """
 """
 # A completed hosted review reports all of its positive spans. An omitted span
 # is a negative hosted decision, whereas a missing review has no decision.
-RANGE_COMPARISONS = f"""
+RANGE_COMPARISONS: sql = f"""
     CROSS JOIN LATERAL (
         WITH hosted_results AS (
             SELECT * FROM ({HOSTED_RESULTS}) a
@@ -634,11 +675,25 @@ RANGE_COMPARISONS = f"""
 """
 
 # Deduplicate human cards by writable annotation target across trace copies and reruns.
+ACCELERATED_ORDER_LEVERAGE: sql = """
+    leverage DESC, file_confidence DESC NULLS LAST, created_at DESC
+"""
+ACCELERATED_ORDER_CONFIDENCE_DESC: sql = """
+    file_confidence DESC NULLS LAST, leverage DESC, created_at DESC
+"""
+ACCELERATED_ORDER_CONFIDENCE_ASC: sql = """
+    file_confidence ASC NULLS LAST, leverage DESC, created_at DESC
+"""
+ACCELERATED_ORDER_NEWEST: sql = """
+    created_at DESC, leverage DESC, file_confidence DESC NULLS LAST
+"""
+
+
 ACCELERATED_SORTS = {
-    "leverage": "leverage DESC, file_confidence DESC NULLS LAST, created_at DESC",
-    "confidence-desc": "file_confidence DESC NULLS LAST, leverage DESC, created_at DESC",
-    "confidence-asc": "file_confidence ASC NULLS LAST, leverage DESC, created_at DESC",
-    "newest": "created_at DESC, leverage DESC, file_confidence DESC NULLS LAST",
+    "leverage": ACCELERATED_ORDER_LEVERAGE,
+    "confidence-desc": ACCELERATED_ORDER_CONFIDENCE_DESC,
+    "confidence-asc": ACCELERATED_ORDER_CONFIDENCE_ASC,
+    "newest": ACCELERATED_ORDER_NEWEST,
 }
 
 
@@ -674,16 +729,18 @@ async def accelerated_rows(
     eligible, args = search_scope(scope)
     human = query.reviewer == "human"
     if human:
-        where = """(NOT target.has_annotation OR target.agent_decision IS NOT NULL)
+        where: sql = """(NOT target.has_annotation OR target.agent_decision IS NOT NULL)
             AND (($16::bigint IS NULL AND options.agent_id IS NULL) OR target.labeler_id IS NOT NULL)"""
         partition = "pair_id,start_line,end_line"
         order = ACCELERATED_SORTS[query.sort]
     else:
-        where = "NOT target.has_annotation AND comparison.disagreement='hosted-only'"
+        hosted_filter: sql = """
+            NOT target.has_annotation AND comparison.disagreement='hosted-only'
+        """
+        where = hosted_filter
         partition = "run_id,start_line,end_line"
         order = ACCELERATED_SORTS["confidence-desc"]
-    rows = await conn.fetch(
-        f"""
+    rows_query: sql = f"""
         {OPTIONS}, requested_reviews AS (
             SELECT i.run_id,j.labeler_id,i.result->'ranges' AS ranges,
                    i.result->'labeler_identity' AS labeler_identity
@@ -719,7 +776,9 @@ async def accelerated_rows(
         FROM ranked WHERE duplicate_rank=1
         ORDER BY {order},run_id,start_line,end_line,trace_id
         LIMIT $5 OFFSET $6
-        """,
+    """
+    rows = await conn.fetch(
+        rows_query,
         *args,
         query.request_id,
         query.disagreement if human else None,

@@ -11,6 +11,7 @@ from .auth import Principal
 from .contracts import LineRange, Strict
 from .db import Connection
 from .services import ReviewServices, principal_for, services_for
+from .sql_annotation_singleton import sql
 from .trace_search import HOSTED_CONFIG_MATCH, SPLIT_SQL, EvalSplit
 
 router = APIRouter()
@@ -96,8 +97,7 @@ class HumanReference(Strict):
 async def human_references(
     conn: Connection, scope: Scope, *, threshold: float = 0.8
 ) -> list[HumanReference]:
-    rows = await conn.fetch(
-        f"""
+    rows_query: sql = f"""
         WITH labeled AS (
             SELECT DISTINCT ON (f.file_hash,f.rule_path,f.rule_hash,f.prompt_hash)
                 f.id AS pair_id,r.id AS run_id,f.file_hash,f.file_label AS expected,
@@ -133,7 +133,9 @@ async def human_references(
             FROM range_annotations WHERE pair_id=l.pair_id AND labeler_identity->>'type'='HUMAN'
         ) human_ranges ON true
         ORDER BY l.file_hash,l.run_id
-        """,
+    """
+    rows = await conn.fetch(
+        rows_query,
         scope.project,
         scope.rule,
         scope.routing_version,
@@ -179,17 +181,19 @@ async def score_alignment(
         selected = [row for row in rows if row.split == body.split]
         hosted = {}
         if body.labeler_id is not None:
-            if not await conn.fetchval(
-                "SELECT 1 FROM agentic_labelers WHERE id=$1", body.labeler_id
-            ):
+            select_agentic_labelers: sql = """
+                SELECT 1 FROM agentic_labelers WHERE id=$1
+            """
+            if not await conn.fetchval(select_agentic_labelers, body.labeler_id):
                 raise HTTPException(404, "Agent labeler not found")
-            predictions = await conn.fetch(
-                f"""
+            predictions_query: sql = f"""
                 SELECT a.run_id,jsonb_array_length(a.ranges)>0 AS violates FROM agentic_labels a
                 JOIN agentic_labelers l ON l.id=a.labeler_id
                 WHERE a.labeler_id=$1 AND a.run_id=ANY($2::bigint[])
                     AND ({HOSTED_CONFIG_MATCH})
-                """,
+            """
+            predictions = await conn.fetch(
+                predictions_query,
                 body.labeler_id,
                 [row.run_id for row in selected],
             )

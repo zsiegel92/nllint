@@ -8,6 +8,7 @@ from time import monotonic
 import modal
 
 from nllint_gateway.dispatch import Job, JobKind
+from nllint_gateway.sql_annotation_singleton import sql
 
 ROOT = Path(__file__).resolve().parent
 WEB_DIR = ROOT / "web" / "dist"
@@ -92,14 +93,16 @@ async def recover_due_jobs():
     async with open_services(migrate=False) as services:
         for user_id in await services.db.worker_users():
             async with services.db.tenant(user_id) as conn:
-                runs = await conn.fetch("""SELECT min(id) AS id FROM (
+                runs_query: sql = """SELECT min(id) AS id FROM (
                         SELECT id, stage, batch_id FROM runs
                         WHERE stage IN ('file','ranges','adjudication') AND available_at <= now()
                         FOR UPDATE SKIP LOCKED
                     ) due GROUP BY CASE WHEN stage='file' THEN batch_id END,
-                                   CASE WHEN stage<>'file' THEN id END""")
-                items = await conn.fetch("""SELECT request_id,position FROM agent_request_items
-                    WHERE status='pending' FOR UPDATE SKIP LOCKED""")
+                                   CASE WHEN stage<>'file' THEN id END"""
+                runs = await conn.fetch(runs_query)
+                items_query: sql = """SELECT request_id,position FROM agent_request_items
+                    WHERE status='pending' FOR UPDATE SKIP LOCKED"""
+                items = await conn.fetch(items_query)
             jobs = [Job(user_id=user_id, kind="lint", id=row["id"]) for row in runs]
             jobs.extend(
                 Job(

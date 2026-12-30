@@ -9,6 +9,7 @@ from . import agent_queue, agentic
 from .contracts import LineRange, Strict
 from .db import Connection
 from .services import Principal, ReviewServices, principal_for, services_for
+from .sql_annotation_singleton import sql
 from .trigger_policy import STORED_TRIGGERS, AgentTrigger, Trigger, ordered_triggers
 
 router = APIRouter()
@@ -20,11 +21,10 @@ class TriggerPlan(Strict):
 
 
 async def read_plan(conn: Connection, *, lock: bool = False) -> TriggerPlan:
-    rows = await conn.fetch(
-        """SELECT id,triggers::text FROM agentic_labelers WHERE deleted_at IS NULL
-           ORDER BY id"""
-        + (" FOR UPDATE" if lock else "")
-    )
+    lock_clause: sql = """ FOR UPDATE"""
+    plan_query: sql = f"""SELECT id,triggers::text FROM agentic_labelers WHERE deleted_at IS NULL
+        ORDER BY id{lock_clause if lock else ""}"""
+    rows = await conn.fetch(plan_query)
     triggers = ordered_triggers(rows)
     revision = sha256(TypeAdapter(list[AgentTrigger]).dump_json(triggers)).hexdigest()
     return TriggerPlan(revision=revision, triggers=triggers)
@@ -42,8 +42,11 @@ async def get_triggers(request: Request):
 
 async def replace_plan(plan: TriggerPlan, actor: Principal, services: ReviewServices):
     async with services.db.tenant(actor.user_id) as conn:
+        pg_advisory_xact_lock_query: sql = """
+            SELECT pg_advisory_xact_lock(hashtextextended($1, 160310))
+        """
         _ = await conn.execute(
-            "SELECT pg_advisory_xact_lock(hashtextextended($1, 160310))",
+            pg_advisory_xact_lock_query,
             str(actor.user_id),
         )
         current = await read_plan(conn, lock=True)
@@ -69,8 +72,11 @@ async def replace_plan(plan: TriggerPlan, actor: Principal, services: ReviewServ
         for trigger in current.triggers:
             _ = by_agent.setdefault(trigger.labeler_id, [])
         for agent_id, policy in by_agent.items():
+            updated_query: sql = """
+                UPDATE agentic_labelers SET triggers=$2::jsonb WHERE id=$1 AND deleted_at IS NULL
+            """
             updated = await conn.execute(
-                "UPDATE agentic_labelers SET triggers=$2::jsonb WHERE id=$1 AND deleted_at IS NULL",
+                updated_query,
                 agent_id,
                 STORED_TRIGGERS.dump_json(policy).decode(),
             )
@@ -95,9 +101,10 @@ async def find_rule_paths(
     actor: Principal, services: ReviewServices, search: str
 ) -> list[str]:
     async with services.db.tenant(actor.user_id, readonly=True) as conn:
+        rows_query: sql = """SELECT DISTINCT rule_path FROM file_rules WHERE strpos(lower(rule_path),lower($1))>0
+               ORDER BY rule_path LIMIT 100"""
         rows = await conn.fetch(
-            """SELECT DISTINCT rule_path FROM file_rules WHERE strpos(lower(rule_path),lower($1))>0
-               ORDER BY rule_path LIMIT 100""",
+            rows_query,
             search.strip(),
         )
     return [row["rule_path"] for row in rows]
@@ -107,19 +114,21 @@ async def schedule_trigger(
     conn: Connection, run_id: int, *, awaiting_candidates: bool = False
 ):
     # advance() holds the run lock. A reopened run keeps its original automatic request.
-    agents = await conn.fetch(
-        """SELECT id,triggers::text FROM agentic_labelers
+    agents_query: sql = """SELECT id,triggers::text FROM agentic_labelers
            WHERE deleted_at IS NULL AND triggers <> '[]'::jsonb
            AND NOT EXISTS (SELECT 1 FROM agent_requests WHERE trigger_run_id=$1)
-           ORDER BY id FOR SHARE""",
+           ORDER BY id FOR SHARE"""
+    agents = await conn.fetch(
+        agents_query,
         run_id,
     )
     if not agents:
         return
-    questions = await conn.fetch(
-        """SELECT r.user_id,f.key_id,f.rule_path,q.stage,q.confidence,q.start_line,q.end_line
+    questions_query: sql = """SELECT r.user_id,f.key_id,f.rule_path,q.stage,q.confidence,q.start_line,q.end_line
            FROM runs r JOIN file_rules f ON f.id=r.pair_id JOIN questions q ON q.run_id=r.id
-           WHERE r.id=$1 AND q.confidence IS NOT NULL ORDER BY q.start_line,q.end_line""",
+           WHERE r.id=$1 AND q.confidence IS NOT NULL ORDER BY q.start_line,q.end_line"""
+    questions = await conn.fetch(
+        questions_query,
         run_id,
     )
     if not questions:

@@ -15,6 +15,7 @@ from .auth import Principal
 from .contracts import LineRange, Strict
 from .db import Connection, notify_work
 from .services import ReviewServices, principal_for, services_for
+from .sql_annotation_singleton import sql
 from .trace_search import TraceSearch, sample_runs
 
 router = APIRouter()
@@ -85,12 +86,13 @@ async def create_request(
             spec = body.model_dump(mode="json", exclude={"idempotency_key"})
             spec["labeler_id"] = labeler.id
             fingerprint = sha256(json.dumps(spec, sort_keys=True).encode()).hexdigest()
-            previous = await conn.fetchrow(
-                """SELECT j.id,j.request_fingerprint,ARRAY(
+            previous_query: sql = """SELECT j.id,j.request_fingerprint,ARRAY(
                         SELECT i.run_id FROM agent_request_items i
                         WHERE i.request_id=j.id ORDER BY i.position
                     ) AS run_ids
-                    FROM agent_requests j WHERE j.labeler_id=$1 AND j.idempotency_key=$2""",
+                    FROM agent_requests j WHERE j.labeler_id=$1 AND j.idempotency_key=$2"""
+            previous = await conn.fetchrow(
+                previous_query,
                 labeler.id,
                 body.idempotency_key,
             )
@@ -118,9 +120,10 @@ async def create_request(
             )
         else:
             ids = list(dict.fromkeys(body.run_ids))
-            found = await conn.fetchval(
-                "SELECT count(*) FROM runs WHERE id=ANY($1::bigint[])", ids
-            )
+            found_query: sql = """
+                SELECT count(*) FROM runs WHERE id=ANY($1::bigint[])
+            """
+            found = await conn.fetchval(found_query, ids)
             if found != len(ids):
                 raise HTTPException(404, "One or more runs were not found")
         return await enqueue(
@@ -146,12 +149,13 @@ async def enqueue(
     idempotency_key: UUID | None = None,
     request_fingerprint: str | None = None,
 ) -> EnqueuedRequest:
-    request_id = await conn.fetchval(
-        """
+    request_id_query: sql = """
         INSERT INTO agent_requests(
             labeler_id,labeler,origin,key_id,optimization,idempotency_key,request_fingerprint,reviewer_evaluation,trigger_run_id,trigger_candidates
         ) VALUES ($1,$2::jsonb,$3,$4,$5::jsonb,$6,$7,$8::jsonb,$9,$10::jsonb) RETURNING id
-        """,
+    """
+    request_id = await conn.fetchval(
+        request_id_query,
         labeler.id,
         labeler.model_dump_json(),
         actor.origin,
@@ -167,8 +171,11 @@ async def enqueue(
         if trigger_candidates is not None
         else None,
     )
+    insert_agent_request_items: sql = """
+        INSERT INTO agent_request_items(request_id,position,run_id) VALUES ($1,$2,$3)
+    """
     await conn.executemany(
-        "INSERT INTO agent_request_items(request_id,position,run_id) VALUES ($1,$2,$3)",
+        insert_agent_request_items,
         [(request_id, position, run_id) for position, run_id in enumerate(ids)],
     )
     if ids:
@@ -191,25 +198,28 @@ async def get_request(
     include_items: bool = True,
 ):
     async with services.db.tenant(actor.user_id, readonly=not cancel) as conn:
+        request_query: sql = """
+            SELECT id,labeler_id,created_at,optimization IS NOT NULL AS optimization FROM agent_requests WHERE id=$1
+        """
         request = await conn.fetchrow(
-            "SELECT id,labeler_id,created_at,optimization IS NOT NULL AS optimization FROM agent_requests WHERE id=$1",
+            request_query,
             request_id,
         )
         if request is None:
             raise HTTPException(404, "Agent request not found")
         if cancel:
-            _ = await conn.execute(
-                """
+            update_agent_request_items: sql = """
                 UPDATE agent_request_items SET status='cancelled'
                 WHERE request_id=$1 AND position IN (
                     SELECT position FROM agent_request_items
                     WHERE request_id=$1 AND status='pending' FOR UPDATE SKIP LOCKED
                 )
-                """,
+            """
+            _ = await conn.execute(
+                update_agent_request_items,
                 request_id,
             )
-        rows = await conn.fetch(
-            """SELECT i.run_id,i.status,CASE WHEN $3 THEN i.result::text END AS result,
+        rows_query: sql = """SELECT i.run_id,i.status,CASE WHEN $3 THEN i.result::text END AS result,
                       r.batch_id AS trace_id,f.file_path,tr.rule_id,q.confidence AS file_confidence
             FROM agent_request_items i
             LEFT JOIN runs r ON $3 AND r.id=i.run_id
@@ -217,7 +227,9 @@ async def get_request(
             LEFT JOIN trace_runs tr ON tr.run_id=r.id AND tr.trace_id=r.batch_id
             LEFT JOIN questions q ON q.run_id=r.id AND q.stage='file'
             WHERE i.request_id=$1
-            ORDER BY CASE WHEN $2 THEN q.confidence END DESC NULLS LAST,i.position""",
+            ORDER BY CASE WHEN $2 THEN q.confidence END DESC NULLS LAST,i.position"""
+        rows = await conn.fetch(
+            rows_query,
             request_id,
             disagreements_only,
             include_items,

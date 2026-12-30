@@ -9,17 +9,16 @@ from pathlib import Path
 from urllib.parse import urlencode
 
 import httpx
-from pydantic import BaseModel
-
 from nllint_gateway.agentic import LabelerSnapshot, run_agent
 from nllint_gateway.db import Database, migrate
 from nllint_gateway.providers import Providers
 from nllint_gateway.routing import Routing
 from nllint_gateway.services import Principal, ReviewServices
 from nllint_gateway.settings import Settings
+from nllint_gateway.sql_annotation_singleton import sql
+from pydantic import BaseModel
 
 from .fixtures import Trace
-
 
 OWNER = Principal(0, "cli")
 
@@ -71,53 +70,68 @@ async def restore(db: Database, traces: Sequence[Trace]) -> None:
         projects: dict[str, tuple[int, int]] = {}
         keys: dict[int, int] = {}
         for name in sorted({trace.project for trace in traces}):
-            project = await conn.fetchval(
-                "INSERT INTO projects(name) VALUES ($1) RETURNING id", name
-            )
+            project_query: sql = """
+                INSERT INTO projects(name) VALUES ($1) RETURNING id
+            """
+            project = await conn.fetchval(project_query, name)
+            version_query: sql = """
+                INSERT INTO provider_versions(project_id,version,routing) VALUES ($1,'offline', ''::bytea) RETURNING id
+            """
             version = await conn.fetchval(
-                "INSERT INTO provider_versions(project_id,version,routing) VALUES ($1,'offline', ''::bytea) RETURNING id",
+                version_query,
                 project,
             )
             projects[name] = (project, version)
         for original in sorted({trace.key_id for trace in traces}):
+            insert_api_keys: sql = """
+                INSERT INTO api_keys(name,digest,prefix) VALUES ('offline',$1,'offline') RETURNING id
+            """
             keys[original] = await conn.fetchval(
-                "INSERT INTO api_keys(name,digest,prefix) VALUES ('offline',$1,'offline') RETURNING id",
+                insert_api_keys,
                 f"offline-{original}",
             )
         for trace in sorted(traces, key=lambda item: item.trace_created_at):
             project, version = projects[trace.project]
             key = keys[trace.key_id]
+            insert_streams: sql = """
+                INSERT INTO streams(key_id,project_id) VALUES ($1,$2) ON CONFLICT DO NOTHING
+            """
             _ = await conn.execute(
-                "INSERT INTO streams(key_id,project_id) VALUES ($1,$2) ON CONFLICT DO NOTHING",
+                insert_streams,
                 key,
                 project,
             )
+            insert_texts: sql = """
+                INSERT INTO texts(key_id,hash,body) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING
+            """
             await conn.executemany(
-                "INSERT INTO texts(key_id,hash,body) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING",
+                insert_texts,
                 [
                     (key, trace.file_hash, trace.source),
                     (key, trace.rule_hash, trace.rule),
                     (key, trace.prompt_hash, trace.prompt),
                 ],
             )
-            _ = await conn.execute(
-                """
+            insert_traces: sql = """
                 INSERT INTO traces(id,key_id,project_id,file_path,version,created_at)
                 VALUES ($1,$2,$3,$4,'offline',$5) ON CONFLICT DO NOTHING
-                """,
+            """
+            _ = await conn.execute(
+                insert_traces,
                 trace.trace_id,
                 key,
                 project,
                 trace.file_path,
                 trace.trace_created_at,
             )
-            pair = await conn.fetchval(
-                """
+            pair_query: sql = """
                 INSERT INTO file_rules(key_id,project_id,file_path,rule_path,file_hash,rule_hash,prompt_hash)
                 VALUES ($1,$2,$3,$4,$5,$6,$7)
                 ON CONFLICT (key_id,project_id,file_path,rule_path,file_hash,rule_hash,prompt_hash)
                 DO UPDATE SET file_path=EXCLUDED.file_path RETURNING id
-                """,
+            """
+            pair = await conn.fetchval(
+                pair_query,
                 key,
                 project,
                 trace.file_path,
@@ -126,19 +140,23 @@ async def restore(db: Database, traces: Sequence[Trace]) -> None:
                 trace.rule_hash,
                 trace.prompt_hash,
             )
-            _ = await conn.execute(
-                """
+            insert_runs: sql = """
                 INSERT INTO runs(id,pair_id,version,batch_id,cache_identity,stage,provider_version_id)
                 OVERRIDING SYSTEM VALUE VALUES ($1,$2,$3,$4,$3,'ready',$5) ON CONFLICT (id) DO NOTHING
-                """,
+            """
+            _ = await conn.execute(
+                insert_runs,
                 trace.run_id,
                 pair,
                 str(trace.run_id),
                 trace.trace_id,
                 version,
             )
+            insert_trace_runs: sql = """
+                INSERT INTO trace_runs(trace_id,run_id,rule_id) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING
+            """
             _ = await conn.execute(
-                "INSERT INTO trace_runs(trace_id,run_id,rule_id) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING",
+                insert_trace_runs,
                 trace.trace_id,
                 trace.run_id,
                 trace.rule_id,
@@ -166,8 +184,7 @@ class HostedReviewer:
 
     async def __call__(self, case: ReviewInput) -> Prediction:
         async with self.services.db.tenant(OWNER.user_id, readonly=True) as conn:
-            target = await conn.fetchrow(
-                """
+            target_query: sql = """
                 SELECT f.key_id,p.name AS project,f.file_path,s.body AS source,
                        t.body AS rule,pr.body AS prompt,trace.created_at AS started_at
                 FROM traces trace JOIN trace_runs tr ON tr.trace_id=trace.id
@@ -177,7 +194,9 @@ class HostedReviewer:
                 JOIN texts t ON (t.key_id,t.hash)=(f.key_id,f.rule_hash)
                 JOIN texts pr ON (pr.key_id,pr.hash)=(f.key_id,f.prompt_hash)
                 WHERE trace.id=$1 AND r.id=$2
-                """,
+            """
+            target = await conn.fetchrow(
+                target_query,
                 case.trace_id,
                 case.run_id,
             )
