@@ -3,6 +3,7 @@
 import json
 from collections import Counter
 from collections.abc import Mapping
+from datetime import datetime
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -246,6 +247,16 @@ def member_reference(
     )
 
 
+class CreatedSet(Strict):
+    id: int
+    name: str
+    created_at: datetime
+    examples: int
+    baseline_rule_version: str | None
+    frozen: bool
+    has_frozen: bool
+
+
 async def create_set(body: NewEvalSet, principal: Principal, services: ReviewServices):
     source = body.annotation_source
     if source is None and any(
@@ -313,13 +324,13 @@ async def create_set(body: NewEvalSet, principal: Principal, services: ReviewSer
                 for (trace_id, run_id), reference in members.items()
             ],
         )
-    return {
+    return CreatedSet(
         **dict(row),
-        "examples": len(members),
-        "baseline_rule_version": next(iter(versions)) if len(versions) == 1 else None,
-        "frozen": source is not None,
-        "has_frozen": source is not None,
-    }
+        examples=len(members),
+        baseline_rule_version=next(iter(versions)) if len(versions) == 1 else None,
+        frozen=source is not None,
+        has_frozen=source is not None,
+    )
 
 
 DATASET_SUMMARY: sql = """

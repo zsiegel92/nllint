@@ -308,18 +308,20 @@ def make_mcp(services: review.ReviewServices):
         request_id: int, ctx: McpContext, disagreements_only: bool = False
     ) -> dict[str, Any]:
         """Poll a hosted request. Optionally return only completed items that disagree with the pipeline."""
-        return await agent_queue.get_request(
+        status = await agent_queue.get_request(
             request_id, principal(ctx), services, disagreements_only=disagreements_only
         )
+        return status.model_dump()
 
     @mcp.tool()
     async def cancel_agent_annotation_request(
         request_id: int, ctx: McpContext
     ) -> dict[str, Any]:
         """Cancel pending items, letting work already in progress finish."""
-        return await agent_queue.get_request(
+        status = await agent_queue.get_request(
             request_id, principal(ctx), services, cancel=True
         )
+        return status.model_dump()
 
     @mcp.tool()
     async def annotation_alignment(
@@ -372,7 +374,10 @@ def make_mcp(services: review.ReviewServices):
         Returns a set ID and a REST path for downloading its JSONL.
         """
         result = await evaluation.create_set(dataset, principal(ctx), services)
-        return {**result, "export_path": f"/v1/eval-sets/{result['id']}/export"}
+        return {
+            **result.model_dump(),
+            "export_path": f"/v1/eval-sets/{result.id}/export",
+        }
 
     @mcp.tool()
     async def score_eval_set(

@@ -92,7 +92,7 @@ async def batch_status(
             request_id, actor, services, include_items=False
         )
         remaining = deadline - monotonic()
-        if batch["done"] or remaining <= 0:
+        if batch.done or remaining <= 0:
             break
         await asyncio.sleep(min(2, remaining))
 
@@ -103,9 +103,9 @@ async def batch_status(
     )
     return {
         "id": request_id,
-        "labeler_id": batch["labeler_id"],
-        "done": batch["done"],
-        "counts": batch["counts"],
+        "labeler_id": batch.labeler_id,
+        "done": batch.done,
+        "counts": batch.counts,
         **candidates,
     }
 

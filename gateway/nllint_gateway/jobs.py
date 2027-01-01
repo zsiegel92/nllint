@@ -1,12 +1,13 @@
 import logging
 from datetime import UTC, datetime, timedelta
+from typing import Literal
 
 from asyncpg import Record
 from httpx import HTTPStatusError
 from pydantic import BaseModel, ConfigDict
 
 from .agent_triggers import schedule_trigger
-from .contracts import source_lines
+from .contracts import LineRange, Strict, source_lines
 from .db import Connection, Database, claim_worker_slot, notify_work
 from .provider_audit import ProviderAudit
 from .provider_requests import (
@@ -42,15 +43,43 @@ DETAILS: sql = """
 """
 
 
-class LintRun(BaseModel):
+class PendingRun(Strict):
+    id: int
+    batch_id: str
+    stage: Literal["file", "ranges", "adjudication"]
+
+
+class RetryResult(Strict):
+    id: int
+    stage: str
+    delay: float
+
+
+class CachedRanges(Strict):
+    run_id: int
+    model: str
+    provider_request_id: int | None
+
+
+class CachedDecision(Strict):
+    decision: bool
+    confidence: float
+    model: str
+    provider_request_id: int | None
+
+
+class RunClaim(BaseModel):
     model_config = ConfigDict(strict=True)
 
     id: int
+    cache_identity: str
+
+
+class LintRun(RunClaim):
     pair_id: int
     user_id: int
     provider_version_id: int
     batch_id: str
-    cache_identity: str
     file_path: str
     rule_path: str
     file_label: bool | None
@@ -107,9 +136,10 @@ class Worker:
                 run_id,
             )
             attempted: set[str] = set()
-            for candidate in candidates:
-                batch = candidate["batch_id"]
-                stage = candidate["stage"]
+            for record in candidates:
+                candidate = PendingRun.model_validate(dict(record), strict=True)
+                batch = candidate.batch_id
+                stage = candidate.stage
                 if stage == "file":
                     if batch in attempted:
                         continue
@@ -137,7 +167,7 @@ class Worker:
                     """
                     ids = await conn.fetch(
                         stage_run_ids_query,
-                        candidate["id"],
+                        candidate.id,
                         stage,
                     )
                 if ids:
@@ -150,10 +180,12 @@ class Worker:
         self, conn: Connection, stage: str, ids: list[int]
     ) -> float | None:
         candidates = await conn.fetch(DETAILS, ids)
-        rows: list[Record] = []
+        selected: list[int] = []
+        records: list[Record] = []
         claims = {}
-        for row in candidates:
-            content = row["cache_identity"]
+        for record in candidates:
+            row = RunClaim.model_validate(dict(record))
+            content = row.cache_identity
             if content not in claims:
                 pg_try_advisory_xact_lock_query: sql = """
                     SELECT pg_try_advisory_xact_lock(hashtextextended($1, 160308))
@@ -163,13 +195,13 @@ class Worker:
                     f"{stage}:{content}",
                 )
             if claims[content]:
-                rows.append(row)
-        if not rows:
+                selected.append(row.id)
+                records.append(record)
+        if not selected:
             return None
-        selected = [row["id"] for row in rows]
         try:
             async with conn.transaction():
-                runs = [LintRun.model_validate(dict(row)) for row in rows]
+                runs = [LintRun.model_validate(dict(record)) for record in records]
                 if stage == "file":
                     await self.file_candidates(conn, runs)
                 elif stage == "ranges":
@@ -220,11 +252,12 @@ class Worker:
                 error_type,
             )
             retry_delays: list[float] = []
-            for run in updated:
-                if run["stage"] != "failed":
-                    retry_delays.append(float(run["delay"]))
+            for record in updated:
+                run = RetryResult.model_validate(dict(record), strict=True)
+                if run.stage != "failed":
+                    retry_delays.append(run.delay)
                 elif stage != "file":
-                    await schedule_trigger(conn, run["id"])
+                    await schedule_trigger(conn, run.id)
             return min(retry_delays, default=0)
         return 0
 
@@ -250,17 +283,18 @@ class Worker:
                 SELECT q.decision,q.confidence,q.model,q.provider_request_id FROM runs r JOIN questions q ON q.run_id=r.id
                 WHERE r.cache_identity=$1 AND q.stage='file' ORDER BY r.id LIMIT 1
             """
-            cached = await conn.fetchrow(
+            hit = await conn.fetchrow(
                 cached_query,
                 content,
             )
-            if cached:
+            if hit is not None:
+                cached = CachedDecision.model_validate(dict(hit), strict=True)
                 answer_key = str(group[0].id)
-                request_ids[answer_key] = cached["provider_request_id"]
+                request_ids[answer_key] = cached.provider_request_id
                 answers[answer_key] = Decision(
-                    cached["decision"],
-                    cached["confidence"],
-                    cached["model"],
+                    cached.decision,
+                    cached.confidence,
+                    cached.model,
                 )
         missing = {
             str(group[0].id): group[0]
@@ -340,21 +374,22 @@ class Worker:
             SELECT q.run_id,q.model,q.provider_request_id FROM runs r JOIN questions q ON q.run_id=r.id
             WHERE r.cache_identity=$1 AND q.stage='ranges' ORDER BY r.id LIMIT 1
         """
-        cached = await conn.fetchrow(
+        hit = await conn.fetchrow(
             cached_query,
             row.cache_identity,
         )
-        if cached:
-            model = cached["model"]
-            request_id = cached["provider_request_id"]
+        if hit is not None:
+            cached = CachedRanges.model_validate(dict(hit), strict=True)
+            model = cached.model
+            request_id = cached.provider_request_id
             entries_query: sql = """
-                SELECT start_line,end_line FROM range_candidates WHERE run_id=$1
+                SELECT start_line AS start,end_line AS end FROM range_candidates WHERE run_id=$1
             """
             entries = await conn.fetch(
                 entries_query,
-                cached["run_id"],
+                cached.run_id,
             )
-            bounds = [(entry["start_line"], entry["end_line"]) for entry in entries]
+            ranges = [LineRange.model_validate(dict(entry)) for entry in entries]
         else:
             await self.reserve("ranges")
             route = self.routing.decode(row.provider_routing).ranges
@@ -371,7 +406,6 @@ class Worker:
                 audit=audit,
             )
             request_id = audit.request_id
-            bounds = [(region.start, region.end) for region in ranges]
         insert_questions: sql = """
             INSERT INTO questions(run_id, stage, model, provider_request_id) VALUES ($1,'ranges',$2,$3)
         """
@@ -386,9 +420,9 @@ class Worker:
         """
         await conn.executemany(
             insert_range_candidates,
-            [(row.id, start, end) for start, end in bounds],
+            [(row.id, region.start, region.end) for region in ranges],
         )
-        await advance(conn, row.id, "adjudication" if bounds else "ready")
+        await advance(conn, row.id, "adjudication" if ranges else "ready")
 
     async def adjudicate(self, conn: Connection, row: LintRun):
         source = row.source
@@ -408,21 +442,19 @@ class Worker:
             row.cache_identity,
         )
         ranges_query: sql = """
-            SELECT c.start_line,c.end_line FROM range_candidates c WHERE c.run_id=$1
+            SELECT c.start_line AS start,c.end_line AS end FROM range_candidates c WHERE c.run_id=$1
             AND NOT EXISTS (
                 SELECT 1 FROM questions q WHERE q.run_id=c.run_id AND q.stage='adjudication'
                 AND (q.start_line,q.end_line)=(c.start_line,c.end_line)
             ) ORDER BY c.start_line LIMIT 41
         """
-        ranges = await conn.fetch(
-            ranges_query,
-            row.id,
-        )
+        records = await conn.fetch(ranges_query, row.id)
+        ranges = [LineRange.model_validate(dict(record)) for record in records]
         snippets = {
-            str(region["start_line"]): CandidateSnippet(
-                start=region["start_line"],
-                end=region["end_line"],
-                snippet="\n".join(lines[region["start_line"] - 1 : region["end_line"]]),
+            str(region.start): CandidateSnippet(
+                start=region.start,
+                end=region.end,
+                snippet="\n".join(lines[region.start - 1 : region.end]),
             )
             for region in ranges[:40]
         }

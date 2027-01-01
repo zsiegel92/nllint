@@ -764,10 +764,18 @@ def decode_identity(raw: str | None) -> dict[str, JsonValue] | None:
     return _IDENTITY_JSON.validate_json(raw) if raw is not None else None
 
 
+class TrainingAgentLabel(Strict):
+    labeler_id: int
+    ranges: list[LineRange]
+    labeler_identity: AgentIdentity
+    range_count: int
+    violates: bool
+
+
 async def agent_labels(
     conn: Connection, ids: Sequence[int], *, summary_only: bool = False
 ):
-    labels: defaultdict[int, list[dict[str, Any]]] = defaultdict(list)
+    labels: defaultdict[int, list[TrainingAgentLabel]] = defaultdict(list)
     select_agentic_labels: sql = """
         SELECT run_id,labeler_id,ranges::text,labeler_identity::text
         FROM agentic_labels WHERE run_id=ANY($1::bigint[]) ORDER BY labeler_id
@@ -780,32 +788,33 @@ async def agent_labels(
             {"ranges": row["ranges"], "labeler_identity": row["labeler_identity"]},
             strict=True,
         )
-        payload = label.model_dump(
-            mode="json",
-            exclude_unset=True,
-            exclude={"labeler_identity": {"instructions"}, "ranges": True}
-            if summary_only
-            else None,
-        )
+        identity = label.labeler_identity
+        if summary_only:
+            identity = AgentIdentity.model_validate(
+                identity.model_dump(exclude_unset=True, exclude={"instructions"})
+            )
         labels[row["run_id"]].append(
-            {
-                "labeler_id": row["labeler_id"],
-                "ranges": [],
-                **payload,
-                "range_count": len(label.ranges),
-                "violates": bool(label.ranges),
-            }
+            TrainingAgentLabel(
+                labeler_id=row["labeler_id"],
+                ranges=[] if summary_only else label.ranges,
+                labeler_identity=identity,
+                range_count=len(label.ranges),
+                violates=bool(label.ranges),
+            )
         )
     return labels
 
 
 def review_cell(
-    row: Record, labels: defaultdict[int, list[dict[str, Any]]]
+    row: Record, labels: defaultdict[int, list[TrainingAgentLabel]]
 ) -> dict[str, Any]:
     return {
         **dict(row),
         "labeler_identity": decode_identity(row["labeler_identity"]),
-        "agentic_labels": labels[row["run_id"]],
+        "agentic_labels": [
+            label.model_dump(mode="json", exclude_unset=True)
+            for label in labels[row["run_id"]]
+        ],
     }
 
 
@@ -1260,6 +1269,16 @@ async def write_range_annotation(
     return {"decision": body.decision}
 
 
+class ReviewerFields(Strict, extra="ignore"):
+    type: str | None = None
+    origin: str | None = None
+
+
+class ExportRange(LineRange):
+    violates: bool
+    labeler_identity: Json[dict[str, JsonValue] | None] | None
+
+
 def check_reviewer(
     identity: dict[str, JsonValue] | None, origin: ReviewerOrigin | None
 ) -> bool:
@@ -1267,9 +1286,10 @@ def check_reviewer(
         return True
     if identity is None:
         return origin == "unattributed"
+    reviewer = ReviewerFields.model_validate(identity, strict=True)
     if origin == "human":
-        return identity.get("type") == "HUMAN"
-    return identity.get("origin") == origin
+        return reviewer.type == "HUMAN"
+    return reviewer.origin == origin
 
 
 class TrainingQuestion(Strict):
@@ -1284,14 +1304,6 @@ class TrainingQuestion(Strict):
 
 class TrainingRange(ReviewRange):
     snippet: str
-
-
-class TrainingAgentLabel(Strict):
-    labeler_id: int
-    ranges: list[LineRange]
-    labeler_identity: AgentIdentity
-    range_count: int
-    violates: bool
 
 
 class TrainingAnnotationEvent(Strict):
@@ -1402,7 +1414,7 @@ async def training_records(
             ranges: dict[int, list[ReviewRange]] = (
                 await review_ranges(conn, ids) if not agent_only else {}
             )
-            labels: dict[int, list[dict[str, Any]]] = (
+            labels: dict[int, list[TrainingAgentLabel]] = (
                 await agent_labels(conn, ids) if include_agentic else {}
             )
             for row in rows:
@@ -1419,10 +1431,10 @@ async def training_records(
                 )
                 if include_agentic:
                     item.agentic_labels = [
-                        TrainingAgentLabel.model_validate(agent)
+                        agent
                         for agent in labels[item.run_id]
                         if not agent_labeler_ids
-                        or agent["labeler_id"] in agent_labeler_ids
+                        or agent.labeler_id in agent_labeler_ids
                     ]
                 if include_history:
                     events_query: sql = """
@@ -1566,11 +1578,8 @@ async def export(
                     region_rows_query,
                     pair_id,
                 )
-                regions: list[dict[str, Any]] = [
-                    {
-                        **dict(r),
-                        "labeler_identity": decode_identity(r["labeler_identity"]),
-                    }
+                regions = [
+                    ExportRange.model_validate(dict(r), strict=True)
                     for r in region_rows
                 ]
                 if kind == "ranges":
@@ -1582,15 +1591,11 @@ async def export(
                             )
                             + "\n"
                         )
-                    elif any(r["violates"] for r in regions):
+                    elif any(r.violates for r in regions):
                         accepted = [
-                            {
-                                "start": r["start"],
-                                "end": r["end"],
-                                "labeler_identity": r["labeler_identity"],
-                            }
+                            r.model_dump(exclude={"violates"})
                             for r in regions
-                            if r["violates"]
+                            if r.violates
                         ]
                         yield (
                             json.dumps(
@@ -1606,10 +1611,10 @@ async def export(
                 else:
                     lines = source_lines(item["source"])
                     for region in regions:
-                        snippet = "\n".join(lines[region["start"] - 1 : region["end"]])
+                        snippet = "\n".join(lines[region.start - 1 : region.end])
                         yield (
                             json.dumps(
-                                {**item, **dict(region), "snippet": snippet},
+                                {**item, **region.model_dump(), "snippet": snippet},
                                 ensure_ascii=False,
                             )
                             + "\n"

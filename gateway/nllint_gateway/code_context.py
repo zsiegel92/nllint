@@ -3,7 +3,6 @@
 from datetime import datetime
 from typing import Annotated, Literal, TypedDict
 
-from asyncpg import Record
 from pydantic import Field, StringConstraints, model_validator
 
 from .contracts import Strict, source_lines
@@ -52,13 +51,23 @@ class CodeMatch(CodeExcerpt):
     match_line: int | None
 
 
-def excerpt(row: Record, *, start: int, count: int) -> CodeExcerpt:
-    lines = source_lines(row["body"])
+class SourceFile(Strict):
+    id: str
+    file_path: str
+    body: str
+
+
+class SearchHit(SourceFile):
+    first_position: int | None
+
+
+def excerpt(row: SourceFile, *, start: int, count: int) -> CodeExcerpt:
+    lines = source_lines(row.body)
     selected = lines[start - 1 : start - 1 + count]
     source = "\n".join(selected)
     return {
-        "trace_id": row["id"],
-        "path": row["file_path"],
+        "trace_id": row.id,
+        "path": row.file_path,
         "start_line": start,
         "end_line": start + len(selected) - 1 if selected else None,
         "source": source[:12000],
@@ -105,7 +114,7 @@ async def search_code(
             WHERE cardinality($6::text[])=0 OR scored.coverage >=
                 CASE WHEN $7::boolean THEN cardinality($6::text[]) ELSE 1 END
         )
-        SELECT * FROM matches ORDER BY coverage DESC,created_at DESC,file_path LIMIT $8
+        SELECT id,file_path,body,first_position FROM matches ORDER BY coverage DESC,created_at DESC,file_path LIMIT $8
     """
     rows = await conn.fetch(
         rows_query,
@@ -119,13 +128,14 @@ async def search_code(
         query.limit,
     )
     results: list[CodeMatch] = []
-    for row in rows:
-        pos = row["first_position"] or 1
-        line = row["body"].count("\n", 0, pos - 1) + 1
+    for record in rows:
+        row = SearchHit.model_validate(dict(record), strict=True)
+        pos = row.first_position or 1
+        line = row.body.count("\n", 0, pos - 1) + 1
         results.append(
             {
                 **excerpt(row, start=max(1, line - 12), count=36),
-                "match_line": line if row["first_position"] else None,
+                "match_line": line if row.first_position else None,
             }
         )
     return results
@@ -153,4 +163,7 @@ async def read_code(
         exclude_test,
         trace_id,
     )
-    return excerpt(row, start=start_line, count=80) if row is not None else None
+    if row is None:
+        return None
+    source = SourceFile.model_validate(dict(row), strict=True)
+    return excerpt(source, start=start_line, count=80)

@@ -3,6 +3,7 @@
 import json
 import logging
 from collections.abc import Sequence
+from datetime import datetime
 from hashlib import sha256
 from typing import Annotated, TypedDict
 from uuid import UUID
@@ -68,6 +69,12 @@ class AgentRequest(Strict):
         return self
 
 
+class PreviousRequest(Strict):
+    id: int
+    request_fingerprint: str | None
+    run_ids: list[int]
+
+
 class EnqueuedRequest(TypedDict):
     id: int
     labeler_id: int
@@ -91,21 +98,22 @@ async def create_request(
                         WHERE i.request_id=j.id ORDER BY i.position
                     ) AS run_ids
                     FROM agent_requests j WHERE j.labeler_id=$1 AND j.idempotency_key=$2"""
-            previous = await conn.fetchrow(
+            record = await conn.fetchrow(
                 previous_query,
                 labeler.id,
                 body.idempotency_key,
             )
-            if previous is not None:
-                if previous["request_fingerprint"] != fingerprint:
+            if record is not None:
+                previous = PreviousRequest.model_validate(dict(record), strict=True)
+                if previous.request_fingerprint != fingerprint:
                     raise HTTPException(
                         409, "Idempotency key already used for a different request"
                     )
                 return {
-                    "id": previous["id"],
+                    "id": previous.id,
                     "labeler_id": labeler.id,
-                    "run_ids": previous["run_ids"],
-                    "total": len(previous["run_ids"]),
+                    "run_ids": previous.run_ids,
+                    "total": len(previous.run_ids),
                 }
         if body.sample is not None:
             ids = await sample_runs(
@@ -188,6 +196,16 @@ async def enqueue(
     }
 
 
+class RequestStatus(Strict):
+    id: int
+    labeler_id: int
+    created_at: datetime
+    optimization: bool
+    counts: dict[str, int]
+    done: bool
+    items: list[dict[str, JsonValue]]
+
+
 async def get_request(
     request_id: int,
     actor: Principal,
@@ -234,7 +252,7 @@ async def get_request(
             disagreements_only,
             include_items,
         )
-    counts = dict.fromkeys(("pending", "completed", "failed", "cancelled"), 0)
+    counts: dict[str, int] = {"pending": 0, "completed": 0, "failed": 0, "cancelled": 0}
     items: list[dict[str, JsonValue]] = []
     for row in rows:
         counts[row["status"]] += 1
@@ -247,12 +265,9 @@ async def get_request(
             isinstance(result, dict) and result.get("pipeline_disagrees") is True
         ):
             items.append({**dict(row), "result": result})
-    return {
-        **dict(request),
-        "counts": counts,
-        "done": counts["pending"] == 0,
-        "items": items,
-    }
+    return RequestStatus(
+        **dict(request), counts=counts, done=counts["pending"] == 0, items=items
+    )
 
 
 @router.post("/agent-requests", status_code=202)

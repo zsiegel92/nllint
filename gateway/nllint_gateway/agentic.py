@@ -8,7 +8,7 @@ from time import monotonic
 from typing import Annotated, Literal, TypedDict
 
 import httpx
-from asyncpg import Record, UniqueViolationError
+from asyncpg import UniqueViolationError
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import Field, Json, StringConstraints
 from pydantic_ai import Agent, ModelRetry, RunContext, UsageLimits, capture_run_messages
@@ -287,6 +287,16 @@ async def run_labeler(
         return await save_label(conn, run_id, result, started_at)
 
 
+class ReviewTarget(Strict):
+    key_id: int
+    project: str
+    file_path: str
+    source: str
+    rule: str
+    prompt: str
+    started_at: datetime
+
+
 async def evaluate_run(
     run_id: int,
     labeler: LabelerSnapshot,
@@ -310,12 +320,13 @@ async def evaluate_run(
             JOIN texts prompt ON (prompt.key_id,prompt.hash)=(f.key_id,f.prompt_hash)
             WHERE r.id=$1
         """
-        target = await conn.fetchrow(
+        row = await conn.fetchrow(
             target_query,
             run_id,
         )
-    if target is None:
+    if row is None:
         raise HTTPException(404, "Run not found")
+    target = ReviewTarget.model_validate(dict(row), strict=True)
 
     async def reserve(_request: httpx.Request) -> None:
         await services.wait_for_agent_capacity()
@@ -366,7 +377,7 @@ async def evaluate_run(
             trajectory_id,
             run_id,
             labeler.name,
-            target["started_at"],
+            target.started_at,
             messages,
             principal,
             services,
@@ -391,9 +402,7 @@ async def evaluate_run(
             invoked_via=principal.origin,
             confidence=outcome.output.confidence,
         ),
-        feedback=AgentFeedback(
-            rule=target["rule"][:4000], source=target["source"][:6000]
-        )
+        feedback=AgentFeedback(rule=target.rule[:4000], source=target.source[:6000])
         if feedback
         else None,
         usage=AgentUsage(
@@ -405,7 +414,7 @@ async def evaluate_run(
         )
         if usage is not None
         else None,
-    ), target["started_at"]
+    ), target.started_at
 
 
 async def save_label(
@@ -469,7 +478,7 @@ class SourceContext(TypedDict):
 async def run_agent(
     principal: Principal,
     services: ReviewServices,
-    target: Record,
+    target: ReviewTarget,
     labeler: LabelerSnapshot,
     http: httpx.AsyncClient,
     *,
@@ -535,9 +544,9 @@ async def run_agent(
 
     if limit:
         scope: SourceContext = {
-            "key_id": target["key_id"],
-            "project": target["project"],
-            "before": context_before or target["started_at"],
+            "key_id": target.key_id,
+            "project": target.project,
+            "before": context_before or target.started_at,
             "exclude_test": exclude_test_context,
         }
 
@@ -560,7 +569,7 @@ async def run_agent(
                 )
             return result
 
-    lines = source_lines(target["source"])
+    lines = source_lines(target.source)
 
     @agent.output_validator
     def validate_ranges(output: ReviewOutput):
@@ -586,9 +595,9 @@ async def run_agent(
                     if candidates is not None
                     else {}
                 ),
-                "path": target["file_path"],
-                "rule": target["rule"],
-                "project_prompt": target["prompt"],
+                "path": target.file_path,
+                "rule": target.rule,
+                "project_prompt": target.prompt,
                 "source": "\n".join(f"{i} {line}" for i, line in enumerate(lines, 1)),
             }
         ),

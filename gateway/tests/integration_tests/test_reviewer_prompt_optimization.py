@@ -4,7 +4,7 @@ import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
-from pydantic import SecretStr
+from pydantic import SecretStr, TypeAdapter
 
 from nllint_gateway.agentic import (
     AgentEvaluation,
@@ -15,7 +15,10 @@ from nllint_gateway.agentic import (
 from nllint_gateway.alignment import FrozenExamples, ReviewerPromptJob
 from nllint_gateway.auth import Principal
 from nllint_gateway.contracts import LineRange
-from nllint_gateway.reviewer_prompt_optimization import optimize_reviewer_prompt
+from nllint_gateway.reviewer_prompt_optimization import (
+    TrainingFeedback,
+    optimize_reviewer_prompt,
+)
 from nllint_gateway.services import ReviewServices
 
 
@@ -43,11 +46,15 @@ class ReviewerPromptOptimizationTest(unittest.IsolatedAsyncioTestCase):
                 else None,
             ), None
 
-        reflection_calls = []
+        reflection_calls: list[list[TrainingFeedback]] = []
 
         def reflect(request):
             prompt = json.loads(request.content)["messages"][1]["content"]
-            reflection_calls.append(json.loads(prompt))
+            reflection_calls.append(
+                TypeAdapter(list[TrainingFeedback]).validate_python(
+                    json.loads(prompt)["training_feedback"]
+                )
+            )
             return httpx.Response(
                 200, json={"choices": [{"message": {"content": "improved"}}]}
             )
@@ -94,6 +101,6 @@ class ReviewerPromptOptimizationTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(evaluated, expected)
         self.assertEqual(len(reflection_calls), 1)
         self.assertEqual(
-            [sample["source"] for sample in reflection_calls[0]["training_feedback"]],
+            [sample.source for sample in reflection_calls[0]],
             ["exercise-0"],
         )

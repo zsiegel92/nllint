@@ -1,6 +1,3 @@
-Move this SQL into a named variable annotated with `sql`.
+Assign Python SQL to a named variable annotated with `sql` for editor highlighting.
 ---
-Use the `sql` alias from `nllint_gateway.sql_annotation_singleton`.
-Write the query as `query: sql = """..."""` so VS Code highlights it.
-Pass the variable and any bound parameters to the database call.
-This applies to SQL written in Python. SQL read from a file is already highlighted.
+Flag unannotated SQL strings, including fragments and f-strings. Trace them to query construction or execution. Use `query: sql = ...` with `sql` from nllint_gateway.sql_annotation_singleton. Skip SQL loaded from files.
