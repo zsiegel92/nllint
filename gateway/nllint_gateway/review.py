@@ -24,6 +24,7 @@ from .contracts import (
 )
 from .db import Connection, notify_work
 from .lint import result_ranges
+from .range_review import excerpts, insert_first_reviews
 from .routing import RoutingEdit
 from .services import ReviewServices, principal_for, request_db, services_for
 from .settings import Settings
@@ -570,7 +571,9 @@ async def run_evidence(
     run_id: int | None = None,
     pair_id: int | None = None,
     span: LineRange | None = None,
+    spans: Sequence[LineRange] = (),
 ):
+    requested = [span] if span else spans
     async with services.db.tenant(principal.user_id, readonly=True) as conn:
         row_query: sql = f"""
             {CELL}
@@ -610,31 +613,21 @@ async def run_evidence(
             selected_run,
         )
         ranges = (await review_ranges(conn, [selected_run]))[selected_run]
-        labels = await agent_labels(conn, [selected_run], summary_only=span is not None)
+        labels = await agent_labels(conn, [selected_run], summary_only=bool(requested))
         effective = (await result_ranges(conn, [selected_run])).get(selected_run, [])
     evidence = dict(source)
-    if span is not None:
-        lines = source_lines(evidence.pop("source"))
-        if span.end > len(lines):
-            raise HTTPException(422, "Range is outside the file")
-        start = max(1, span.start - 4)
-        end = min(len(lines), span.end + 4, start + 79)
-        evidence["source_excerpt"] = {
-            "start": start,
-            "end": end,
-            "lines": [
-                line if len(line) <= 500 else f"{line[:500]}…"
-                for line in lines[start - 1 : end]
-            ],
-            "line_count": len(lines),
-        }
-        evidence["annotation_range"] = span.model_dump()
-        ranges = [
-            r for r in ranges if r["end"] >= span.start and r["start"] <= span.end
-        ]
-        effective = [
-            r for r in effective if r.end >= span.start and r.start <= span.end
-        ]
+    if requested:
+        issues = excerpts(evidence.pop("source"), requested)
+        if span:
+            evidence.update(issues[0])
+        else:
+            evidence["issues"] = issues
+
+        def overlaps(start: int, end: int) -> bool:
+            return any(end >= item.start and start <= item.end for item in requested)
+
+        ranges = [r for r in ranges if overlaps(r["start"], r["end"])]
+        effective = [r for r in effective if overlaps(r.start, r.end)]
     settings = services.settings
     trace = services.providers.trace_id(row["batch_id"])
     langfuse_url = None
@@ -719,18 +712,12 @@ class ReviewPair(Strict):
 
 
 async def lock_pair(conn: Connection, pair_id: int) -> ReviewPair:
-    row_query: sql = """SELECT key_id,project_id FROM file_rules WHERE id=$1"""
-    row = await conn.fetchrow(row_query, pair_id)
-    if row is None:
-        raise HTTPException(404, "File–rule pair not found")
-    lock_streams: sql = """
-        SELECT 1 FROM streams WHERE key_id=$1 AND project_id=$2 FOR UPDATE
+    lock_stream: sql = """
+        SELECT 1 FROM streams s JOIN file_rules f USING (key_id,project_id)
+        WHERE f.id=$1 FOR UPDATE OF s
     """
-    _ = await conn.execute(
-        lock_streams,
-        row["key_id"],
-        row["project_id"],
-    )
+    _ = await conn.execute(lock_stream, pair_id)
+    # Read labels in a new statement after any previous writer commits.
     locked_pair_query: sql = """
         SELECT id,key_id,project_id,file_hash,file_label,labeler_identity
         FROM file_rules WHERE id=$1
@@ -745,16 +732,13 @@ async def lock_pair(conn: Connection, pair_id: int) -> ReviewPair:
 
 
 async def revision(conn: Connection, pair: ReviewPair) -> None:
-    value_query: sql = """
-        UPDATE streams SET cursor=cursor+1 WHERE key_id=$1 AND project_id=$2 RETURNING cursor
+    update_revision: sql = """
+        WITH advanced AS (
+            UPDATE streams SET cursor=cursor+1 WHERE key_id=$1 AND project_id=$2 RETURNING cursor
+        )
+        UPDATE file_rules SET revision=advanced.cursor FROM advanced WHERE id=$3
     """
-    value = await conn.fetchval(
-        value_query,
-        pair.key_id,
-        pair.project_id,
-    )
-    update_file_rules: sql = """UPDATE file_rules SET revision=$2 WHERE id=$1"""
-    _ = await conn.execute(update_file_rules, pair.id, value)
+    _ = await conn.execute(update_revision, pair.key_id, pair.project_id, pair.id)
 
 
 _IDENTITY_JSON = TypeAdapter(dict[str, JsonValue] | None)
@@ -1180,9 +1164,65 @@ async def annotate_range(pair_id: int, body: RangeAnnotation, request: Request):
     )
 
 
+async def lock_range_target(
+    conn: Connection, pair_id: int, end: int, run_id: int | None = None
+) -> ReviewPair:
+    pair = await lock_pair(conn, pair_id)
+    source_query: sql = """
+        SELECT body FROM texts WHERE (key_id,hash)=($1,$2)
+        AND ($3::bigint IS NULL OR EXISTS (SELECT 1 FROM runs WHERE id=$3 AND pair_id=$4))
+    """
+    source = await conn.fetchval(
+        source_query, pair.key_id, pair.file_hash, run_id, pair_id
+    )
+    if source is None:
+        raise HTTPException(404, "Run not found for the requested review target")
+    if end > len(source_lines(source)):
+        raise HTTPException(422, "Range is outside the file")
+    return pair
+
+
+async def save_first_reviews(
+    pair_id: int,
+    bodies: Sequence[RangeAnnotation],
+    principal: Principal,
+    services: ReviewServices,
+    *,
+    run_id: int | None = None,
+) -> None:
+    if not bodies or len({(b.start, b.end) for b in bodies}) != len(bodies):
+        raise HTTPException(422, "Supply distinct ranges for one pair")
+    reviews: list[tuple[int, int, bool, str]] = []
+    for body in bodies:
+        kind = annotation_kind(principal, body)
+        labeler = annotation_identity(
+            principal,
+            services.settings,
+            body,
+            ["range", pair_id, body.start, body.end],
+            kind,
+        )
+        if body.decision is None or labeler is None:
+            raise HTTPException(422, "First reviews must confirm or reject each range")
+        reviews.append((body.start, body.end, body.decision, labeler))
+    async with services.db.tenant(principal.user_id) as conn:
+        pair = await lock_range_target(
+            conn, pair_id, max(body.end for body in bodies), run_id
+        )
+        await insert_first_reviews(conn, pair_id, reviews)
+        await revision(conn, pair)
+
+
 async def write_range_annotation(
     pair_id: int, body: RangeAnnotation, principal: Principal, services: ReviewServices
-):
+) -> dict[str, bool | None]:
+    if (
+        body.require_unannotated
+        and body.decision is not None
+        and body.expected_agent_decision is None
+    ):
+        await save_first_reviews(pair_id, [body], principal, services)
+        return {"decision": body.decision}
     kind = annotation_kind(principal, body)
     labeler = annotation_identity(
         principal,
@@ -1192,15 +1232,7 @@ async def write_range_annotation(
         kind,
     )
     async with services.db.tenant(principal.user_id) as conn:
-        pair = await lock_pair(conn, pair_id)
-        source_query: sql = """SELECT body FROM texts WHERE (key_id,hash)=($1,$2)"""
-        source = await conn.fetchval(
-            source_query,
-            pair.key_id,
-            pair.file_hash,
-        )
-        if body.end > len(source_lines(source)):
-            raise HTTPException(422, "Range is outside the file")
+        pair = await lock_range_target(conn, pair_id, body.end)
         if (
             kind == "BOT"
             or body.require_unannotated

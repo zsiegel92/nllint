@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+import asyncio
 import logging
-from collections.abc import AsyncGenerator, Callable, Iterable
+from collections import defaultdict
+from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
+from time import monotonic
 
 import asyncpg
 from pydantic import TypeAdapter
@@ -50,12 +54,36 @@ async def migrate(url: str) -> None:
         await connection.close()
 
 
+@dataclass
+class Reservation:
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    checked_at: float = 0
+    retry_at: float = 0
+
+    async def reserve(
+        self, interval: float, check: Callable[[], Awaitable[float]]
+    ) -> float:
+        # Only concurrent callers can share a denial. Later calls must see
+        # cooldown extensions from other processes.
+        requested = monotonic()
+        async with self.lock:
+            remaining = self.retry_at - monotonic()
+            if requested < self.checked_at and remaining > 0:
+                return remaining
+            started = monotonic()
+            delay = await check()
+            self.checked_at = monotonic()
+            self.retry_at = started + (delay or interval)
+            return delay
+
+
 class Database:
     def __init__(
         self, pool: asyncpg.Pool[asyncpg.Record], dispatch: DispatchJobs | None = None
     ) -> None:
         self._pool = pool
         self.dispatch = dispatch
+        self._reservations: defaultdict[str, Reservation] = defaultdict(Reservation)
 
     @classmethod
     async def open(
@@ -104,10 +132,11 @@ class Database:
                 isolation="repeatable_read" if readonly else None, readonly=readonly
             ),
         ):
-            set_role: sql = """SET LOCAL ROLE nllint_runtime"""
-            _ = await connection.execute(set_role)
-            set_search_path: sql = """SET LOCAL search_path=pg_catalog,public"""
-            _ = await connection.execute(set_search_path)
+            session_query: sql = """
+                SET LOCAL ROLE nllint_runtime;
+                SET LOCAL search_path=pg_catalog,public
+            """
+            _ = await connection.execute(session_query)
             yield connection
 
     @asynccontextmanager
@@ -175,15 +204,15 @@ class Database:
             )
 
     async def reserve(self, provider: str, requests_per_minute: int) -> float:
-        async with self._control() as conn:
-            delay_query: sql = """SELECT public.nllint_reserve_provider($1,$2)"""
-            delay = await conn.fetchval(
-                delay_query,
-                provider,
-                60 / requests_per_minute,
-                timeout=5,
-            )
-            return _DELAY.validate_python(delay, strict=True)
+        interval = 60 / requests_per_minute
+
+        async def check() -> float:
+            async with self._control() as conn:
+                delay_query: sql = """SELECT public.nllint_reserve_provider($1,$2)"""
+                delay = await conn.fetchval(delay_query, provider, interval, timeout=5)
+                return _DELAY.validate_python(delay, strict=True)
+
+        return await self._reservations[provider].reserve(interval, check)
 
     async def backoff(self, provider: str, retry_at: datetime | None) -> float:
         async with self._control() as conn:

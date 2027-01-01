@@ -62,6 +62,7 @@ class CachedRanges(Strict):
 
 
 class CachedDecision(Strict):
+    cache_identity: str
     decision: bool
     confidence: float
     model: str
@@ -278,24 +279,23 @@ class Worker:
             groups.setdefault(row.cache_identity, []).append(row)
         answers: dict[str, Decision] = {}
         request_ids: dict[str, int | None] = {}
-        for content, group in groups.items():
-            cached_query: sql = """
-                SELECT q.decision,q.confidence,q.model,q.provider_request_id FROM runs r JOIN questions q ON q.run_id=r.id
-                WHERE r.cache_identity=$1 AND q.stage='file' ORDER BY r.id LIMIT 1
-            """
-            hit = await conn.fetchrow(
-                cached_query,
-                content,
+        cached_query: sql = """
+            SELECT keys.cache_identity, hit.*
+            FROM unnest($1::text[]) AS keys(cache_identity)
+            CROSS JOIN LATERAL (
+                SELECT q.decision,q.confidence,q.model,q.provider_request_id
+                FROM runs r JOIN questions q ON q.run_id=r.id
+                WHERE r.cache_identity=keys.cache_identity AND q.stage='file'
+                ORDER BY r.id LIMIT 1
+            ) hit
+        """
+        for hit in await conn.fetch(cached_query, list(groups)):
+            cached = CachedDecision.model_validate(dict(hit), strict=True)
+            answer_key = str(groups[cached.cache_identity][0].id)
+            request_ids[answer_key] = cached.provider_request_id
+            answers[answer_key] = Decision(
+                cached.decision, cached.confidence, cached.model
             )
-            if hit is not None:
-                cached = CachedDecision.model_validate(dict(hit), strict=True)
-                answer_key = str(group[0].id)
-                request_ids[answer_key] = cached.provider_request_id
-                answers[answer_key] = Decision(
-                    cached.decision,
-                    cached.confidence,
-                    cached.model,
-                )
         missing = {
             str(group[0].id): group[0]
             for group in groups.values()

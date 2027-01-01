@@ -5,11 +5,22 @@ The Rust client sends one file and the rules with local cache misses. It polls p
 | Route | Purpose |
 | --- | --- |
 | `POST /v1/lint` | Submit a project-relative file path, UTF-8 source, optional project prompt, and rules with IDs, relative paths, and Markdown text. |
+| `POST /v1/lint/results` | Poll up to 256 traces together. The watcher uses this path to recover delayed work. |
 | `GET /v1/lint/{id}` | Poll the trace. A pending response uses HTTP 202. A terminal response is ready or failed. |
 | `GET /v1/sync?project=…&cursor=…` | Return the processing version and changed file–rule annotation revisions for this API key and project. |
 | `GET /api/rules` | Search stored rule versions and their positive counts as a signed-in operator. |
 | `GET /api/runs/{id}/provider-requests` | Read the run’s settings snapshot and upstream requests as a signed-in operator. |
 | `/docs` | Interactive REST reference. See the [REST and MCP guide](api.md) for review and evaluation. |
+
+## Where to trace a request
+
+| Symptom | Start here | Follow the data |
+| --- | --- | --- |
+| An editor diagnostic looks stale | [Extension watcher](../ide-extension/src/watcher.ts) and [protocol](../ide-extension/src/protocol.ts) | [Rust watch selection](../crates/nllint/src/watch.rs) → [gateway sync](../crates/nllint/src/gateway.rs) → [cache keys and filtering](../crates/nllint/src/engine.rs) |
+| A submission stays pending | [Submission and bulk polling](../gateway/nllint_gateway/lint.py) | Follow the trace ID through `trace_runs` to [worker stages](../gateway/nllint_gateway/jobs.py). Check `available_at`, then [dispatch and reservations](../gateway/nllint_gateway/db.py). |
+| Provider calls repeat | [Worker cache lookup](../gateway/nllint_gateway/jobs.py) | Compare `cache_identity` and [provider audit records](../gateway/nllint_gateway/provider_audit.py). A reused answer references an earlier request. |
+| A review disagrees with the editor | [MCP tools](../gateway/nllint_gateway/mcp_server.py) | Check the pair and run in [review evidence](../gateway/nllint_gateway/review.py), [range decisions](../gateway/nllint_gateway/range_review.py) and `result_ranges` in [lint.py](../gateway/nllint_gateway/lint.py). |
+| A hosted reviewer lacks context | [Agent tools](../gateway/nllint_gateway/agentic.py) | Check [snapshot selection](../gateway/nllint_gateway/code_context.py) and the [saved trajectory](../gateway/nllint_gateway/agent_trajectory.py). |
 
 ## Ownership
 

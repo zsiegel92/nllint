@@ -597,7 +597,7 @@ class GatewayTest(unittest.TestCase):
                 },
             )
 
-            def mcp_tool(name, arguments):
+            def mcp_tool(name, arguments, *, expect_error=False):
                 reply = self.json(
                     client.post(
                         "/mcp",
@@ -608,6 +608,9 @@ class GatewayTest(unittest.TestCase):
                         },
                     )
                 )["result"]
+                if expect_error:
+                    self.assertTrue(reply.get("isError"), reply)
+                    return reply["content"]
                 self.assertFalse(reply.get("isError"), reply)
                 return reply["structuredContent"]
 
@@ -645,6 +648,8 @@ class GatewayTest(unittest.TestCase):
             )
             self.assertEqual(unavailable.status_code, 404)
 
+            self.check_range_batch(client, key, mcp_tool, first, second)
+
             labeler = mcp_tool(
                 "configure_labeler",
                 {
@@ -670,7 +675,10 @@ class GatewayTest(unittest.TestCase):
                             ToolCallPart(
                                 "search_code",
                                 {
-                                    "query": {"path": "renamed.py"},
+                                    "query": {
+                                        "path": "renamed.py",
+                                        "terms": ["D", "a"],
+                                    },
                                 },
                             )
                         ]
@@ -686,6 +694,7 @@ class GatewayTest(unittest.TestCase):
                 match = context.content[0]
                 assert isinstance(match, dict)
                 self.assertEqual(match["path"], "renamed.py")
+                self.assertEqual(match["match_line"], 4)
                 self.assertEqual(match["source"], data["source"].rstrip("\n"))
                 return ModelResponse(
                     parts=[
@@ -1666,6 +1675,68 @@ class GatewayTest(unittest.TestCase):
                 project_id,
             )
             asyncio.run(self.assert_rls(user, other, project_id))
+
+    def check_range_batch(self, client, key, tool, first, second):
+        target = {"pair_id": first["pair_id"], "run_id": first["run_id"]}
+        spans = [{"start": n, "end": n} for n in (3, 5)]
+        verdicts = [
+            {**span, "decision": i == 0, "reason": f"Reviewed line {span['start']}"}
+            for i, span in enumerate(spans)
+        ]
+
+        def sync(cursor=0):
+            return self.json(
+                client.get(
+                    "/v1/sync",
+                    headers=key,
+                    params={"project": "demo", "cursor": cursor},
+                )
+            )
+
+        def history():
+            return tool("annotation_history", {"pair_id": target["pair_id"]})["events"]
+
+        original = history()
+        cursor = sync()["cursor"]
+        before = tool("read_issues", {**target, "spans": spans})
+        self.assertEqual([item["annotation_range"] for item in before["issues"]], spans)
+        self.assertNotIn("source", before)
+        for invalid in (
+            {"run_id": second["run_id"]},
+            {"verdicts": [verdicts[0], verdicts[0]]},
+            {"verdicts": [verdicts[0], {**verdicts[1], "end": 99}]},
+            {"verdicts": [verdicts[0], {**verdicts[1], "start": 1, "end": 1}]},
+        ):
+            tool(
+                "annotate_ranges",
+                {**target, "verdicts": verdicts, **invalid},
+                expect_error=True,
+            )
+        self.assertEqual(sync(cursor)["cursor"], cursor)
+        self.assertEqual(history(), original)
+        result = tool("annotate_ranges", {**target, "verdicts": verdicts})
+        self.assertEqual(result["saved"], verdicts)
+        self.assertEqual(len(history()), len(original) + 2)
+        delta = sync(cursor)
+        self.assertEqual(delta["cursor"], cursor + 1)
+        self.assertEqual(len(delta["changes"]), 1)
+        self.assertEqual(sync(cursor + 1)["changes"], [])
+        after = tool("read_issues", {**target, "spans": spans})
+        for verdict in verdicts:
+            row = next(
+                r for r in after["ranges"] if r["start"] == r["end"] == verdict["start"]
+            )
+            self.assertEqual(row["annotation"], verdict["decision"])
+            self.assertEqual(row["labeler_identity"]["reason"], verdict["reason"])
+            tool(
+                "annotate_range",
+                {
+                    "pair_id": target["pair_id"],
+                    "start": row["start"],
+                    "end": row["end"],
+                    "decision": None,
+                },
+            )
 
     def check_agent_triggers(self, client, key, mcp_tool):
         plan = mcp_tool("list_agent_triggers", {})

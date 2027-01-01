@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock
 
 from pydantic import ValidationError
 
-from nllint_gateway.db import Database, claim_worker_slot, notify_work
+from nllint_gateway.db import Database, Reservation, claim_worker_slot, notify_work
 from nllint_gateway.dispatch import Job
 
 
@@ -22,6 +22,24 @@ class JobPayloadTest(unittest.TestCase):
                 _ = Job.receive(payload, "lint")
         with self.assertRaises(ValueError):
             _ = Job.receive('{"kind":"agent","id":12,"user_id":3}', "lint")
+
+
+class ReservationTest(unittest.IsolatedAsyncioTestCase):
+    async def test_concurrent_checks_never_share_a_grant(self):
+        budget = Reservation()
+        calls = 0
+
+        async def check() -> float:
+            nonlocal calls
+            calls += 1
+            await asyncio.sleep(0)
+            return 0 if calls == 1 else 60
+
+        delays = await asyncio.gather(*(budget.reserve(10, check) for _ in range(12)))
+        self.assertEqual(delays.count(0), 1)
+        self.assertEqual(calls, 1)
+        self.assertEqual(await budget.reserve(10, check), 60)
+        self.assertEqual(calls, 2)
 
 
 @unittest.skipUnless(os.getenv("NLLINT_TEST_DATABASE_URL"), "needs disposable Postgres")

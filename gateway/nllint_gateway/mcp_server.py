@@ -23,6 +23,7 @@ from . import (
 )
 from .auth import Principal
 from .contracts import BotIdentity, FileAnnotation, LineRange, RangeAnnotation
+from .range_review import RangeVerdict
 from .trace_search import AcceleratedSearch, EvalSplit, TraceSearch
 
 McpContext = Context[ServerSession, object, Request]
@@ -39,6 +40,7 @@ def make_mcp(services: review.ReviewServices):
         instructions=(
             "For current workspace findings, run the local nllint CLI first and use its "
             "pair_id, annotation range, and run_id with read_issue and annotate_range. "
+            "For several spans on one pair use read_issues and annotate_ranges. "
             "Inspect local callers or tests when they determine the verdict. For historical or "
             "missed findings, search_traces then read_run using a matching run ID. For active "
             "sampling, use sample_annotation_candidates, then annotation_batch and "
@@ -153,6 +155,49 @@ def make_mcp(services: review.ReviewServices):
         return await review.read_issue(
             pair_id, span, principal(ctx), services, run_id=run_id
         )
+
+    @mcp.tool()
+    async def read_issues(
+        pair_id: int,
+        spans: Annotated[list[LineRange], Field(min_length=1, max_length=20)],
+        ctx: McpContext,
+        run_id: int | None = None,
+    ) -> dict[str, Any]:
+        """Inspect up to 20 CLI annotation ranges for one pair in a single snapshot.
+
+        Pass spans as [{start, end}, ...] with inclusive one-based lines. Issues follow input
+        order. Rule and overlapping ranges are shared. Match annotations by exact start and end.
+        Use read_run for the full source when an excerpt is truncated.
+        """
+        return await review.run_evidence(
+            principal(ctx), services, pair_id=pair_id, run_id=run_id, spans=spans
+        )
+
+    @mcp.tool()
+    async def annotate_ranges(
+        pair_id: int,
+        run_id: int,
+        verdicts: Annotated[list[RangeVerdict], Field(min_length=1, max_length=20)],
+        ctx: McpContext,
+        identity: BotIdentity | None = None,
+    ) -> dict[str, Any]:
+        """Save first reviews for one pair and run atomically. Supply start, end, decision and reason per range.
+
+        True confirms, false rejects. Any existing annotation, duplicate span or invalid target
+        cancels the entire batch. Refresh with read_issues on conflict. Use annotate_range for edits.
+        """
+        await review.save_first_reviews(
+            pair_id,
+            [v.annotation(identity) for v in verdicts],
+            principal(ctx),
+            services,
+            run_id=run_id,
+        )
+        return {
+            "pair_id": pair_id,
+            "run_id": run_id,
+            "saved": [v.model_dump() for v in verdicts],
+        }
 
     @mcp.tool()
     async def annotate_file(

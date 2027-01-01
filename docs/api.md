@@ -35,6 +35,33 @@ The submission response lists `new_rule_ids`, the rules for which that submissio
 
 Send `{"start":8,"end":10}` to the issue endpoint, with `?run_id=123` to inspect the exact pipeline run when available. MCP takes the same bounds as `span` and the run ID as `run_id`. The response includes the saved rule, a source excerpt, and the decisions for that range. Use the returned run ID for the complete source.
 
+### Review multiple ranges over MCP
+
+Group 1–20 spans by `pair_id` and `run_id`. Call `read_issues` with the CLI's inclusive annotation ranges.
+
+```json
+{"pair_id":42,"run_id":123,"spans":[{"start":8,"end":10},{"start":25,"end":25}]}
+```
+
+The response shares the rule and decisions across the ordered `issues` excerpts. Match `ranges` by exact start and end. Excerpts include up to four surrounding lines per side, at most 80 lines and 500 characters per line. Use `read_run` for complete evidence.
+
+Call `annotate_ranges` with the reviewed run and a reason for each decision.
+
+```json
+{
+  "pair_id": 42,
+  "run_id": 123,
+  "verdicts": [
+    {"start":8,"end":10,"decision":true,"reason":"The worker branches on the raw stage before validation."},
+    {"start":25,"end":25,"decision":false,"reason":"parse_job validates the id before dispatch."}
+  ]
+}
+```
+
+The gateway checks run ownership, bounds and uniqueness. It writes one history entry per verdict and advances the sync cursor once. An existing exact annotation cancels the entire transaction. Refresh the group before retrying. Use `annotate_range` to edit a bot label.
+
+### Search traces
+
 For REST, send the search object directly as JSON. For MCP, pass it as `query`.
 
 ```json

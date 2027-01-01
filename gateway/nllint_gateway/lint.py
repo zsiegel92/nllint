@@ -412,7 +412,8 @@ async def sync(
         )
         current = (row["cursor"] or 0) if row else 0
         rows_query: sql = """
-            SELECT * FROM file_rules WHERE key_id=$1 AND project_id=$2 AND revision>$3 ORDER BY revision
+            SELECT file_path,rule_path,file_hash,rule_hash,prompt_hash,revision,file_label
+            FROM file_rules WHERE key_id=$1 AND project_id=$2 AND revision>$3 ORDER BY revision
         """
         rows = (
             await conn.fetch(
@@ -421,7 +422,7 @@ async def sync(
                 row["project_id"],
                 cursor if cursor <= current else 0,
             )
-            if row is not None and current
+            if row is not None and current and cursor != current
             else []
         )
         version = routing.version(routing.effective(row["routing"] if row else None))

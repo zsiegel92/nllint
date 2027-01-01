@@ -23,6 +23,12 @@ Use the local CLI to see what the checkout actually reports. Gateway traces reco
 
 For a missed violation, find the saved run with `search_traces` or `nllint review search --query '<JSON>'`. Use `annotate_file` with its `run_id` if the file decision missed the issue, and annotate the smallest justified positive span. Reject a whole file only after reviewing the whole file for that rule. VS Code's **Quick Fix** saves a human range decision on a saved diagnostic.
 
+### Several findings on one pair
+
+When the gateway offers `read_issues`, group up to 20 distinct spans from the same pair and run. Pass `{"pair_id":42,"run_id":123,"spans":[{"start":8,"end":10},{"start":25,"end":25}]}`. The excerpts follow input order. Match the shared `ranges` by **both** bounds, since they also include overlapping candidates. Check the full source for truncated excerpts.
+
+Use `annotate_ranges` for first reviews. Send the same `pair_id` and `run_id` with `verdicts` containing `start`, `end`, `decision` and a specific `reason` per span. Omit unresolved cases. A conflict saves nothing. Refresh the group, remove already labeled spans, then retry. Verify with one grouped read. Use `annotate_range` for individual edits.
+
 ## Sample cases for accelerated review
 
 Use this workflow when the task calls for calibration or a review queue. Keep it off the critical path of ordinary implementation.

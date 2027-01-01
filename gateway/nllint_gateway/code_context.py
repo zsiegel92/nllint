@@ -79,7 +79,6 @@ SCOPED_FILES: sql = f"""
     FROM traces t JOIN projects p ON p.id=t.project_id
     JOIN trace_runs tr ON tr.trace_id=t.id JOIN runs r ON r.id=tr.run_id
     JOIN file_rules f ON f.id=r.pair_id
-    JOIN texts s ON (s.key_id,s.hash)=(f.key_id,f.file_hash)
     WHERE t.key_id=$1 AND p.name=$2 AND t.created_at <= $3
       AND (NOT $4::boolean OR ({SPLIT_SQL}) <> 'test')
 """
@@ -97,24 +96,24 @@ async def search_code(
     terms = list(dict.fromkeys(term.lower() for term in query.terms))
     rows_query: sql = f"""
         WITH files AS (
-            SELECT DISTINCT ON (t.file_path) t.id,t.file_path,t.created_at,left(s.body,250000) AS body
+            SELECT DISTINCT ON (t.file_path) t.id,t.file_path,t.created_at,f.file_hash
             {SCOPED_FILES}
             AND ($5::text IS NULL OR strpos(lower(t.file_path),lower($5))>0)
             ORDER BY t.file_path,t.created_at DESC,t.id DESC,r.id
-        ), matches AS (
-            SELECT f.*,
-                   scored.coverage,scored.first_position
-            FROM files f
-            CROSS JOIN LATERAL (
-                SELECT count(*) FILTER (WHERE pos>0) AS coverage,
-                       (array_agg(pos ORDER BY ord) FILTER (WHERE pos>0))[1] AS first_position
-                FROM unnest($6::text[]) WITH ORDINALITY AS terms(term,ord)
-                CROSS JOIN LATERAL (SELECT strpos(lower(f.body),term) AS pos) hit
-            ) scored
-            WHERE cardinality($6::text[])=0 OR scored.coverage >=
-                CASE WHEN $7::boolean THEN cardinality($6::text[]) ELSE 1 END
         )
-        SELECT id,file_path,body,first_position FROM matches ORDER BY coverage DESC,created_at DESC,file_path LIMIT $8
+        SELECT f.id,f.file_path,left(s.body,250000) AS body,scored.first_position
+        FROM files f JOIN texts s ON (s.key_id,s.hash)=($1,f.file_hash)
+        CROSS JOIN LATERAL (
+            WITH normalized AS MATERIALIZED (SELECT lower(left(s.body,250000)) AS content)
+            SELECT count(*) FILTER (WHERE pos>0) AS coverage,
+                   (array_agg(pos ORDER BY ord) FILTER (WHERE pos>0))[1] AS first_position
+            FROM unnest($6::text[]) WITH ORDINALITY AS terms(term,ord)
+            CROSS JOIN normalized
+            CROSS JOIN LATERAL (SELECT strpos(content,term) AS pos) hit
+        ) scored
+        WHERE cardinality($6::text[])=0 OR scored.coverage >=
+            CASE WHEN $7::boolean THEN cardinality($6::text[]) ELSE 1 END
+        ORDER BY scored.coverage DESC,f.created_at DESC,f.file_path LIMIT $8
     """
     rows = await conn.fetch(
         rows_query,
@@ -152,7 +151,8 @@ async def read_code(
     exclude_test: bool,
 ):
     row_query: sql = f"""
-        SELECT t.id,t.file_path,s.body {SCOPED_FILES} AND t.id=$5
+        SELECT t.id,t.file_path,(SELECT body FROM texts WHERE (key_id,hash)=(f.key_id,f.file_hash)) AS body
+        {SCOPED_FILES} AND t.id=$5
         ORDER BY r.id LIMIT 1
     """
     row = await conn.fetchrow(

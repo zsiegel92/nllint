@@ -1,6 +1,7 @@
 use std::{
     collections::BTreeSet,
     path::Path,
+    sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -86,7 +87,7 @@ pub struct SyncState {
     #[serde(default)]
     fetched: u64,
     #[serde(default)]
-    changes: Vec<Change>,
+    changes: Arc<Vec<Change>>,
 }
 
 #[derive(Clone, Deserialize, PartialEq, Serialize)]
@@ -96,6 +97,27 @@ struct Change {
 }
 
 impl SyncState {
+    fn apply_delta(&mut self, delta: Self, now: u64) {
+        if delta.cursor < self.cursor {
+            self.changes = Arc::default();
+        }
+        self.cursor = delta.cursor;
+        self.version = delta.version;
+        self.fetched = now;
+        if delta.changes.is_empty() {
+            return;
+        }
+
+        let changes = Arc::make_mut(&mut self.changes);
+        changes.extend(Arc::unwrap_or_clone(delta.changes));
+        changes.sort_unstable_by(|left, right| {
+            left.identity
+                .cmp(&right.identity)
+                .then(right.revision.cmp(&left.revision))
+        });
+        changes.dedup_by(|left, right| left.identity == right.identity);
+    }
+
     pub fn revision(&self, identity: &PairIdentity) -> i64 {
         self.changes
             .binary_search_by(|change| change.identity.cmp(identity))
@@ -248,7 +270,6 @@ impl Gateway {
             if !state.version.is_empty() && now.saturating_sub(state.fetched) < interval {
                 return Ok(state);
             }
-            let previous = state.clone();
             let delta: SyncState = match self
                 .request(self.http.get(format!("{}/v1/sync", self.base_url)).query(&[
                     ("project", self.project.as_str()),
@@ -265,21 +286,8 @@ impl Gateway {
                 }
                 Err(error) => return Err(error),
             };
-            if delta.cursor < state.cursor {
-                state.changes.clear();
-            }
-            state.version = delta.version;
-            state.cursor = delta.cursor;
-            state.changes.extend(delta.changes);
-            state.changes.sort_by(|left, right| {
-                left.identity
-                    .cmp(&right.identity)
-                    .then(right.revision.cmp(&left.revision))
-            });
-            state
-                .changes
-                .dedup_by(|left, right| left.identity == right.identity);
-            state.fetched = now;
+            let previous = state.clone();
+            state.apply_delta(delta, now);
             if cache
                 .replace_if_unchanged(&key, previous, state.clone())
                 .await?
@@ -347,4 +355,38 @@ pub(crate) fn is_transient(error: &anyhow::Error) -> bool {
                 .status()
                 .is_some_and(|status| status.is_server_error() || status.as_u16() == 429)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sync_reuses_unchanged_index_and_discards_stale_revisions() {
+        let identity = ["path", "rule", "file", "hash", "prompt"].map(String::from);
+        let delta = |cursor, revisions: &[i64]| SyncState {
+            cursor,
+            changes: Arc::new(
+                revisions
+                    .iter()
+                    .map(|&revision| Change {
+                        identity: identity.clone(),
+                        revision,
+                    })
+                    .collect(),
+            ),
+            ..Default::default()
+        };
+        let mut state = SyncState::default();
+        state.apply_delta(delta(1, &[1]), 10);
+        let original = state.clone();
+        state.apply_delta(delta(1, &[]), 20);
+        assert!(Arc::ptr_eq(&state.changes, &original.changes));
+        assert_eq!(state.fetched, 20);
+        state.apply_delta(delta(3, &[3, 2]), 30);
+        assert_eq!(state.revision(&identity), 3);
+        assert_eq!(original.revision(&identity), 1);
+        state.apply_delta(delta(0, &[]), 40);
+        assert_eq!(state.revision(&identity), 0);
+    }
 }
