@@ -9,7 +9,7 @@ from pathlib import Path
 from urllib.parse import urlencode
 
 import httpx
-from nllint_gateway.agentic import LabelerSnapshot, run_agent
+from nllint_gateway.agentic import LabelerSnapshot, ReviewTarget, run_agent
 from nllint_gateway.db import Database, migrate
 from nllint_gateway.providers import Providers
 from nllint_gateway.routing import Routing
@@ -195,13 +195,14 @@ class HostedReviewer:
                 JOIN texts pr ON (pr.key_id,pr.hash)=(f.key_id,f.prompt_hash)
                 WHERE trace.id=$1 AND r.id=$2
             """
-            target = await conn.fetchrow(
+            row = await conn.fetchrow(
                 target_query,
                 case.trace_id,
                 case.run_id,
             )
-        if target is None:
+        if row is None:
             raise ValueError(f"Missing fixture run {case.run_id}")
+        target = ReviewTarget.model_validate(dict(row), strict=True)
 
         async def reserve(_request: httpx.Request) -> None:
             await self.services.wait_for_agent_capacity()
