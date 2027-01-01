@@ -135,9 +135,10 @@ format-check: web-install ## Check Python and web formatting
 
 lint: lint-python lint-typescript ## Run Python and TypeScript static checks
 
-lint-python: ## Run Ruff and Pyright on the gateway, tests, and tools
+lint-python: ## Run Python checks on the gateway, tests, tools, and evals
 	uvx ruff check gateway tools
 	$(GATEWAY_PYTHON) pyright --project pyproject.toml
+	$(GATEWAY_PYTHON) pyright --project ../evals
 
 lint-typescript: web-install $(IDE_DEPS) ## Type-check and lint the web app and extension
 	pnpm --dir gateway/web run typecheck
